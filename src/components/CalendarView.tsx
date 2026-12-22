@@ -159,16 +159,18 @@ export function CalendarView({
   return (
     <div className="space-y-6">
       {/* Header Row */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Monthly calendar</h1>
-          <p className="text-sm text-slate-600 mt-0.5 tabular-nums">
-            {monthCounts.total} scheduled in {monthLabel} · {monthCounts.pending} awaiting approval · {monthCounts.approved} approved · {monthCounts.published} published
+          <h1 className="text-[28px] font-bold tracking-tight text-slate-900 leading-tight">
+            Monthly calendar
+          </h1>
+          <p className="text-sm text-slate-500 mt-1">
+            Plan, drag-free reschedule, and review every reel before it goes live in {monthLabel}.
           </p>
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="inline-flex items-center border border-slate-200 rounded-lg bg-white overflow-hidden">
+          <div className="inline-flex items-center border border-slate-200/90 rounded-lg bg-white overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
             <button
               type="button"
               aria-label="Previous month"
@@ -177,7 +179,7 @@ export function CalendarView({
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <span className="px-3 text-sm font-medium text-slate-900 min-w-[140px] text-center whitespace-nowrap">
+            <span className="px-3 text-sm font-semibold text-slate-900 min-w-[146px] text-center whitespace-nowrap">
               {monthLabel}
             </span>
             <button
@@ -193,7 +195,7 @@ export function CalendarView({
           <button
             type="button"
             onClick={() => onChangeMonth(new Date())}
-            className="px-3 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+            className="px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200/90 rounded-lg hover:bg-slate-50 whitespace-nowrap cursor-pointer"
           >
             Today
           </button>
@@ -202,11 +204,31 @@ export function CalendarView({
             type="button"
             disabled={isPlanning}
             onClick={handleAutoPlan}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer shadow-xs"
           >
             <Sparkles className="w-4 h-4" />
             {isPlanning ? 'Planning...' : 'Auto-plan month'}
           </button>
+        </div>
+      </div>
+
+      {/* Clean Monthly Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200/90 rounded-2xl divide-y lg:divide-y-0 lg:divide-x divide-slate-100 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Scheduled</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">{monthCounts.total}</p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Awaiting approval</p>
+          <p className="text-2xl font-bold text-amber-600 mt-1 font-mono tabular-nums">{monthCounts.pending}</p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Approved</p>
+          <p className="text-2xl font-bold text-blue-600 mt-1 font-mono tabular-nums">{monthCounts.approved}</p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Published</p>
+          <p className="text-2xl font-bold text-emerald-600 mt-1 font-mono tabular-nums">{monthCounts.published}</p>
         </div>
       </div>
 
@@ -245,33 +267,37 @@ export function CalendarView({
       </div>
 
       {/* Calendar Grid */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="grid grid-cols-7 border-b border-slate-200 bg-slate-50">
+      <div className="bg-white border border-slate-200/90 rounded-2xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div className="grid grid-cols-7 border-b border-slate-200/80 bg-slate-50/90">
           {WEEKDAYS.map((day) => (
-            <div key={day} className="py-2.5 px-3 text-xs font-medium text-slate-500">
+            <div key={day} className="py-3 px-3 text-xs font-semibold text-slate-500">
               {day}
             </div>
           ))}
         </div>
 
-        <div className="grid grid-cols-7 auto-rows-[minmax(122px,auto)] divide-x divide-y divide-slate-100">
+        <div className="grid grid-cols-7 auto-rows-[minmax(136px,auto)] divide-x divide-y divide-slate-100">
           {calendarCells.map((cell) => {
             const entries = reelsByDate.get(cell.dateStr) ?? [];
             const isToday = cell.dateStr === todayStr;
             return (
               <div
                 key={cell.dateStr}
-                className={`p-2 flex flex-col gap-1.5 ${
-                  cell.inMonth ? 'bg-white' : 'bg-slate-50/60'
+                className={`p-2 flex flex-col gap-1.5 transition-colors ${
+                  isToday
+                    ? 'bg-blue-50/45'
+                    : cell.inMonth
+                      ? 'bg-white'
+                      : 'bg-slate-50/60'
                 }`}
               >
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between px-0.5">
                   <span
                     className={`text-xs font-mono tabular-nums ${
                       isToday
-                        ? 'font-semibold text-blue-600'
+                        ? 'font-bold text-blue-700'
                         : cell.inMonth
-                          ? 'text-slate-700'
+                          ? 'font-medium text-slate-700'
                           : 'text-slate-400'
                     }`}
                   >
@@ -288,15 +314,23 @@ export function CalendarView({
                         key={reel.id}
                         type="button"
                         onClick={() => setSelectedReelId(reel.id)}
-                        className="w-full text-left p-2 rounded-lg border border-slate-200 bg-slate-50/60 hover:bg-white hover:border-blue-400 transition-colors cursor-pointer"
+                        className="w-full text-left p-1.5 rounded-lg border border-slate-200/90 bg-white hover:border-blue-400 hover:shadow-xs transition-all flex gap-2 items-start cursor-pointer group"
                       >
-                        <p className="text-xs font-medium text-slate-900 line-clamp-2 leading-snug">
-                          {reel.title}
-                        </p>
-                        <div className="flex items-center gap-1 mt-1 text-[11px] text-slate-500">
-                          <span className="font-mono tabular-nums">{reel.scheduledTime}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className={info.textClass}>{info.label.split(' ')[0]}</span>
+                        <img
+                          src={reel.thumbnailUrl}
+                          alt={reel.title}
+                          referrerPolicy="no-referrer"
+                          className="w-7 h-10 rounded-[4px] object-cover shrink-0 bg-slate-900 hidden sm:block"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[11.5px] font-semibold text-slate-900 line-clamp-2 leading-tight group-hover:text-blue-700 transition-colors">
+                            {reel.title}
+                          </p>
+                          <div className="flex items-center gap-1 mt-1 text-[10.5px] text-slate-500">
+                            <span className="font-mono tabular-nums">{reel.scheduledTime}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className={info.textClass}>{info.label.split(' ')[0]}</span>
+                          </div>
                         </div>
                       </button>
                     );
@@ -311,19 +345,19 @@ export function CalendarView({
       {/* Selected Reel Drawer */}
       {selectedReel && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-end"
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[2px] flex items-center justify-end"
           onClick={() => setSelectedReelId(null)}
         >
           <aside
-            className="w-full max-w-md h-full bg-white border-l border-slate-200 p-6 overflow-y-auto flex flex-col gap-5"
+            className="w-full max-w-md h-full bg-white border-l border-slate-200 p-6 overflow-y-auto studio-scroll flex flex-col gap-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
-                <p className={`text-xs font-medium ${STATUS_META[selectedReel.status].textClass}`}>
+                <p className={`text-xs font-semibold ${STATUS_META[selectedReel.status].textClass}`}>
                   {STATUS_META[selectedReel.status].label}
                 </p>
-                <h2 className="text-lg font-semibold text-slate-900 mt-1 leading-snug">
+                <h2 className="text-lg font-bold text-slate-900 mt-1 leading-snug">
                   {selectedReel.title}
                 </h2>
               </div>
@@ -331,13 +365,15 @@ export function CalendarView({
                 type="button"
                 aria-label="Close drawer"
                 onClick={() => setSelectedReelId(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer rounded-lg hover:bg-slate-100"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <ReelCanvasPreview reel={selectedReel} compact />
+            <div className="screening-stage rounded-2xl p-5 flex justify-center">
+              <ReelCanvasPreview reel={selectedReel} compact variant="dark" />
+            </div>
 
             <div className="space-y-3 text-sm">
               <div className="flex items-center gap-2 text-xs text-slate-500">

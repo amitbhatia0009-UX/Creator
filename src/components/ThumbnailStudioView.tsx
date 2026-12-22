@@ -245,11 +245,13 @@ export function ThumbnailStudioView({ reels, activeReelId }: ThumbnailStudioView
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Thumbnails</h1>
-          <p className="text-sm text-slate-600 mt-0.5">
-            Design and download crisp 1280×720 YouTube thumbnails with AI-suggested packaging headlines.
+          <h1 className="text-[28px] font-bold tracking-tight text-slate-900 leading-tight">
+            Thumbnails
+          </h1>
+          <p className="text-sm text-slate-500 mt-1">
+            Compose and download crisp 1280×720 YouTube thumbnails with AI-suggested packaging headlines.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -257,7 +259,7 @@ export function ThumbnailStudioView({ reels, activeReelId }: ThumbnailStudioView
             type="button"
             disabled={isSuggesting || !selectedReel}
             onClick={handleSuggestCopy}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200/90 rounded-lg hover:bg-slate-50 hover:border-slate-300 disabled:opacity-50 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Sparkles className="w-4 h-4 text-blue-600" />
             {isSuggesting ? 'Drafting ideas...' : 'Suggest headlines'}
@@ -265,7 +267,7 @@ export function ThumbnailStudioView({ reels, activeReelId }: ThumbnailStudioView
           <button
             type="button"
             onClick={handleDownloadPng}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap cursor-pointer shadow-xs transition-colors"
           >
             <Download className="w-4 h-4" />
             Download PNG
@@ -276,7 +278,7 @@ export function ThumbnailStudioView({ reels, activeReelId }: ThumbnailStudioView
       {error && <p className="text-sm text-red-600 font-medium">{error}</p>}
 
       {suggestions.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
           {suggestions.map((item, idx) => (
             <button
               key={idx}
@@ -291,33 +293,41 @@ export function ThumbnailStudioView({ reels, activeReelId }: ThumbnailStudioView
                   setAccentColor(item.accentColor);
                 }
               }}
-              className="text-left p-4 bg-white border border-slate-200 rounded-xl hover:border-blue-600 transition-colors cursor-pointer"
+              className="text-left p-4 bg-white border border-slate-200/90 rounded-xl hover:border-blue-500 hover:shadow-xs transition-all cursor-pointer group"
             >
-              <span className="text-[11px] font-mono text-slate-500">{item.kicker}</span>
-              <p className="text-base font-semibold text-slate-900 mt-1">{item.headline}</p>
-              <span className="text-xs text-blue-600 mt-2 inline-block">Apply concept</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono text-slate-500">{item.kicker}</span>
+                <span
+                  className="w-4 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: /^#[0-9a-fA-F]{6}$/.test(item.accentColor) ? item.accentColor : '#2563EB' }}
+                />
+              </div>
+              <p className="text-base font-bold text-slate-900 mt-1.5 group-hover:text-blue-700 transition-colors">
+                {item.headline}
+              </p>
+              <span className="text-xs font-medium text-blue-600 mt-2 inline-block">Apply concept</span>
             </button>
           ))}
         </div>
       )}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Live 1280x720 Canvas */}
-        <section className="xl:col-span-8 bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>YouTube preview · 16:9</span>
-            <span className="font-mono tabular-nums">1280 × 720 PNG</span>
+        {/* Darkroom 1280x720 Canvas Stage */}
+        <section className="xl:col-span-8 screening-stage rounded-2xl p-5 sm:p-6 shadow-[0_14px_34px_-16px_rgba(15,23,42,0.55)] ring-1 ring-white/[0.06] space-y-4">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-white">YouTube preview · 16:9</span>
+            <span className="font-mono tabular-nums text-slate-400">1280 × 720 PNG</span>
           </div>
           <canvas
             ref={canvasRef}
             width={1280}
             height={720}
-            className="w-full h-auto rounded-lg bg-slate-950 block"
+            className="w-full h-auto rounded-xl bg-slate-950 block shadow-[0_24px_50px_-14px_rgba(0,0,0,0.7)] ring-1 ring-white/10"
           />
         </section>
 
         {/* Controls Panel */}
-        <section className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <section className="xl:col-span-4 bg-white border border-slate-200/90 rounded-2xl p-6 space-y-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
           {reels.length > 0 && (
             <label className="block">
               <span className="text-xs font-medium text-slate-600">Source reel frame</span>
@@ -355,21 +365,56 @@ export function ThumbnailStudioView({ reels, activeReelId }: ThumbnailStudioView
 
           <div>
             <span className="block text-xs font-semibold text-slate-800 mb-2">Layout</span>
-            <div className="grid grid-cols-2 gap-2">
-              {TEMPLATES.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTemplate(t.id)}
-                  className={`py-2 px-3 text-xs font-medium rounded-lg border transition-colors text-left cursor-pointer ${
-                    template === t.id
-                      ? 'border-blue-600 bg-blue-50/40 text-blue-700'
-                      : 'border-slate-200 text-slate-700 hover:border-slate-300'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
+            <div className="grid grid-cols-2 gap-2.5">
+              {TEMPLATES.map((t) => {
+                const selected = template === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTemplate(t.id)}
+                    className={`p-2.5 rounded-xl border transition-all text-left cursor-pointer space-y-2 ${
+                      selected
+                        ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600/20'
+                        : 'border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="w-full h-9 rounded-md bg-slate-900 overflow-hidden relative flex items-center p-1.5" aria-hidden="true">
+                      {t.id === 'split_impact' && (
+                        <>
+                          <span className="w-1/2 flex flex-col gap-1">
+                            <span className="h-1 w-4 rounded-full bg-blue-500" />
+                            <span className="h-1.5 w-8 rounded-full bg-white/90" />
+                          </span>
+                          <span className="w-1/2 h-full bg-slate-600/80 rounded-sm ml-1" />
+                        </>
+                      )}
+                      {t.id === 'editorial_dark' && (
+                        <span className="mt-auto flex flex-col gap-1 w-full">
+                          <span className="h-1 w-4 rounded-full bg-blue-500" />
+                          <span className="h-1.5 w-12 rounded-full bg-white/90" />
+                        </span>
+                      )}
+                      {t.id === 'bold_center' && (
+                        <span className="mx-auto flex flex-col items-center gap-1">
+                          <span className="h-1 w-4 rounded-full bg-blue-500" />
+                          <span className="h-1.5 w-11 rounded-full bg-white/90" />
+                        </span>
+                      )}
+                      {t.id === 'spotlight_left' && (
+                        <span className="flex flex-col gap-1">
+                          <span className="h-1 w-4 rounded-full bg-blue-500" />
+                          <span className="h-1.5 w-9 rounded-full bg-white/90" />
+                          <span className="h-1 w-7 rounded-full bg-white/50" />
+                        </span>
+                      )}
+                    </div>
+                    <span className={`block text-xs font-semibold ${selected ? 'text-blue-700' : 'text-slate-800'}`}>
+                      {t.label}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

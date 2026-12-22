@@ -13,6 +13,7 @@ interface ReelCanvasPreviewProps {
   reel: ReelRecord;
   compact?: boolean;
   showSafeZones?: boolean;
+  variant?: 'light' | 'dark';
   onTimeUpdate?: (sec: number) => void;
   externalSeekSec?: number | null;
   enableExport?: boolean;
@@ -22,6 +23,7 @@ export function ReelCanvasPreview({
   reel,
   compact = false,
   showSafeZones = false,
+  variant = 'light',
   onTimeUpdate,
   externalSeekSec,
   enableExport = false,
@@ -438,6 +440,9 @@ export function ReelCanvasPreview({
 
   const objectPosition = `${focalX}% ${focalY}%`;
 
+  const progressPct = Math.max(0, Math.min(100, (currentTime / duration) * 100));
+  const isDark = variant === 'dark';
+
   return (
     <div className="flex flex-col items-center w-full">
       {reel.dubbedAudioUrl && (
@@ -454,7 +459,7 @@ export function ReelCanvasPreview({
 
       <div
         className={`relative w-full overflow-hidden bg-slate-950 select-none transition-all duration-200 ${frameMaxWidth} ${
-          compact ? 'rounded-xl' : 'rounded-2xl'
+          compact ? 'rounded-xl shadow-md ring-1 ring-slate-900/10' : 'rounded-2xl shadow-[0_24px_50px_-12px_rgba(0,0,0,0.65)] ring-1 ring-white/15'
         }`}
         style={{ aspectRatio: aspectMeta.cssRatio }}
       >
@@ -503,25 +508,25 @@ export function ReelCanvasPreview({
         {/* Platform Safe Zone Guides */}
         {showSafeZones && (
           <div className="absolute inset-0 pointer-events-none">
-            <div className="absolute top-0 inset-x-0 h-[12%] border-b border-dashed border-white/40 bg-black/20 flex items-end justify-center pb-1">
-              <span className="text-[10px] font-mono text-white/75">Top UI safe zone</span>
+            <div className="absolute top-0 inset-x-0 h-[12%] border-b border-dashed border-sky-300/70 bg-sky-950/25 flex items-end justify-center pb-1">
+              <span className="text-[10px] font-mono text-sky-100/90">Top UI safe zone</span>
             </div>
-            <div className="absolute bottom-0 inset-x-0 h-[16%] border-t border-dashed border-white/40 bg-black/20 flex items-start justify-center pt-1">
-              <span className="text-[10px] font-mono text-white/75">Bottom controls zone</span>
+            <div className="absolute bottom-0 inset-x-0 h-[16%] border-t border-dashed border-sky-300/70 bg-sky-950/25 flex items-start justify-center pt-1">
+              <span className="text-[10px] font-mono text-sky-100/90">Bottom controls zone</span>
             </div>
             {aspectMeta.id === '9:16' && (
-              <div className="absolute right-0 top-[25%] bottom-[16%] w-[14%] border-l border-dashed border-white/35 bg-black/15" />
+              <div className="absolute right-0 top-[25%] bottom-[16%] w-[14%] border-l border-dashed border-sky-300/60 bg-sky-950/20" />
             )}
           </div>
         )}
 
         {/* Brand Watermark / Top Info */}
         {!compact && (
-          <div className="absolute top-3.5 left-4 right-4 flex items-center justify-between text-[11px] font-mono text-white/85 pointer-events-none">
-            <span className="truncate max-w-[70%] font-sans font-semibold tracking-tight">
+          <div className="absolute top-3.5 left-4 right-4 flex items-center justify-between text-[11px] font-mono text-white/90 pointer-events-none">
+            <span className="truncate max-w-[68%] font-sans font-semibold tracking-tight drop-shadow-xs">
               {style.brandWatermark || reel.title}
             </span>
-            <span className="tabular-nums">{aspectMeta.id} · {formatTimecode(duration)}</span>
+            <span className="tabular-nums text-white/75">{aspectMeta.id} · {formatTimecode(duration)}</span>
           </div>
         )}
 
@@ -551,7 +556,7 @@ export function ReelCanvasPreview({
           className="absolute inset-0 flex items-center justify-center group cursor-pointer bg-transparent"
         >
           <span
-            className={`w-12 h-12 rounded-full bg-black/50 text-white flex items-center justify-center transition-opacity duration-150 ${
+            className={`w-13 h-13 rounded-full bg-black/55 backdrop-blur-sm ring-1 ring-white/25 text-white flex items-center justify-center transition-all duration-150 group-hover:scale-105 group-hover:bg-blue-600/90 ${
               isPlaying ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'
             }`}
           >
@@ -562,13 +567,17 @@ export function ReelCanvasPreview({
 
       {/* Transport & Export Controls */}
       {!compact && (
-        <div className={`w-full mt-4 space-y-2.5 ${aspectMeta.id === '16:9' ? 'max-w-full' : 'max-w-[360px]'}`}>
+        <div className={`w-full mt-5 space-y-3 ${aspectMeta.id === '16:9' ? 'max-w-full' : 'max-w-[350px]'}`}>
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={togglePlay}
               aria-label={isPlaying ? 'Pause' : 'Play'}
-              className="w-9 h-9 rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-800 hover:bg-slate-50 transition-colors shrink-0 cursor-pointer"
+              className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                isDark
+                  ? 'bg-white/10 hover:bg-white/18 text-white ring-1 ring-white/10'
+                  : 'border border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
+              }`}
             >
               {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
             </button>
@@ -580,9 +589,18 @@ export function ReelCanvasPreview({
               value={currentTime}
               onChange={handleScrub}
               aria-label="Preview timeline"
-              className="flex-1 accent-blue-600 cursor-pointer"
+              style={{
+                background: isDark
+                  ? `linear-gradient(to right, #3B82F6 ${progressPct}%, rgba(148,163,184,0.28) ${progressPct}%)`
+                  : `linear-gradient(to right, #2563EB ${progressPct}%, #E2E8F0 ${progressPct}%)`,
+              }}
+              className={`flex-1 ${isDark ? 'range-dark' : ''}`}
             />
-            <span className="text-xs font-mono tabular-nums text-slate-600 w-[76px] text-right shrink-0">
+            <span
+              className={`text-xs font-mono tabular-nums w-[78px] text-right shrink-0 ${
+                isDark ? 'text-slate-300' : 'text-slate-600'
+              }`}
+            >
               {formatTimecode(currentTime)} / {formatTimecode(duration)}
             </span>
             {(reel.localVideoUrl || reel.dubbedAudioUrl) && (
@@ -590,7 +608,11 @@ export function ReelCanvasPreview({
                 type="button"
                 onClick={() => setIsMuted((m) => !m)}
                 aria-label={isMuted ? 'Unmute' : 'Mute'}
-                className="w-9 h-9 rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors shrink-0 cursor-pointer"
+                className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                  isDark
+                    ? 'bg-white/10 hover:bg-white/18 text-white ring-1 ring-white/10'
+                    : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
               >
                 {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
@@ -599,7 +621,7 @@ export function ReelCanvasPreview({
 
           {enableExport && (
             <div className="flex items-center justify-between pt-1 gap-2">
-              <span className="text-xs text-slate-500 truncate">
+              <span className={`text-xs truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
                 {exportStatus ||
                   (reel.dubbedLanguage
                     ? `${aspectMeta.id} · Dubbed (${reel.dubbedLanguage})`
@@ -609,7 +631,11 @@ export function ReelCanvasPreview({
                 type="button"
                 disabled={isExporting}
                 onClick={handleExportWebM}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isDark
+                    ? 'bg-white/12 text-white hover:bg-white/20 ring-1 ring-white/12'
+                    : 'text-slate-700 bg-white border border-slate-200 hover:bg-slate-50'
+                }`}
               >
                 <Download className="w-3.5 h-3.5" />
                 {isExporting ? 'Exporting...' : `Export ${aspectMeta.id}`}

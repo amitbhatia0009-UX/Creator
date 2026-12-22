@@ -129,19 +129,22 @@ app.post('/api/ai/generate-reels', async (req, res) => {
 
     const safeTitle = (typeof title === 'string' && title.trim() ? title.trim() : 'Untitled Long Video').slice(0, 140);
     const safeDuration = typeof durationSec === 'number' && durationSec >= 30 ? Math.min(durationSec, 14400) : 600;
-    const count = typeof targetCount === 'number' ? Math.max(1, Math.min(4, Math.round(targetCount))) : 3;
+    const count = typeof targetCount === 'number' ? Math.max(1, Math.min(20, Math.round(targetCount))) : 4;
     const activeMonth = typeof monthKey === 'string' && /^\d{4}-\d{2}$/.test(monthKey)
       ? monthKey
       : new Date().toISOString().slice(0, 7);
+    const captionLineTarget = count > 8 ? '4 to 6' : count > 5 ? '5 to 7' : '6 to 8';
 
-    const systemInstruction = `You are a senior short-form video editor and social strategist.
-Given a long-form video title, duration, and transcript/summary, extract ${count} distinct, high-retention vertical 9:16 reel segments (each 24 to 55 seconds long).
-For each reel, produce:
-- A crisp, editorial title (max 65 chars)
-- A punchy opening hook line (max 110 chars)
+    const systemInstruction = `You are a senior short-form viral video editor and retention strategist (OpusClip-caliber).
+Analyze the long-form video title, duration, and transcript carefully to identify the ${count} STRONGEST moments most likely to earn high views, completion rate, shares, and likes (scroll-stopping opening hooks, contrarian takes, emotional highs, concrete frameworks, surprising stats, or crisp story arcs).
+Rank them from strongest engagement potential to next strongest.
+For each reel (each 24 to 55 seconds long), produce:
+- A crisp, high-retention editorial title (max 65 chars)
+- A punchy scroll-stopping opening hook line (max 110 chars)
 - A concise social post description with 3-4 relevant hashtags (max 280 chars)
+- engagementReason: 1 short sentence (max 110 chars) explaining why this specific moment earns more views and likes
 - startSec and endSec within the source video duration (${safeDuration} seconds), with endSec - startSec between 24 and 55
-- 6 to 8 sequential timed caption segments spanning from 0 to (endSec - startSec), each concise (4 to 9 words) for rapid vertical reel reading, plus one emphasisWord from that line
+- ${captionLineTarget} sequential timed caption segments spanning from 0 to (endSec - startSec), each concise (4 to 8 words) for rapid vertical reel reading, plus one emphasisWord from that line
 - recommendedPlatforms chosen from ["instagram", "youtube", "tiktok", "linkedin"]
 - suggestedDay (integer 1 to 28) spread cleanly across ${activeMonth}
 - suggestedTime in HH:MM 24-hour format (e.g. "09:30", "12:15", "18:00")
@@ -166,6 +169,7 @@ Avoid clickbait spam, fake hype, or emojis.`;
                   title: { type: 'string' },
                   hook: { type: 'string' },
                   description: { type: 'string' },
+                  engagementReason: { type: 'string' },
                   startSec: { type: 'number' },
                   endSec: { type: 'number' },
                   recommendedPlatforms: {
@@ -192,6 +196,7 @@ Avoid clickbait spam, fake hype, or emojis.`;
                   'title',
                   'hook',
                   'description',
+                  'engagementReason',
                   'startSec',
                   'endSec',
                   'recommendedPlatforms',
@@ -219,6 +224,170 @@ Avoid clickbait spam, fake hype, or emojis.`;
     console.error('Generate reels error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
       error: `Could not generate reels: ${getErrorMessage(error)}`,
+    });
+  }
+});
+
+// Create distinct A/B variations by analyzing either a selected reel or an uploaded video transcript
+app.post('/api/ai/reel-variations', async (req, res) => {
+  try {
+    const { sourceMode, reel, video, variationCount, angleFocus, monthKey } = req.body as {
+      sourceMode?: 'reel' | 'video';
+      reel?: {
+        title?: string;
+        hook?: string;
+        description?: string;
+        durationSec?: number;
+        captions?: Array<{ startSec: number; endSec: number; text: string; emphasisWord?: string }>;
+      };
+      video?: {
+        title?: string;
+        transcript?: string;
+        durationSec?: number;
+      };
+      variationCount?: number;
+      angleFocus?: string;
+      monthKey?: string;
+    };
+
+    const count =
+      typeof variationCount === 'number'
+        ? Math.max(1, Math.min(12, Math.round(variationCount)))
+        : 3;
+    const focus = (typeof angleFocus === 'string' && angleFocus.trim()
+      ? angleFocus.trim()
+      : 'Maximize views, watch retention, and likes with distinct opening hooks and pacing'
+    ).slice(0, 300);
+    const activeMonth =
+      typeof monthKey === 'string' && /^\d{4}-\d{2}$/.test(monthKey)
+        ? monthKey
+        : new Date().toISOString().slice(0, 7);
+
+    const useVideo = sourceMode === 'video' && video?.transcript && video.transcript.trim().length >= 15;
+    if (!useVideo && (!reel || !Array.isArray(reel.captions) || reel.captions.length === 0)) {
+      res.status(400).json({
+        error: 'Provide a selected reel or an uploaded video transcript to generate variations.',
+      });
+      return;
+    }
+
+    const baseDuration = useVideo
+      ? Math.max(20, Math.min(Number(video?.durationSec || 600), 14400))
+      : Math.max(12, Math.min(Number(reel?.durationSec || 35), 180));
+
+    const systemInstruction = `You are a creative director specializing in high-performing short-form A/B reel variations.
+Analyze the provided ${useVideo ? 'long-form video transcript' : 'selected reel'} and create ${count} genuinely distinct variations optimized to earn more views, saves, and likes.
+Creative goal: ${focus}
+Each variation MUST try a meaningfully different hook angle, caption rhythm, or platform framing (e.g., contrarian opening, fast listicle cut, founder insight, storytelling arc, question-led hook).
+Constraints:
+- Title: concise and distinct (max 65 chars).
+- angleLabel: short 2-3 word label (e.g., "Contrarian Hook", "Fast Takeaway", "Story Cut").
+- engagementReason: 1 crisp sentence explaining why this angle earns stronger retention/likes.
+- hook: scroll-stopping first line (max 110 chars).
+- description: social post caption with 3 hashtags (max 280 chars).
+- startSec and endSec within source duration (${baseDuration}s), clip length 20 to 55 seconds (for a single reel, keep close to its duration).
+- 5 to 7 sequential timed captions spanning 0 to clip duration, concise (4-8 words each) with one emphasisWord.
+- recommendedPlatforms from ["instagram", "youtube", "tiktok", "linkedin"].
+- recommendedAnimation from ["pop", "slide_up", "bounce", "karaoke", "typewriter", "fade"].
+- recommendedPreset from ["clean_box", "bold_outline", "highlight_active", "minimal_shadow"].
+- recommendedPlacement from ["top", "center", "bottom"].
+- recommendedAspectRatio from ["9:16", "4:5", "1:1", "16:9"].
+- suggestedDay (1 to 28) spread across ${activeMonth}, suggestedTime (HH:MM 24h).
+Avoid clickbait spam or emojis.`;
+
+    const inputPayload = useVideo
+      ? `Source Video Title: ${(video?.title || 'Uploaded Video').slice(0, 140)}\nDuration: ${baseDuration}s\nTranscript:\n${video!.transcript!.slice(0, 12000)}`
+      : JSON.stringify({
+          sourceReel: {
+            title: reel?.title,
+            hook: reel?.hook,
+            description: reel?.description,
+            durationSec: baseDuration,
+            captions: reel?.captions?.slice(0, 30),
+          },
+        });
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: systemInstruction,
+      input: inputPayload,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            variations: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  angleLabel: { type: 'string' },
+                  engagementReason: { type: 'string' },
+                  hook: { type: 'string' },
+                  description: { type: 'string' },
+                  startSec: { type: 'number' },
+                  endSec: { type: 'number' },
+                  recommendedPlatforms: { type: 'array', items: { type: 'string' } },
+                  recommendedAnimation: { type: 'string' },
+                  recommendedPreset: { type: 'string' },
+                  recommendedPlacement: { type: 'string' },
+                  recommendedAspectRatio: { type: 'string' },
+                  suggestedDay: { type: 'integer' },
+                  suggestedTime: { type: 'string' },
+                  captions: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        startSec: { type: 'number' },
+                        endSec: { type: 'number' },
+                        text: { type: 'string' },
+                        emphasisWord: { type: 'string' },
+                      },
+                      required: ['startSec', 'endSec', 'text', 'emphasisWord'],
+                    },
+                  },
+                },
+                required: [
+                  'title',
+                  'angleLabel',
+                  'engagementReason',
+                  'hook',
+                  'description',
+                  'startSec',
+                  'endSec',
+                  'recommendedPlatforms',
+                  'recommendedAnimation',
+                  'recommendedPreset',
+                  'recommendedPlacement',
+                  'recommendedAspectRatio',
+                  'suggestedDay',
+                  'suggestedTime',
+                  'captions',
+                ],
+              },
+            },
+          },
+          required: ['variations'],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'Variation generator returned empty output.' });
+      return;
+    }
+
+    const parsed = JSON.parse(rawText) as { variations?: unknown[] };
+    res.json({ variations: Array.isArray(parsed.variations) ? parsed.variations : [] });
+  } catch (error) {
+    console.error('Reel variations error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: `Could not create variations: ${getErrorMessage(error)}`,
     });
   }
 });

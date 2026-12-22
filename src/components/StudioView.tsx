@@ -6,6 +6,7 @@ import {
   AudioLines,
   BookmarkPlus,
   Check,
+  Copy,
   Download,
   FileAudio,
   Film,
@@ -49,6 +50,7 @@ import { buildSrtContent, clampNumber, formatTimecode } from '../lib/validation'
 import { extractAudioBase64 } from '../lib/audioExtract';
 import { renderEnhancedWav } from '../lib/audioMaster';
 import { ReelCanvasPreview } from './ReelCanvasPreview';
+import { ColorPanel } from './ColorPanel';
 import { STUDIO_MEDIA } from '../data/seedData';
 
 interface StudioViewProps {
@@ -78,8 +80,15 @@ const PRESET_OPTIONS: Array<{ id: CaptionPreset; label: string }> = [
   { id: 'minimal_shadow', label: 'Minimal shadow' },
 ];
 
-const TEXT_SWATCHES = ['#FFFFFF', '#F8FAFC', '#FEF08A', '#E2E8F0'];
-const ACCENT_SWATCHES = ['#2563EB', '#3B82F6', '#0F172A', '#16A34A', '#D97706', '#DC2626'];
+const TEXT_SWATCHES = ['#FFFFFF', '#F8FAFC', '#FEF08A', '#E2E8F0', '#93C5FD', '#FCA5A5', '#0F172A'];
+const ACCENT_SWATCHES = ['#2563EB', '#3B82F6', '#7C3AED', '#16A34A', '#D97706', '#DC2626', '#EC4899', '#0F172A'];
+
+const VARIATION_ANGLES = [
+  { label: 'Max views & likes', prompt: 'Maximize views, watch completion, and likes using stronger hooks and tighter pacing' },
+  { label: 'Contrarian hook', prompt: 'Open with bold counter-intuitive statements that stop scrolling immediately' },
+  { label: 'Story cut', prompt: 'Reshape each variation into a compact curiosity-gap story with a crisp payoff' },
+  { label: 'Fast listicle', prompt: 'Turn key points into punchy rapid-fire takeaway captions for quick shares' },
+];
 
 const QUICK_AI_PROMPTS = [
   'Remove filler words and tighten punchiness',
@@ -121,7 +130,8 @@ export function StudioView({
   const [sourceTitle, setSourceTitle] = useState('');
   const [sourceTranscript, setSourceTranscript] = useState('');
   const [sourceDuration, setSourceDuration] = useState(600);
-  const [targetReelCount, setTargetReelCount] = useState(3);
+  const [targetReelCount, setTargetReelCount] = useState(5);
+  const [autoAnalyzeOnUpload, setAutoAnalyzeOnUpload] = useState(true);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState('');
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -129,6 +139,18 @@ export function StudioView({
   const [studioNotice, setStudioNotice] = useState('');
   const [studioError, setStudioError] = useState('');
   const [saveMessage, setSaveMessage] = useState('');
+
+  // Reel Variations generator state
+  const [variationsOpen, setVariationsOpen] = useState(false);
+  const [variationSource, setVariationSource] = useState<'reel' | 'video'>('reel');
+  const [variationCount, setVariationCount] = useState(3);
+  const [variationGoal, setVariationGoal] = useState(VARIATION_ANGLES[0].prompt);
+  const [isCreatingVariations, setIsCreatingVariations] = useState(false);
+  const [variationError, setVariationError] = useState('');
+  const [variationNotice, setVariationNotice] = useState('');
+  const [engagementInsights, setEngagementInsights] = useState<
+    Record<string, { label?: string; reason: string }>
+  >({});
 
   // Multi-select & delete state
   const [selectMode, setSelectMode] = useState(false);
@@ -196,75 +218,41 @@ export function StudioView({
     notify(`Deleted ${ids.length} reel${ids.length === 1 ? '' : 's'}`);
   };
 
-  const handleVideoUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
+  const runGenerateReels = async (overrides?: {
+    title?: string;
+    transcript?: string;
+    durationSec?: number;
+    videoUrl?: string;
+    autoTriggered?: boolean;
+  }) => {
     setStudioError('');
     setStudioNotice('');
-    setUploadedFileName(file.name);
-    if (!sourceTitle.trim()) {
-      setSourceTitle(file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '));
-    }
+    const effectiveTranscript = (overrides?.transcript ?? sourceTranscript).trim();
+    const effectiveTitle = (overrides?.title ?? sourceTitle).trim() || 'Untitled Long Video';
+    const effectiveDuration = overrides?.durationSec ?? sourceDuration;
+    const effectiveVideoUrl = overrides?.videoUrl ?? uploadedVideoUrl;
+    const safeCount = clampNumber(Math.round(targetReelCount || 4), 1, 20);
 
-    const objectUrl = URL.createObjectURL(file);
-    setUploadedVideoUrl(objectUrl);
-
-    const probe = document.createElement('video');
-    probe.preload = 'metadata';
-    probe.onloadedmetadata = () => {
-      if (Number.isFinite(probe.duration) && probe.duration > 0) {
-        setSourceDuration(Math.round(probe.duration));
-      }
-    };
-    probe.src = objectUrl;
-
-    setIsTranscribing(true);
-    setStudioNotice('Extracting audio track and transcribing speech...');
-    try {
-      const { audioBase64, mimeType, durationSec } = await extractAudioBase64(file, 45);
-      if (durationSec > 0) setSourceDuration(durationSec);
-
-      const res = await fetch('/api/ai/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ audioBase64, mimeType }),
-      });
-      const data = (await res.json()) as { transcript?: string; error?: string };
-      if (!res.ok || !data.transcript) {
-        throw new Error(data.error || 'Could not transcribe audio track.');
-      }
-      setSourceTranscript(data.transcript);
-      setStudioNotice('Automatic transcript ready. Click Generate reels to create polished clips.');
-    } catch (error) {
-      setStudioError(
-        error instanceof Error
-          ? `${error.message} You can also paste or edit the transcript below.`
-          : 'Audio transcription unavailable. You can paste the transcript below.'
-      );
-      setStudioNotice('');
-    } finally {
-      setIsTranscribing(false);
-    }
-  };
-
-  const handleGenerateReels = async () => {
-    setStudioError('');
-    setStudioNotice('');
-    if (sourceTranscript.trim().length < 15) {
+    if (effectiveTranscript.length < 15) {
       setStudioError('Upload a video with speech or paste a transcript (at least 15 characters) first.');
       return;
     }
 
     setIsGenerating(true);
+    setStudioNotice(
+      overrides?.autoTriggered
+        ? `AI editor is analyzing the best moments to create ${safeCount} high-retention reels...`
+        : `Analyzing transcript for the top ${safeCount} viral moments...`
+    );
     try {
       const res = await fetch('/api/ai/generate-reels', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: sourceTitle.trim() || 'Untitled Long Video',
-          transcript: sourceTranscript.trim(),
-          durationSec: sourceDuration,
-          targetCount: targetReelCount,
+          title: effectiveTitle,
+          transcript: effectiveTranscript,
+          durationSec: effectiveDuration,
+          targetCount: safeCount,
           monthKey: activeMonthKey,
         }),
       });
@@ -273,6 +261,7 @@ export function StudioView({
           title: string;
           hook: string;
           description: string;
+          engagementReason?: string;
           startSec: number;
           endSec: number;
           recommendedPlatforms: string[];
@@ -291,13 +280,13 @@ export function StudioView({
       const project: LongVideoProject = {
         id: projectId,
         ownerId,
-        title: sourceTitle.trim() || 'Untitled Long Video',
-        sourceType: uploadedVideoUrl ? 'upload' : 'transcript',
-        durationSec: sourceDuration,
-        transcript: sourceTranscript.trim().slice(0, 14000),
+        title: effectiveTitle,
+        sourceType: effectiveVideoUrl ? 'upload' : 'transcript',
+        durationSec: effectiveDuration,
+        transcript: effectiveTranscript.slice(0, 14000),
         thumbnailUrl: STUDIO_MEDIA.longVideoThumb,
         reelCount: data.reels.length,
-        localVideoUrl: uploadedVideoUrl || undefined,
+        localVideoUrl: effectiveVideoUrl || undefined,
       };
 
       const fallbackThumbs = [
@@ -309,12 +298,15 @@ export function StudioView({
 
       const [yearStr, monthStr] = activeMonthKey.split('-');
       const maxDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
+      const newInsights: Record<string, { label?: string; reason: string }> = {};
+      const baseTs = Date.now();
 
       const generatedReels: ReelRecord[] = data.reels.map((item, idx) => {
+        const reelId = `reel_${baseTs}_${idx}`;
         const start = Math.max(0, Math.round(item.startSec || idx * 45));
-        const end = Math.max(start + 20, Math.min(sourceDuration, Math.round(item.endSec || start + 35)));
+        const end = Math.max(start + 20, Math.min(effectiveDuration, Math.round(item.endSec || start + 35)));
         const dur = Math.max(10, end - start);
-        const day = String(clampNumber(Number(item.suggestedDay || 5 + idx * 6), 1, maxDay)).padStart(2, '0');
+        const day = String(clampNumber(Number(item.suggestedDay || 2 + ((idx * 3) % Math.max(1, maxDay - 2))), 1, maxDay)).padStart(2, '0');
         const validPlatforms = (item.recommendedPlatforms || ['instagram'])
           .filter((p): p is SocialPlatform =>
             ['instagram', 'youtube', 'tiktok', 'linkedin'].includes(p)
@@ -328,8 +320,15 @@ export function StudioView({
           emphasisWord: String(seg.emphasisWord || '').slice(0, 40),
         }));
 
+        if (item.engagementReason) {
+          newInsights[reelId] = {
+            label: `Top moment #${idx + 1}`,
+            reason: item.engagementReason,
+          };
+        }
+
         return {
-          id: `reel_${Date.now()}_${idx}`,
+          id: reelId,
           ownerId,
           projectId,
           title: String(item.title || `Clip ${idx + 1}`).slice(0, 140),
@@ -373,17 +372,304 @@ export function StudioView({
           comments: 0,
           shares: 0,
           watchRate: 0,
-          localVideoUrl: uploadedVideoUrl || undefined,
+          localVideoUrl: effectiveVideoUrl || undefined,
         };
       });
 
+      setEngagementInsights((prev) => ({ ...prev, ...newInsights }));
       await onCreateGeneratedBatch(project, generatedReels);
       setSourceOpen(false);
-      setStudioNotice(`Created ${generatedReels.length} polished reels with animated captions.`);
+      notify(
+        overrides?.autoTriggered
+          ? `AI analyzed video & created ${generatedReels.length} reels from best moments`
+          : `Created ${generatedReels.length} high-retention reels`
+      );
+      setStudioNotice(
+        `Created ${generatedReels.length} reels ranked from the best high-view, high-like moments.`
+      );
     } catch (error) {
       setStudioError(error instanceof Error ? error.message : 'Failed to generate reels.');
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handleVideoUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setStudioError('');
+    setStudioNotice('');
+    setUploadedFileName(file.name);
+    const derivedTitle = sourceTitle.trim() || file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+    if (!sourceTitle.trim()) {
+      setSourceTitle(derivedTitle);
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    setUploadedVideoUrl(objectUrl);
+
+    let measuredDuration = sourceDuration;
+    const probe = document.createElement('video');
+    probe.preload = 'metadata';
+    probe.onloadedmetadata = () => {
+      if (Number.isFinite(probe.duration) && probe.duration > 0) {
+        measuredDuration = Math.round(probe.duration);
+        setSourceDuration(measuredDuration);
+      }
+    };
+    probe.src = objectUrl;
+
+    setIsTranscribing(true);
+    setStudioNotice(
+      autoAnalyzeOnUpload
+        ? 'Transcribing speech so AI editor can auto-pick your highest-retention reels...'
+        : 'Extracting audio track and transcribing speech...'
+    );
+    try {
+      const { audioBase64, mimeType, durationSec } = await extractAudioBase64(file, 45);
+      if (durationSec > 0) {
+        measuredDuration = durationSec;
+        setSourceDuration(durationSec);
+      }
+
+      const res = await fetch('/api/ai/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audioBase64, mimeType }),
+      });
+      const data = (await res.json()) as { transcript?: string; error?: string };
+      if (!res.ok || !data.transcript) {
+        throw new Error(data.error || 'Could not transcribe audio track.');
+      }
+      setSourceTranscript(data.transcript);
+      setIsTranscribing(false);
+
+      if (autoAnalyzeOnUpload) {
+        await runGenerateReels({
+          title: derivedTitle,
+          transcript: data.transcript,
+          durationSec: measuredDuration,
+          videoUrl: objectUrl,
+          autoTriggered: true,
+        });
+      } else {
+        setStudioNotice('Transcript ready. Adjust reel count and click Generate reels.');
+      }
+    } catch (error) {
+      setStudioError(
+        error instanceof Error
+          ? `${error.message} You can also paste or edit the transcript below.`
+          : 'Audio transcription unavailable. You can paste the transcript below.'
+      );
+      setStudioNotice('');
+      setIsTranscribing(false);
+    }
+  };
+
+  const handleGenerateReels = () => void runGenerateReels();
+
+  const handleCreateVariations = async () => {
+    setVariationError('');
+    setVariationNotice('');
+    const sourceProject =
+      (activeReel ? projects.find((p) => p.id === activeReel.projectId) : null) ?? projects[0] ?? null;
+    const videoTranscript = sourceTranscript.trim() || sourceProject?.transcript || '';
+    const videoTitle = sourceTitle.trim() || sourceProject?.title || activeReel?.title || 'Uploaded video';
+    const videoDuration = sourceDuration || sourceProject?.durationSec || 600;
+    const useVideo = variationSource === 'video';
+
+    if (useVideo && videoTranscript.length < 15) {
+      setVariationError('Upload a video or paste a transcript first to generate video-wide variations.');
+      return;
+    }
+    if (!useVideo && !activeReel) {
+      setVariationError('Select a reel first to create variations from it.');
+      return;
+    }
+
+    const safeCount = clampNumber(Math.round(variationCount || 3), 1, 12);
+    setIsCreatingVariations(true);
+    try {
+      const res = await fetch('/api/ai/reel-variations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceMode: useVideo ? 'video' : 'reel',
+          reel: activeReel
+            ? {
+                title: activeReel.title,
+                hook: activeReel.hook,
+                description: activeReel.description,
+                durationSec: activeReel.durationSec,
+                captions: activeReel.captions,
+              }
+            : undefined,
+          video: useVideo
+            ? {
+                title: videoTitle,
+                transcript: videoTranscript,
+                durationSec: videoDuration,
+              }
+            : undefined,
+          variationCount: safeCount,
+          angleFocus: variationGoal,
+          monthKey: activeMonthKey,
+        }),
+      });
+
+      const data = (await res.json()) as {
+        variations?: Array<{
+          title: string;
+          angleLabel?: string;
+          engagementReason?: string;
+          hook: string;
+          description: string;
+          startSec: number;
+          endSec: number;
+          recommendedPlatforms: string[];
+          recommendedAnimation?: CaptionAnimation;
+          recommendedPreset?: CaptionPreset;
+          recommendedPlacement?: CaptionPlacement;
+          recommendedAspectRatio?: '9:16' | '16:9' | '1:1' | '4:5';
+          suggestedDay: number;
+          suggestedTime: string;
+          captions: CaptionSegment[];
+        }>;
+        error?: string;
+      };
+
+      if (!res.ok || !data.variations || data.variations.length === 0) {
+        throw new Error(data.error || 'No variations returned.');
+      }
+
+      const fallbackThumbs = [
+        activeReel?.thumbnailUrl || STUDIO_MEDIA.founderReel,
+        STUDIO_MEDIA.workshopReel,
+        STUDIO_MEDIA.deskReel,
+        STUDIO_MEDIA.keynoteReel,
+      ];
+      const validAnims: CaptionAnimation[] = ['none', 'pop', 'slide_up', 'bounce', 'typewriter', 'karaoke', 'fade'];
+      const validPresets: CaptionPreset[] = ['clean_box', 'bold_outline', 'highlight_active', 'minimal_shadow'];
+      const validPlacements: CaptionPlacement[] = ['top', 'center', 'bottom'];
+      const validRatios = ['9:16', '16:9', '1:1', '4:5'] as const;
+      const [yearStr, monthStr] = activeMonthKey.split('-');
+      const maxDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
+      const baseTs = Date.now();
+      const newInsights: Record<string, { label?: string; reason: string }> = {};
+
+      const projectId =
+        (!useVideo && activeReel?.projectId) || sourceProject?.id || `proj_var_${baseTs}`;
+      const projectRecord: LongVideoProject = sourceProject ?? {
+        id: projectId,
+        ownerId,
+        title: videoTitle,
+        sourceType: uploadedVideoUrl ? 'upload' : 'transcript',
+        durationSec: videoDuration,
+        transcript: videoTranscript.slice(0, 14000),
+        thumbnailUrl: STUDIO_MEDIA.longVideoThumb,
+        reelCount: data.variations.length,
+        localVideoUrl: uploadedVideoUrl || undefined,
+      };
+
+      const variationReels: ReelRecord[] = data.variations.map((item, idx) => {
+        const reelId = `reel_var_${baseTs}_${idx}`;
+        const maxDur = useVideo ? videoDuration : Math.max(20, activeReel?.durationSec || 45);
+        const start = Math.max(0, Math.round(item.startSec || 0));
+        const end = Math.max(start + 15, Math.min(maxDur, Math.round(item.endSec || start + 30)));
+        const dur = Math.max(10, end - start);
+        const day = String(clampNumber(Number(item.suggestedDay || 3 + idx * 2), 1, maxDay)).padStart(2, '0');
+        const nextPlacement = validPlacements.includes(item.recommendedPlacement as CaptionPlacement)
+          ? (item.recommendedPlacement as CaptionPlacement)
+          : activeReel?.captionStyle.placement || 'bottom';
+        const nextRatio = validRatios.includes(item.recommendedAspectRatio as (typeof validRatios)[number])
+          ? item.recommendedAspectRatio
+          : activeReel?.captionStyle.aspectRatio || '9:16';
+        const validPlatforms = (item.recommendedPlatforms || ['instagram'])
+          .filter((p): p is SocialPlatform =>
+            ['instagram', 'youtube', 'tiktok', 'linkedin'].includes(p)
+          )
+          .slice(0, 4);
+
+        const cleanedCaptions = (item.captions || []).slice(0, 40).map((seg, cIdx) => ({
+          startSec: Number(clampNumber(Number(seg.startSec ?? cIdx * 4), 0, dur - 0.5).toFixed(1)),
+          endSec: Number(clampNumber(Number(seg.endSec ?? (cIdx + 1) * 4), 0.5, dur).toFixed(1)),
+          text: String(seg.text || '...').slice(0, 220),
+          emphasisWord: String(seg.emphasisWord || '').slice(0, 40),
+        }));
+
+        if (item.engagementReason || item.angleLabel) {
+          newInsights[reelId] = {
+            label: item.angleLabel || `Variation ${idx + 1}`,
+            reason: item.engagementReason || 'Alternative hook and pacing test',
+          };
+        }
+
+        return {
+          id: reelId,
+          ownerId,
+          projectId,
+          title: String(item.title || `Variation ${idx + 1}`).slice(0, 140),
+          hook: String(item.hook || '').slice(0, 240),
+          description: String(item.description || '').slice(0, 1000),
+          startSec: start,
+          endSec: end,
+          durationSec: dur,
+          thumbnailUrl: useVideo
+            ? fallbackThumbs[idx % fallbackThumbs.length]
+            : activeReel?.thumbnailUrl || fallbackThumbs[0],
+          status: 'draft',
+          scheduledDate: `${activeMonthKey}-${day}`,
+          scheduledTime: /^\d{2}:\d{2}$/.test(item.suggestedTime || '') ? item.suggestedTime : '12:00',
+          platforms: validPlatforms.length > 0 ? validPlatforms : ['instagram'],
+          approvalGranted: false,
+          reviewNote: '',
+          captionStyle: {
+            ...(activeReel?.captionStyle || {
+              fontFamily: '"Bebas Neue", sans-serif',
+              fontSize: 32,
+              alignment: 'center' as CaptionAlignment,
+              textColor: '#FFFFFF',
+              accentColor: '#2563EB',
+              fitMode: 'cover' as VideoFitMode,
+              focalX: 50,
+              focalY: 45,
+              brandWatermark: '',
+              audioPreset: 'studio_voice' as AudioPreset,
+            }),
+            placement: nextPlacement,
+            verticalOffset: nextPlacement === 'top' ? 20 : nextPlacement === 'center' ? 52 : 76,
+            animation: validAnims.includes(item.recommendedAnimation as CaptionAnimation)
+              ? item.recommendedAnimation
+              : activeReel?.captionStyle.animation || 'pop',
+            preset: validPresets.includes(item.recommendedPreset as CaptionPreset)
+              ? (item.recommendedPreset as CaptionPreset)
+              : activeReel?.captionStyle.preset || 'highlight_active',
+            aspectRatio: nextRatio,
+          },
+          captions:
+            cleanedCaptions.length > 0
+              ? cleanedCaptions
+              : activeReel?.captions || [{ startSec: 0, endSec: 5, text: item.hook || item.title, emphasisWord: '' }],
+          views: 0,
+          likes: 0,
+          comments: 0,
+          shares: 0,
+          watchRate: 0,
+          localVideoUrl: useVideo
+            ? uploadedVideoUrl || sourceProject?.localVideoUrl || undefined
+            : activeReel?.localVideoUrl || uploadedVideoUrl || undefined,
+        };
+      });
+
+      setEngagementInsights((prev) => ({ ...prev, ...newInsights }));
+      await onCreateGeneratedBatch(projectRecord, variationReels);
+      setVariationNotice(`Created ${variationReels.length} variations and loaded the first cut.`);
+      notify(`Created ${variationReels.length} reel variations`);
+      setVariationsOpen(false);
+    } catch (error) {
+      setVariationError(error instanceof Error ? error.message : 'Could not create variations.');
+    } finally {
+      setIsCreatingVariations(false);
     }
   };
 
@@ -663,10 +949,12 @@ export function StudioView({
   return (
     <div className="space-y-5">
       {/* Studio Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Reel studio</h1>
-          <p className="text-sm text-slate-600 mt-0.5">
+          <h1 className="text-[28px] font-bold tracking-tight text-slate-900 leading-tight">
+            Reel studio
+          </h1>
+          <p className="text-sm text-slate-500 mt-1">
             {projects.length > 0
               ? `${projects[0].title} · ${reels.length} ready clips`
               : 'Turn any long video into polished, captioned, multi-platform reels.'}
@@ -675,16 +963,40 @@ export function StudioView({
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            onClick={() => setSourceOpen((o) => !o)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => {
+              setSourceOpen((o) => {
+                const next = !o;
+                if (next) setVariationsOpen(false);
+                return next;
+              });
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
           >
             <Upload className="w-4 h-4" />
             {sourceOpen ? 'Hide importer' : 'Import long video'}
           </button>
           <button
             type="button"
+            onClick={() => {
+              setVariationsOpen((o) => {
+                const next = !o;
+                if (next) setSourceOpen(false);
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              variationsOpen
+                ? 'border-blue-600 bg-blue-50 text-blue-700'
+                : 'border-slate-200/90 bg-white text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+            }`}
+          >
+            <Copy className="w-4 h-4" />
+            Create variations
+          </button>
+          <button
+            type="button"
             onClick={onOpenThumbnails}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200/90 rounded-lg hover:bg-slate-50 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             YouTube thumbnail
           </button>
@@ -692,7 +1004,7 @@ export function StudioView({
             <button
               type="button"
               onClick={handleDownloadSrt}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200/90 rounded-lg hover:bg-slate-50 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-4 h-4" />
               SRT
@@ -703,16 +1015,16 @@ export function StudioView({
 
       {/* Long Video Importer */}
       {sourceOpen && (
-        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        <section className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900">Convert long video into polished reels</h2>
-              <p className="text-sm text-slate-600">
-                Upload an MP4/MOV/WebM file for automatic transcription, or paste your script below.
+              <p className="text-sm text-slate-500 mt-0.5">
+                Upload an MP4, MOV, or WebM file for automatic transcription, or paste your script below.
               </p>
             </div>
-            <span className="text-xs text-slate-500">
-              Auto-reframe · Animated captions · Pro audio
+            <span className="text-xs text-slate-500 font-medium">
+              01 Upload · 02 Auto-caption · 03 Reframe & polish
             </span>
           </div>
 
@@ -749,9 +1061,9 @@ export function StudioView({
                 )}
               </button>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-3">
                 <label className="block">
-                  <span className="text-xs font-medium text-slate-600">Length (sec)</span>
+                  <span className="text-xs font-medium text-slate-600">Video length (sec)</span>
                   <input
                     type="number"
                     min={30}
@@ -761,17 +1073,51 @@ export function StudioView({
                     className="mt-1 w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900"
                   />
                 </label>
-                <label className="block">
-                  <span className="text-xs font-medium text-slate-600">Reels count</span>
-                  <select
-                    value={targetReelCount}
-                    onChange={(e) => setTargetReelCount(Number(e.target.value))}
-                    className="mt-1 w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900"
-                  >
-                    <option value={2}>2 reels</option>
-                    <option value={3}>3 reels</option>
-                    <option value={4}>4 reels</option>
-                  </select>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-slate-600">Reels to create (1–20)</span>
+                    <span className="text-[11px] font-mono tabular-nums text-blue-600 font-semibold">
+                      {targetReelCount} reels
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {[3, 5, 8, 12].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setTargetReelCount(preset)}
+                        className={`flex-1 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer ${
+                          targetReelCount === preset
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      aria-label="Custom reel count"
+                      min={1}
+                      max={20}
+                      value={targetReelCount}
+                      onChange={(e) => setTargetReelCount(clampNumber(Math.round(Number(e.target.value) || 1), 1, 20))}
+                      className="w-16 px-2 py-1.5 text-xs font-mono tabular-nums text-center border border-slate-200 rounded-md bg-white text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 pt-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoAnalyzeOnUpload}
+                    onChange={(e) => setAutoAnalyzeOnUpload(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-blue-600 rounded shrink-0"
+                  />
+                  <span className="text-xs text-slate-600 leading-snug">
+                    Auto-analyze on upload and create reels from best high-view, high-like moments
+                  </span>
                 </label>
               </div>
             </div>
@@ -790,13 +1136,13 @@ export function StudioView({
 
               <label className="block">
                 <span className="text-xs font-medium text-slate-600">
-                  Transcript {isTranscribing ? '(transcribing...)' : ''}
+                  Transcript {isTranscribing ? '(transcribing speech...)' : isGenerating ? '(AI picking best moments...)' : ''}
                 </span>
                 <textarea
                   rows={4}
                   value={sourceTranscript}
                   onChange={(e) => setSourceTranscript(e.target.value)}
-                  placeholder="Upload a video to transcribe automatically, or paste your transcript notes..."
+                  placeholder="Upload a video to auto-transcribe and auto-generate your top reels, or paste your transcript notes..."
                   className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 resize-y"
                 />
               </label>
@@ -814,7 +1160,7 @@ export function StudioView({
                     onClick={() => {
                       setSourceTitle('How Small Creative Teams Win With Editorial Cadence');
                       setSourceTranscript(
-                        'Every creator thinks they need to film every single day to stay visible. In reality, publishing rushed clips hurts retention faster than taking a quiet week. When we record one thoughtful 20-minute session per week, pull four crisp insights, and burn clean captions into each vertical cut, our watch rate jumps from 38% to 72%. Your audience feels the respect you put into clarity and pacing.'
+                        'Every creator thinks they need to film every single day to stay visible. In reality, publishing rushed clips hurts retention faster than taking a quiet week. When we record one thoughtful 20-minute session per week, pull six crisp insights, and burn clean captions into each vertical cut, our watch rate jumps from 38% to 72%. The real secret is opening with the sharpest opinion in the first two seconds, cutting every throat-clearing pause, and ending with a single clear takeaway your viewers want to save and share.'
                       );
                       setSourceDuration(1200);
                     }}
@@ -826,10 +1172,10 @@ export function StudioView({
                     type="button"
                     disabled={isGenerating || isTranscribing}
                     onClick={handleGenerateReels}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <Wand2 className="w-4 h-4" />
-                    {isGenerating ? 'Generating...' : 'Generate reels'}
+                    {isGenerating ? 'Analyzing best parts...' : `Generate ${targetReelCount} reels`}
                   </button>
                 </div>
               </div>
@@ -838,9 +1184,150 @@ export function StudioView({
         </section>
       )}
 
+      {/* Reel Variations Builder Panel */}
+      {variationsOpen && (
+        <section className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Create reel variations</h2>
+              <p className="text-sm text-slate-500 mt-0.5">
+                Analyze the selected reel or your uploaded video to generate distinct hooks, pacing, and platform cuts for more views and likes.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVariationsOpen(false)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-5 space-y-4">
+              <div>
+                <span className="block text-xs font-semibold text-slate-700 mb-2">Analyze source</span>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setVariationSource('reel')}
+                    className={`py-2 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                      variationSource === 'reel' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Selected reel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVariationSource('video')}
+                    className={`py-2 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                      variationSource === 'video' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Uploaded video
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1.5 truncate">
+                  {variationSource === 'reel'
+                    ? activeReel
+                      ? `Source: ${activeReel.title}`
+                      : 'No reel selected'
+                    : sourceTranscript.trim().length >= 15
+                      ? `Source: ${sourceTitle || uploadedFileName || 'Uploaded video transcript'}`
+                      : projects[0]?.transcript
+                        ? `Source: ${projects[0].title}`
+                        : 'Upload a video or paste transcript first'}
+                </p>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-xs font-semibold text-slate-700">Variations count (1–12)</span>
+                  <span className="text-[11px] font-mono tabular-nums text-blue-600 font-semibold">
+                    {variationCount} cuts
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {[2, 3, 5, 8].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setVariationCount(n)}
+                      className={`flex-1 py-1.5 text-xs font-semibold rounded-md border cursor-pointer transition-colors ${
+                        variationCount === n
+                          ? 'border-blue-600 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    aria-label="Custom variation count"
+                    min={1}
+                    max={12}
+                    value={variationCount}
+                    onChange={(e) => setVariationCount(clampNumber(Math.round(Number(e.target.value) || 1), 1, 12))}
+                    className="w-16 px-2 py-1.5 text-xs font-mono tabular-nums text-center border border-slate-200 rounded-md bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 space-y-3">
+              <div>
+                <span className="block text-xs font-semibold text-slate-700 mb-2">Creative focus</span>
+                <div className="flex flex-wrap gap-1.5 mb-2.5">
+                  {VARIATION_ANGLES.map((angle) => (
+                    <button
+                      key={angle.label}
+                      type="button"
+                      onClick={() => setVariationGoal(angle.prompt)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                        variationGoal === angle.prompt
+                          ? 'border-blue-600 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                      }`}
+                    >
+                      {angle.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={variationGoal}
+                  onChange={(e) => setVariationGoal(e.target.value.slice(0, 300))}
+                  placeholder="Describe the angle, hook style, or target audience..."
+                  className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="text-xs">
+                  {variationError && <span className="text-red-600 font-medium">{variationError}</span>}
+                  {!variationError && variationNotice && (
+                    <span className="text-emerald-700 font-medium">{variationNotice}</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={isCreatingVariations}
+                  onClick={() => void handleCreateVariations()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <Copy className="w-4 h-4" />
+                  {isCreatingVariations ? 'Creating variations...' : `Generate ${variationCount} variations`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* No-Code AI Editor Bar */}
       {activeReel && (
-        <section className="bg-white border border-slate-200 rounded-xl px-4 py-3 space-y-2.5">
+        <section className="bg-white border border-slate-200/90 rounded-2xl px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] focus-within:border-blue-400 focus-within:ring-4 focus-within:ring-blue-500/[0.08] transition-all space-y-2.5">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -848,18 +1335,20 @@ export function StudioView({
             }}
             className="flex flex-wrap sm:flex-nowrap items-center gap-2.5"
           >
-            <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
+            <span className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4" />
+            </span>
             <input
               type="text"
               value={aiCommand}
               onChange={(e) => setAiCommand(e.target.value)}
-              placeholder="Ask AI editor anything — e.g., “Tighten hook, remove filler words, add bounce captions”"
+              placeholder="Ask AI editor — e.g., “Tighten hook, remove filler words, add bounce captions”"
               className="flex-1 min-w-[200px] text-sm bg-transparent text-slate-900 placeholder:text-slate-400 focus:outline-none"
             />
             <button
               type="submit"
               disabled={isAiEditing}
-              className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               {isAiEditing ? 'Editing...' : 'Apply edit'}
             </button>
@@ -867,25 +1356,26 @@ export function StudioView({
               type="button"
               disabled={isAiEditing}
               onClick={() => void handleRunAiEditor('Auto-polish this reel for maximum watch retention, clean captions, energetic animation, and studio voice audio.')}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3.5 py-2 text-xs font-semibold text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               Auto-polish
             </button>
           </form>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs pl-10">
             <div className="flex flex-wrap items-center gap-1.5">
-              {QUICK_AI_PROMPTS.map((chip) => (
-                <button
-                  key={chip}
-                  type="button"
-                  disabled={isAiEditing}
-                  onClick={() => void handleRunAiEditor(chip)}
-                  className="text-slate-500 hover:text-blue-700 transition-colors cursor-pointer"
-                >
-                  {chip}
-                  <span aria-hidden="true" className="ml-1.5 text-slate-300">·</span>
-                </button>
+              {QUICK_AI_PROMPTS.map((chip, idx) => (
+                <React.Fragment key={chip}>
+                  {idx > 0 && <span aria-hidden="true" className="text-slate-300">·</span>}
+                  <button
+                    type="button"
+                    disabled={isAiEditing}
+                    onClick={() => void handleRunAiEditor(chip)}
+                    className="text-slate-500 hover:text-blue-600 transition-colors cursor-pointer"
+                  >
+                    {chip}
+                  </button>
+                </React.Fragment>
               ))}
             </div>
             {(aiEditError || aiEditSummary) && (
@@ -897,7 +1387,7 @@ export function StudioView({
                   <button
                     type="button"
                     onClick={() => void handleUndoAiEdit()}
-                    className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-900 font-semibold cursor-pointer"
                   >
                     <Undo2 className="w-3 h-3" />
                     Undo
@@ -1003,7 +1493,7 @@ export function StudioView({
               </div>
             )}
 
-            <div className="space-y-2 max-h-[680px] overflow-y-auto pr-1">
+            <div className="space-y-2.5 max-h-[680px] overflow-y-auto studio-scroll pr-1">
               {reels.map((clip) => {
                 const isActive = clip.id === activeReel.id;
                 const isChecked = selectedIds.has(clip.id);
@@ -1015,12 +1505,12 @@ export function StudioView({
                     onClick={() =>
                       selectMode ? toggleSelectReel(clip.id) : onSelectReel(clip.id)
                     }
-                    className={`w-full text-left flex gap-3 p-2.5 rounded-xl border transition-colors cursor-pointer ${
+                    className={`w-full text-left flex gap-3 p-2.5 rounded-xl border transition-all duration-150 cursor-pointer group ${
                       selectMode && isChecked
-                        ? 'bg-red-50/40 border-red-400'
+                        ? 'bg-red-50/60 border-red-400'
                         : isActive && !selectMode
-                          ? 'bg-white border-blue-600'
-                          : 'bg-white border-slate-200 hover:border-slate-300'
+                          ? 'bg-slate-900 border-slate-900 text-white shadow-[0_8px_20px_-8px_rgba(15,23,42,0.45)]'
+                          : 'bg-white border-slate-200/90 hover:border-slate-300 hover:shadow-xs'
                     }`}
                   >
                     {selectMode && (
@@ -1036,20 +1526,47 @@ export function StudioView({
                         </span>
                       </div>
                     )}
-                    <img
-                      src={clip.thumbnailUrl}
-                      alt={clip.title}
-                      referrerPolicy="no-referrer"
-                      className="w-12 h-20 rounded-md object-cover shrink-0 bg-slate-900"
-                    />
+                    <div className="relative w-14 h-[84px] rounded-lg overflow-hidden shrink-0 bg-slate-950">
+                      <img
+                        src={clip.thumbnailUrl}
+                        alt={clip.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
+                      />
+                      <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-white leading-none">
+                        {formatTimecode(clip.durationSec)}
+                      </span>
+                    </div>
                     <div className="min-w-0 flex-1 flex flex-col justify-between py-0.5">
-                      <p className="text-sm font-medium text-slate-900 line-clamp-2 leading-snug">
+                      <p
+                        className={`text-[13.5px] font-semibold line-clamp-2 leading-snug ${
+                          isActive && !selectMode ? 'text-white' : 'text-slate-900'
+                        }`}
+                      >
                         {clip.title}
                       </p>
-                      <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-1">
-                        <span className="font-mono tabular-nums">{formatTimecode(clip.durationSec)}</span>
+                      <div
+                        className={`flex items-center gap-1.5 text-xs mt-1 ${
+                          isActive && !selectMode ? 'text-slate-300' : 'text-slate-500'
+                        }`}
+                      >
+                        <span className={isActive && !selectMode ? 'text-blue-300 font-medium' : statusInfo.textClass}>
+                          {statusInfo.label.split(' ')[0]}
+                        </span>
                         <span aria-hidden="true">·</span>
-                        <span className={statusInfo.textClass}>{statusInfo.label.split(' ')[0]}</span>
+                        <span className="font-mono tabular-nums">{clip.captionStyle.aspectRatio || '9:16'}</span>
+                        {engagementInsights[clip.id]?.label && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={`truncate ${
+                                isActive && !selectMode ? 'text-amber-300' : 'text-amber-700'
+                              }`}
+                            >
+                              {engagementInsights[clip.id].label}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                   </button>
@@ -1058,21 +1575,23 @@ export function StudioView({
             </div>
           </aside>
 
-          {/* Center: Multi-Format Live Preview */}
-          <div className="xl:col-span-4 flex flex-col items-center bg-white border border-slate-200 rounded-xl p-6">
-            <div className="w-full flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2 text-xs text-slate-500">
-                <span className={`${STATUS_META[activeReel.status].textClass} font-medium`}>
+          {/* Center: Dark Screening Stage Live Preview */}
+          <div className="xl:col-span-4 flex flex-col items-center screening-stage rounded-2xl p-5 sm:p-6 shadow-[0_14px_34px_-16px_rgba(15,23,42,0.55)] ring-1 ring-white/[0.06]">
+            <div className="w-full flex items-center justify-between mb-5">
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <span className="font-semibold text-white">
                   {STATUS_META[activeReel.status].label}
                 </span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">{activeReel.captionStyle.aspectRatio || '9:16'}</span>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <span className="font-mono tabular-nums text-slate-400">
+                  {activeReel.captionStyle.aspectRatio || '9:16'}
+                </span>
               </div>
               <button
                 type="button"
                 onClick={() => setShowSafeZones((s) => !s)}
-                className={`text-xs font-medium cursor-pointer ${
-                  showSafeZones ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
+                className={`text-xs font-medium cursor-pointer transition-colors ${
+                  showSafeZones ? 'text-blue-400' : 'text-slate-400 hover:text-white'
                 }`}
               >
                 {showSafeZones ? 'Hide guides' : 'Safe guides'}
@@ -1082,15 +1601,26 @@ export function StudioView({
             <ReelCanvasPreview
               reel={activeReel}
               showSafeZones={showSafeZones}
+              variant="dark"
               onTimeUpdate={setCurrentPlaySec}
               externalSeekSec={seekSec}
               enableExport
             />
 
+            {engagementInsights[activeReel.id] && (
+              <div className="w-full mt-4 pt-3.5 border-t border-white/[0.08] text-xs text-slate-300 leading-relaxed">
+                <span className="font-semibold text-amber-300">
+                  {engagementInsights[activeReel.id].label || 'AI highlight'}
+                </span>
+                <span aria-hidden="true" className="mx-1.5 text-slate-600">·</span>
+                <span>{engagementInsights[activeReel.id].reason}</span>
+              </div>
+            )}
+
             {activeReel.status !== 'published' && (
-              <div className="w-full mt-5 pt-4 border-t border-slate-100 flex items-center justify-between gap-2">
-                <span className="text-xs text-slate-500 truncate">
-                  {saveMessage || 'Changes saved automatically'}
+              <div className="w-full mt-6 pt-4 border-t border-white/[0.09] flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-400 truncate">
+                  {saveMessage || 'Saved automatically'}
                 </span>
                 <button
                   type="button"
@@ -1098,7 +1628,7 @@ export function StudioView({
                     void onSubmitForApproval(activeReel.id);
                     notify('Sent to approvals queue');
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-500 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                 >
                   <Send className="w-3.5 h-3.5" />
                   {activeReel.status === 'pending_approval' ? 'In review' : 'Send for approval'}
@@ -1108,8 +1638,8 @@ export function StudioView({
           </div>
 
           {/* Right: 5-Tab Creator Controls */}
-          <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="flex items-center gap-1 p-1.5 border-b border-slate-200 bg-slate-50/70 overflow-x-auto">
+          <section className="xl:col-span-5 bg-white border border-slate-200/90 rounded-2xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+            <div className="flex items-center gap-1 p-1.5 border-b border-slate-200/80 bg-slate-50/90 overflow-x-auto">
               {(
                 [
                   { id: 'style', label: 'Style' },
@@ -1123,10 +1653,10 @@ export function StudioView({
                   key={tab.id}
                   type="button"
                   onClick={() => setRightTab(tab.id)}
-                  className={`flex-1 py-2 px-2.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`flex-1 py-2 px-2.5 text-xs font-semibold rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                     rightTab === tab.id
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                      : 'text-slate-500 hover:text-slate-900'
                   }`}
                 >
                   {tab.label}
@@ -1134,7 +1664,7 @@ export function StudioView({
               ))}
             </div>
 
-            <div className="p-5 sm:p-6 space-y-6 max-h-[650px] overflow-y-auto">
+            <div className="p-5 sm:p-6 space-y-6 max-h-[660px] overflow-y-auto studio-scroll">
               {/* TAB 1: Font, Size, Placement, Animation, Watermark */}
               {rightTab === 'style' && (
                 <>
@@ -1313,43 +1843,19 @@ export function StudioView({
                       ))}
                     </div>
 
-                    <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <span className="block text-xs font-medium text-slate-600 mb-2">Text color</span>
-                        <div className="flex items-center gap-2">
-                          {TEXT_SWATCHES.map((hex) => (
-                            <button
-                              key={hex}
-                              type="button"
-                              onClick={() => handleStyleChange({ textColor: hex })}
-                              className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer ${
-                                activeReel.captionStyle.textColor === hex ? 'border-blue-600 ring-2 ring-blue-100' : 'border-slate-300'
-                              }`}
-                              style={{ backgroundColor: hex }}
-                            >
-                              {activeReel.captionStyle.textColor === hex && <Check className="w-3 h-3 text-slate-900" />}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div>
-                        <span className="block text-xs font-medium text-slate-600 mb-2">Accent</span>
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {ACCENT_SWATCHES.map((hex) => (
-                            <button
-                              key={hex}
-                              type="button"
-                              onClick={() => handleStyleChange({ accentColor: hex })}
-                              className={`w-6 h-6 rounded-full flex items-center justify-center cursor-pointer ${
-                                activeReel.captionStyle.accentColor === hex ? 'ring-2 ring-offset-1 ring-blue-500' : ''
-                              }`}
-                              style={{ backgroundColor: hex }}
-                            >
-                              {activeReel.captionStyle.accentColor === hex && <Check className="w-3 h-3 text-white" />}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <ColorPanel
+                        label="Text color"
+                        value={activeReel.captionStyle.textColor}
+                        presets={TEXT_SWATCHES}
+                        onChange={(hex) => handleStyleChange({ textColor: hex })}
+                      />
+                      <ColorPanel
+                        label="Accent color"
+                        value={activeReel.captionStyle.accentColor}
+                        presets={ACCENT_SWATCHES}
+                        onChange={(hex) => handleStyleChange({ accentColor: hex })}
+                      />
                     </div>
 
                     <label className="block">
@@ -1374,22 +1880,39 @@ export function StudioView({
                       <Maximize2 className="w-3.5 h-3.5 text-slate-500" />
                       <span className="text-xs font-semibold text-slate-800">Resize for any platform</span>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-2 gap-2.5">
                       {ASPECT_RATIO_OPTIONS.map((opt) => {
                         const selected = (activeReel.captionStyle.aspectRatio || '9:16') === opt.id;
+                        const wireClass =
+                          opt.id === '9:16'
+                            ? 'w-4 h-7'
+                            : opt.id === '4:5'
+                              ? 'w-5 h-6'
+                              : opt.id === '1:1'
+                                ? 'w-6 h-6'
+                                : 'w-8 h-[18px]';
                         return (
                           <button
                             key={opt.id}
                             type="button"
                             onClick={() => handleStyleChange({ aspectRatio: opt.id })}
-                            className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                            className={`p-3 rounded-xl border text-left transition-all flex items-center gap-3 cursor-pointer ${
                               selected
-                                ? 'border-blue-600 bg-blue-50/40'
+                                ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600/20'
                                 : 'border-slate-200 bg-white hover:border-slate-300'
                             }`}
                           >
-                            <span className="block text-xs font-semibold text-slate-900">{opt.label}</span>
-                            <span className="block text-[11px] text-slate-500 mt-0.5">{opt.platforms}</span>
+                            <span className="w-9 h-8 flex items-center justify-center shrink-0">
+                              <span
+                                className={`${wireClass} rounded-[3px] border-2 transition-colors ${
+                                  selected ? 'border-blue-600 bg-blue-100/70' : 'border-slate-300 bg-slate-50'
+                                }`}
+                              />
+                            </span>
+                            <span className="min-w-0">
+                              <span className="block text-xs font-semibold text-slate-900">{opt.label}</span>
+                              <span className="block text-[11px] text-slate-500 mt-0.5 truncate">{opt.platforms}</span>
+                            </span>
                           </button>
                         );
                       })}
@@ -1491,13 +2014,25 @@ export function StudioView({
                       {allBrandTemplates.map((tpl) => (
                         <div
                           key={tpl.id}
-                          className="p-3 rounded-lg border border-slate-200 flex items-center justify-between gap-2"
+                          className="p-3 rounded-xl border border-slate-200/90 hover:border-slate-300 transition-colors flex items-center justify-between gap-2.5"
                         >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-900 truncate">{tpl.name}</p>
-                            <p className="text-[11px] text-slate-500 truncate">
-                              {tpl.captionStyle.aspectRatio || '9:16'} · {tpl.captionStyle.animation || 'pop'} · {tpl.handle || 'No handle'}
-                            </p>
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className="w-9 h-9 rounded-lg flex items-center justify-center text-sm font-bold shrink-0 ring-1 ring-black/10"
+                              style={{
+                                backgroundColor: tpl.captionStyle.accentColor || '#2563EB',
+                                color: tpl.captionStyle.textColor || '#FFFFFF',
+                                fontFamily: tpl.captionStyle.fontFamily,
+                              }}
+                            >
+                              Aa
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-slate-900 truncate">{tpl.name}</p>
+                              <p className="text-[11px] text-slate-500 truncate">
+                                {tpl.captionStyle.aspectRatio || '9:16'} · {tpl.captionStyle.animation || 'pop'} · {tpl.handle || 'No handle'}
+                              </p>
+                            </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
@@ -1506,7 +2041,7 @@ export function StudioView({
                                 handleStyleChange({ ...tpl.captionStyle, brandWatermark: tpl.handle || tpl.captionStyle.brandWatermark });
                                 notify(`Applied ${tpl.name}`);
                               }}
-                              className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 rounded-md hover:bg-blue-100 cursor-pointer"
+                              className="px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 rounded-md hover:bg-blue-100 cursor-pointer"
                             >
                               Apply
                             </button>
@@ -1621,6 +2156,16 @@ export function StudioView({
                     <div className="space-y-2">
                       {AUDIO_PRESET_OPTIONS.map((preset) => {
                         const selected = (activeReel.captionStyle.audioPreset || 'studio_voice') === preset.id;
+                        const barHeights =
+                          preset.id === 'off'
+                            ? [6, 6, 6, 6]
+                            : preset.id === 'studio_voice'
+                              ? [10, 18, 14, 20]
+                              : preset.id === 'podcast_warm'
+                                ? [16, 14, 18, 12]
+                                : preset.id === 'crisp_broadcast'
+                                  ? [8, 20, 16, 22]
+                                  : [6, 12, 18, 14];
                         return (
                           <button
                             key={preset.id}
@@ -1629,21 +2174,34 @@ export function StudioView({
                               handleStyleChange({ audioPreset: preset.id });
                               notify(`Audio: ${preset.label}`);
                             }}
-                            className={`w-full p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                            className={`w-full p-3 rounded-xl border text-left transition-all flex items-center gap-3 cursor-pointer ${
                               selected
-                                ? 'border-blue-600 bg-blue-50/40'
+                                ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600/20'
                                 : 'border-slate-200 bg-white hover:border-slate-300'
                             }`}
                           >
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs font-semibold text-slate-900">{preset.label}</span>
-                              {preset.id !== 'off' && (
-                                <span className="text-[10px] font-mono text-slate-500 tabular-nums">
-                                  HPF {preset.highpassHz}Hz · +{preset.presenceDb}dB
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] text-slate-500 mt-0.5">{preset.description}</p>
+                            <span className="w-7 h-7 flex items-end justify-center gap-[3px] shrink-0 pb-0.5" aria-hidden="true">
+                              {barHeights.map((h, i) => (
+                                <span
+                                  key={i}
+                                  className={`w-[3px] rounded-full transition-colors ${
+                                    selected ? 'bg-blue-600' : 'bg-slate-300'
+                                  }`}
+                                  style={{ height: `${h}px` }}
+                                />
+                              ))}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-slate-900">{preset.label}</span>
+                                {preset.id !== 'off' && (
+                                  <span className="text-[10px] font-mono text-slate-500 tabular-nums shrink-0">
+                                    HPF {preset.highpassHz}Hz · +{preset.presenceDb}dB
+                                  </span>
+                                )}
+                              </span>
+                              <span className="block text-[11px] text-slate-500 mt-0.5">{preset.description}</span>
+                            </span>
                           </button>
                         );
                       })}

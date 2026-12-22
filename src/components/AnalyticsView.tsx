@@ -102,10 +102,12 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Analytics</h1>
-          <p className="text-sm text-slate-600 mt-0.5">
+          <h1 className="text-[28px] font-bold tracking-tight text-slate-900 leading-tight">
+            Analytics
+          </h1>
+          <p className="text-sm text-slate-500 mt-1">
             Track views, watch retention, and engagement across every published reel.
           </p>
         </div>
@@ -116,7 +118,7 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
               key={p}
               type="button"
               onClick={() => setPlatformFilter(p)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all whitespace-nowrap cursor-pointer ${
                 platformFilter === p
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -129,36 +131,36 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
       </div>
 
       {/* 4-Column Full-Width KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
-        <div className="p-5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200/90 rounded-2xl divide-y lg:divide-y-0 lg:divide-x divide-slate-100 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div className="p-6">
           <p className="text-xs font-medium text-slate-500">Total views</p>
-          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+          <p className="text-3xl font-bold tracking-tight text-slate-900 mt-2 font-mono tabular-nums">
             {formatCompactNumber(totals.views)}
           </p>
-          <p className="text-xs text-slate-500 mt-1">Across {totals.count} published reels</p>
+          <p className="text-xs text-slate-500 mt-1.5">Across {totals.count} published reels</p>
         </div>
-        <div className="p-5">
+        <div className="p-6">
           <p className="text-xs font-medium text-slate-500">Avg. watch rate</p>
-          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+          <p className="text-3xl font-bold tracking-tight text-slate-900 mt-2 font-mono tabular-nums">
             {totals.watchRate}%
           </p>
-          <p className="text-xs text-emerald-700 mt-1">Target benchmark 65%</p>
+          <p className="text-xs text-emerald-700 font-medium mt-1.5">Target benchmark 65%</p>
         </div>
-        <div className="p-5">
+        <div className="p-6">
           <p className="text-xs font-medium text-slate-500">Engagement rate</p>
-          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+          <p className="text-3xl font-bold tracking-tight text-slate-900 mt-2 font-mono tabular-nums">
             {totals.engagementRate}%
           </p>
-          <p className="text-xs text-slate-500 mt-1 tabular-nums">
+          <p className="text-xs text-slate-500 mt-1.5 tabular-nums">
             {formatCompactNumber(totals.likes)} likes · {formatCompactNumber(totals.shares)} shares
           </p>
         </div>
-        <div className="p-5">
+        <div className="p-6">
           <p className="text-xs font-medium text-slate-500">Published reels</p>
-          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+          <p className="text-3xl font-bold tracking-tight text-slate-900 mt-2 font-mono tabular-nums">
             {totals.count}
           </p>
-          <p className="text-xs text-slate-500 mt-1 tabular-nums">
+          <p className="text-xs text-slate-500 mt-1.5 tabular-nums">
             {reels.filter((r) => r.status === 'pending_approval').length} awaiting approval
           </p>
         </div>
@@ -175,15 +177,15 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
         <>
           {/* Charts Row */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-            <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-6">
-              <h2 className="text-sm font-semibold text-slate-900 mb-1">Views trend</h2>
+            <section className="xl:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+              <h2 className="text-sm font-bold text-slate-900 mb-1">Views trend</h2>
               <p className="text-xs text-slate-500 mb-5">Views earned per published release date</p>
               <div className="h-[260px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={timelineData} margin={{ top: 8, right: 12, left: -10, bottom: 0 }}>
                     <defs>
                       <linearGradient id="viewsFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#2563EB" stopOpacity={0.18} />
+                        <stop offset="5%" stopColor="#2563EB" stopOpacity={0.22} />
                         <stop offset="95%" stopColor="#2563EB" stopOpacity={0.01} />
                       </linearGradient>
                     </defs>
@@ -197,17 +199,21 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                     />
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#FFFFFF',
-                        border: '1px solid #E2E8F0',
-                        borderRadius: '8px',
+                        backgroundColor: '#0F172A',
+                        border: 'none',
+                        borderRadius: '10px',
+                        color: '#F8FAFC',
                         fontSize: '12px',
+                        boxShadow: '0 10px 25px -5px rgba(15,23,42,0.25)',
                       }}
+                      itemStyle={{ color: '#93C5FD' }}
+                      labelStyle={{ color: '#CBD5E1', marginBottom: '2px' }}
                     />
                     <Area
                       type="monotone"
                       dataKey="views"
                       stroke="#2563EB"
-                      strokeWidth={2}
+                      strokeWidth={2.5}
                       fill="url(#viewsFill)"
                     />
                   </AreaChart>
@@ -215,8 +221,8 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
               </div>
             </section>
 
-            <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
-              <h2 className="text-sm font-semibold text-slate-900 mb-1">Platform reach</h2>
+            <section className="xl:col-span-5 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+              <h2 className="text-sm font-bold text-slate-900 mb-1">Platform reach</h2>
               <p className="text-xs text-slate-500 mb-5">Estimated view distribution by destination</p>
               <div className="h-[260px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -230,14 +236,18 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                       tickLine={false}
                     />
                     <Tooltip
+                      cursor={{ fill: '#F1F5F9' }}
                       contentStyle={{
-                        backgroundColor: '#FFFFFF',
-                        border: '1px solid #E2E8F0',
-                        borderRadius: '8px',
+                        backgroundColor: '#0F172A',
+                        border: 'none',
+                        borderRadius: '10px',
+                        color: '#F8FAFC',
                         fontSize: '12px',
+                        boxShadow: '0 10px 25px -5px rgba(15,23,42,0.25)',
                       }}
+                      itemStyle={{ color: '#E2E8F0' }}
                     />
-                    <Bar dataKey="views" fill="#0F172A" radius={[6, 6, 0, 0]} />
+                    <Bar dataKey="views" fill="#0F172A" radius={[8, 8, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
@@ -246,8 +256,8 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
 
           {/* Retention Curve & Top Reels Table */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-            <section className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-6">
-              <h2 className="text-sm font-semibold text-slate-900 mb-1">Retention curve</h2>
+            <section className="xl:col-span-4 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+              <h2 className="text-sm font-bold text-slate-900 mb-1">Retention curve</h2>
               <p className="text-xs text-slate-500 mb-5">Share of viewers still watching</p>
               <div className="h-[220px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -255,22 +265,31 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
                     <XAxis dataKey="sec" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
                     <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
-                    <Tooltip />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#0F172A',
+                        border: 'none',
+                        borderRadius: '10px',
+                        color: '#F8FAFC',
+                        fontSize: '12px',
+                      }}
+                      itemStyle={{ color: '#4ADE80' }}
+                    />
                     <Line
                       type="monotone"
                       dataKey="retained"
                       stroke="#16A34A"
-                      strokeWidth={2}
-                      dot={{ r: 3, fill: '#16A34A' }}
+                      strokeWidth={2.5}
+                      dot={{ r: 3.5, fill: '#16A34A', strokeWidth: 0 }}
                     />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
             </section>
 
-            <section className="xl:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <section className="xl:col-span-8 bg-white border border-slate-200/90 rounded-2xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
               <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-900">Published reel performance</h2>
+                <h2 className="text-sm font-bold text-slate-900">Published reel performance</h2>
                 <span className="text-xs text-slate-500">Click column headers to sort</span>
               </div>
               <div className="overflow-x-auto">
@@ -338,8 +357,18 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700">
                           {formatCompactNumber(reel.shares)}
                         </td>
-                        <td className="py-3 px-6 text-right font-mono tabular-nums text-emerald-700 font-medium">
-                          {reel.watchRate}%
+                        <td className="py-3.5 px-6 text-right">
+                          <div className="inline-flex items-center justify-end gap-2.5">
+                            <span className="w-12 h-1.5 rounded-full bg-slate-100 overflow-hidden hidden sm:inline-block" aria-hidden="true">
+                              <span
+                                className="block h-full bg-emerald-500 rounded-full"
+                                style={{ width: `${Math.min(100, Math.max(0, reel.watchRate))}%` }}
+                              />
+                            </span>
+                            <span className="font-mono tabular-nums text-emerald-700 font-semibold w-9 text-right">
+                              {reel.watchRate}%
+                            </span>
+                          </div>
                         </td>
                       </tr>
                     ))}

@@ -72,15 +72,17 @@ export function ApprovalsView({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Approvals</h1>
-          <p className="text-sm text-slate-600 mt-0.5">
-            No reel uploads to social media until you review, confirm platforms, and explicitly approve it.
+          <h1 className="text-[28px] font-bold tracking-tight text-slate-900 leading-tight">
+            Approvals
+          </h1>
+          <p className="text-sm text-slate-500 mt-1">
+            Every reel waits here until you review the final cut, confirm platforms, and explicitly authorize upload.
           </p>
         </div>
         {feedback && (
-          <p className="text-sm font-medium text-emerald-700 flex items-center gap-1.5">
+          <p className="text-sm font-semibold text-emerald-700 flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4" />
             {feedback}
           </p>
@@ -139,23 +141,23 @@ export function ApprovalsView({
             return (
               <article
                 key={reel.id}
-                className="bg-white border border-slate-200 rounded-xl p-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
+                className="bg-white border border-slate-200/90 rounded-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
               >
-                <div className="lg:col-span-4 flex justify-center">
-                  <ReelCanvasPreview reel={reel} compact />
+                <div className="lg:col-span-4 screening-stage p-6 flex items-center justify-center">
+                  <ReelCanvasPreview reel={reel} compact variant="dark" />
                 </div>
 
-                <div className="lg:col-span-8 space-y-5">
+                <div className="lg:col-span-8 p-6 sm:p-7 space-y-5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2 text-xs text-slate-500">
-                        <span className={`${statusMeta.textClass} font-medium`}>{statusMeta.label}</span>
+                        <span className={`${statusMeta.textClass} font-semibold`}>{statusMeta.label}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{reel.scheduledDate} at {reel.scheduledTime}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{formatTimecode(reel.durationSec)}</span>
                       </div>
-                      <h2 className="text-xl font-semibold text-slate-900 mt-1">{reel.title}</h2>
+                      <h2 className="text-xl font-bold text-slate-900 mt-1.5">{reel.title}</h2>
                     </div>
                     {reel.status !== 'published' && (
                       <button
@@ -223,16 +225,16 @@ export function ApprovalsView({
                       </label>
 
                       {reel.status === 'pending_approval' && (
-                        <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                        <label className="flex items-start gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer select-none hover:border-blue-300 transition-colors">
                           <input
                             type="checkbox"
                             checked={consented}
                             onChange={(e) =>
                               setConsentById((prev) => ({ ...prev, [reel.id]: e.target.checked }))
                             }
-                            className="mt-0.5 w-4 h-4 accent-blue-600 rounded"
+                            className="mt-0.5 w-4 h-4 accent-blue-600 rounded shrink-0"
                           />
-                          <span className="text-sm text-slate-700">
+                          <span className="text-sm text-slate-700 leading-snug">
                             I approve this reel, its caption styling, and allow publishing to the selected social media platforms on the scheduled date.
                           </span>
                         </label>

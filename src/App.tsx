@@ -8,6 +8,8 @@ import {
   LogIn,
   LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Share2,
   X,
 } from 'lucide-react';
@@ -79,8 +81,27 @@ function WorkspaceApp() {
 
   const [activeView, setActiveView] = useState<AppView>('studio');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('cadence_lnb_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [activeMonthDate, setActiveMonthDate] = useState(() => new Date());
   const [focusApprovalId, setFocusApprovalId] = useState<string | null>(null);
+
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('cadence_lnb_collapsed', next ? '1' : '0');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const [projects, setProjects] = useState<LongVideoProject[]>(() => createSampleProjects('preview'));
   const [reels, setReels] = useState<ReelRecord[]>(() => createSampleReels('preview'));
@@ -402,58 +423,97 @@ function WorkspaceApp() {
     [reels]
   );
 
-  const sidebarContent = (
-    <div className="flex flex-col h-full">
-      <div className="h-16 px-6 flex items-center justify-between border-b border-slate-200">
+  const renderSidebarContent = (collapsed: boolean) => (
+    <div className="flex flex-col h-full bg-[#0D111A] text-slate-300">
+      <div
+        className={`h-16 flex items-center border-b border-white/[0.08] ${
+          collapsed ? 'justify-center px-2' : 'justify-between px-5'
+        }`}
+      >
         <button
           type="button"
           onClick={() => {
             setActiveView('studio');
             setMobileMenuOpen(false);
           }}
-          className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-          style={{ fontFamily: 'var(--font-display)' }}
+          title="Cadence Cut"
+          className="flex items-center gap-2.5 text-white whitespace-nowrap shrink-0 cursor-pointer group"
         >
-          Cadence Cut
+          <span className="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 transition-transform duration-150 group-hover:scale-105">
+            <svg viewBox="0 0 20 20" fill="none" className="w-4 h-4 text-white" aria-hidden="true">
+              <rect x="2.5" y="4" width="15" height="12" rx="2" stroke="currentColor" strokeWidth="1.8" />
+              <path d="M8 7.5L13 10L8 12.5V7.5Z" fill="currentColor" />
+            </svg>
+          </span>
+          {!collapsed && (
+            <span
+              className="text-[17px] font-bold tracking-tight"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Cadence Cut
+            </span>
+          )}
         </button>
+
+        {!collapsed && (
+          <button
+            type="button"
+            aria-label="Minimize navigation bar"
+            title="Minimize sidebar"
+            onClick={toggleSidebarCollapsed}
+            className="hidden lg:inline-flex p-1.5 text-slate-400 hover:text-white rounded-md hover:bg-white/[0.08] transition-colors cursor-pointer"
+          >
+            <PanelLeftClose className="w-4 h-4" />
+          </button>
+        )}
+
         <button
           type="button"
           aria-label="Close navigation"
           onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900"
+          className="lg:hidden p-1.5 text-slate-400 hover:text-white cursor-pointer"
         >
           <X className="w-5 h-5" />
         </button>
       </div>
 
-      <nav className="flex-1 p-3 space-y-1">
+      <nav className={`flex-1 py-5 space-y-1 ${collapsed ? 'px-2' : 'px-3'}`}>
         {NAV_ITEMS.map(({ id, label, Icon }) => {
           const active = activeView === id;
           return (
             <button
               key={id}
               type="button"
+              title={collapsed ? label : undefined}
+              aria-label={label}
               onClick={() => {
                 setActiveView(id);
                 setMobileMenuOpen(false);
                 if (id !== 'approvals') setFocusApprovalId(null);
               }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`w-full flex items-center rounded-lg text-[13.5px] font-medium transition-all duration-150 whitespace-nowrap cursor-pointer relative ${
+                collapsed ? 'justify-center px-0 py-2.5' : 'justify-between px-3 py-2.5'
+              } ${
                 active
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  ? 'bg-white/[0.11] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+                  : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-100'
               }`}
             >
               <span className="flex items-center gap-3">
-                <Icon className="w-4 h-4 shrink-0" />
-                {label}
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-blue-400' : 'text-slate-500'}`} />
+                {!collapsed && label}
               </span>
-              {id === 'approvals' && pendingCount > 0 && (
+              {!collapsed && id === 'approvals' && pendingCount > 0 && (
                 <span
                   className={`text-xs font-mono tabular-nums ${
-                    active ? 'text-slate-300' : 'text-amber-700'
+                    active ? 'text-blue-300 font-semibold' : 'text-amber-400 font-medium'
                   }`}
                 >
+                  {pendingCount}
+                </span>
+              )}
+              {collapsed && id === 'approvals' && pendingCount > 0 && (
+                <span className="absolute top-1.5 right-2 text-[9px] font-mono font-bold text-amber-400 leading-none">
                   {pendingCount}
                 </span>
               )}
@@ -462,47 +522,94 @@ function WorkspaceApp() {
         })}
       </nav>
 
-      <div className="p-4 border-t border-slate-200 space-y-3">
+      {collapsed && (
+        <div className="px-2 pb-3 flex justify-center">
+          <button
+            type="button"
+            aria-label="Expand navigation bar"
+            title="Expand sidebar"
+            onClick={toggleSidebarCollapsed}
+            className="w-10 h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+          >
+            <PanelLeftOpen className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      <div className={`border-t border-white/[0.08] ${collapsed ? 'p-2.5 flex justify-center' : 'p-4 space-y-3'}`}>
         {user ? (
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
+          collapsed ? (
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title={`Sign out (${user.email || 'Account'})`}
+              aria-label="Sign out"
+              className="w-9 h-9 rounded-full overflow-hidden ring-1 ring-white/15 cursor-pointer hover:ring-blue-400 transition-all"
+            >
               {user.photoURL ? (
                 <img
                   src={user.photoURL}
                   alt={user.displayName || 'Account'}
                   referrerPolicy="no-referrer"
-                  className="w-8 h-8 rounded-full object-cover shrink-0 bg-slate-200"
+                  className="w-full h-full object-cover"
                 />
               ) : (
-                <div className="w-8 h-8 rounded-full bg-slate-900 text-white flex items-center justify-center text-xs font-semibold shrink-0">
+                <span className="w-full h-full bg-blue-600 text-white flex items-center justify-center text-xs font-semibold">
                   {(user.displayName || user.email || 'C')[0].toUpperCase()}
-                </div>
+                </span>
               )}
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-slate-900 truncate">
-                  {user.displayName || 'Creator'}
-                </p>
-                <p className="text-[11px] text-slate-500 truncate">{user.email}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              aria-label="Sign out"
-              className="p-1.5 text-slate-400 hover:text-slate-800 cursor-pointer shrink-0"
-            >
-              <LogOut className="w-4 h-4" />
             </button>
-          </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {user.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={user.displayName || 'Account'}
+                    referrerPolicy="no-referrer"
+                    className="w-8 h-8 rounded-full object-cover shrink-0 bg-slate-800 ring-1 ring-white/15"
+                  />
+                ) : (
+                  <div className="w-8 h-8 rounded-full bg-blue-600 text-white flex items-center justify-center text-xs font-semibold shrink-0">
+                    {(user.displayName || user.email || 'C')[0].toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-white truncate">
+                    {user.displayName || 'Creator'}
+                  </p>
+                  <p className="text-[11px] text-slate-400 truncate">{user.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                aria-label="Sign out"
+                className="p-1.5 text-slate-400 hover:text-white transition-colors cursor-pointer shrink-0 rounded-md hover:bg-white/[0.08]"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          )
+        ) : collapsed ? (
+          <button
+            type="button"
+            onClick={handleSignIn}
+            title="Sign in with Google"
+            aria-label="Sign in with Google"
+            className="w-10 h-10 rounded-lg bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center cursor-pointer transition-colors"
+          >
+            <LogIn className="w-4 h-4" />
+          </button>
         ) : (
-          <div className="space-y-2">
-            <p className="text-xs text-slate-500 leading-snug">
-              Preview mode active. Sign in to save reels and schedules to your account.
+          <div className="rounded-xl bg-white/[0.05] border border-white/[0.08] p-3.5 space-y-2.5">
+            <p className="text-xs text-slate-300 leading-snug">
+              Preview mode. Sign in to save reels, templates, and schedules to your account.
             </p>
             <button
               type="button"
               onClick={handleSignIn}
-              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-500 transition-colors cursor-pointer"
             >
               <LogIn className="w-3.5 h-3.5" />
               Sign in with Google
@@ -514,23 +621,27 @@ function WorkspaceApp() {
   );
 
   return (
-    <div className="min-h-screen bg-[#F6F7F9] text-slate-900 flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-[248px] shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen">
-        {sidebarContent}
+    <div className="min-h-screen bg-[#F3F4F7] text-slate-900 flex">
+      {/* Desktop Collapsible Sidebar (LNB) */}
+      <aside
+        className={`hidden lg:block shrink-0 bg-[#0D111A] sticky top-0 h-screen border-r border-slate-900 transition-[width] duration-200 ease-out ${
+          sidebarCollapsed ? 'w-[68px]' : 'w-[248px]'
+        }`}
+      >
+        {renderSidebarContent(sidebarCollapsed)}
       </aside>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/40 lg:hidden flex"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] lg:hidden flex"
           onClick={() => setMobileMenuOpen(false)}
         >
           <aside
-            className="w-[260px] max-w-[82vw] bg-white h-full border-r border-slate-200"
+            className="w-[260px] max-w-[82vw] bg-[#0D111A] h-full shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            {sidebarContent}
+            {renderSidebarContent(false)}
           </aside>
         </div>
       )}
@@ -538,20 +649,33 @@ function WorkspaceApp() {
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar Contract: Breadcrumb left, 1 primary action right */}
-        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
+        <header className="h-16 bg-white/85 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               aria-label="Open navigation"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900"
+              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 cursor-pointer"
             >
               <Menu className="w-5 h-5" />
             </button>
+            <button
+              type="button"
+              aria-label={sidebarCollapsed ? 'Expand navigation bar' : 'Minimize navigation bar'}
+              title={sidebarCollapsed ? 'Expand sidebar' : 'Minimize sidebar'}
+              onClick={toggleSidebarCollapsed}
+              className="hidden lg:inline-flex p-1.5 -ml-1 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+            >
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="w-4 h-4" />
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
+            </button>
             <div className="flex items-center gap-2 text-sm text-slate-500 whitespace-nowrap truncate">
               <span className="hidden sm:inline">Workspace</span>
-              <span className="hidden sm:inline" aria-hidden="true">/</span>
-              <span className="font-medium text-slate-900">{VIEW_TITLES[activeView]}</span>
+              <span className="hidden sm:inline text-slate-300" aria-hidden="true">/</span>
+              <span className="font-semibold text-slate-900">{VIEW_TITLES[activeView]}</span>
             </div>
           </div>
 
@@ -565,7 +689,7 @@ function WorkspaceApp() {
               <button
                 type="button"
                 onClick={handleLoadSampleToCloud}
-                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 Load sample workspace
               </button>
@@ -573,7 +697,7 @@ function WorkspaceApp() {
               <button
                 type="button"
                 onClick={handleSignIn}
-                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 Sign in with Google
               </button>
@@ -581,7 +705,7 @@ function WorkspaceApp() {
               <button
                 type="button"
                 onClick={() => setActiveView('approvals')}
-                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 Review queue ({pendingCount})
               </button>
@@ -590,80 +714,84 @@ function WorkspaceApp() {
         </header>
 
         {/* Main Workspace Content */}
-        <main className="flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-7 lg:p-8 max-w-[1440px] w-full mx-auto">
           {loadingData ? (
             <div className="space-y-4 animate-pulse">
-              <div className="h-10 bg-slate-200/70 rounded-lg w-56" />
+              <div className="h-10 bg-slate-200/80 rounded-lg w-56" />
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <div className="h-[460px] bg-slate-200/60 rounded-xl" />
-                <div className="h-[460px] bg-slate-200/60 rounded-xl" />
-                <div className="h-[460px] bg-slate-200/60 rounded-xl" />
+                <div className="h-[460px] bg-slate-200/70 rounded-2xl" />
+                <div className="h-[460px] bg-slate-200/70 rounded-2xl" />
+                <div className="h-[460px] bg-slate-200/70 rounded-2xl" />
               </div>
             </div>
-          ) : activeView === 'studio' ? (
-            <StudioView
-              projects={projects}
-              reels={reels}
-              brandTemplates={brandTemplates}
-              activeReelId={activeReelId}
-              activeMonthKey={activeMonthKey}
-              ownerId={user?.uid || 'preview'}
-              onSelectReel={setActiveReelId}
-              onUpdateReel={handleUpdateReel}
-              onApplyTemplateToAll={handleApplyTemplateToAll}
-              onSaveBrandTemplate={handleSaveBrandTemplate}
-              onDeleteBrandTemplate={handleDeleteBrandTemplate}
-              onCreateGeneratedBatch={handleCreateGeneratedBatch}
-              onSubmitForApproval={handleSubmitForApproval}
-              onDeleteReel={handleDeleteReel}
-              onDeleteReels={handleDeleteReels}
-              onOpenCalendar={() => setActiveView('calendar')}
-              onOpenThumbnails={() => setActiveView('thumbnails')}
-            />
-          ) : activeView === 'calendar' ? (
-            <CalendarView
-              reels={reels}
-              activeMonthDate={activeMonthDate}
-              onChangeMonth={setActiveMonthDate}
-              onEditInStudio={(id) => {
-                setActiveReelId(id);
-                setActiveView('studio');
-              }}
-              onOpenApprovals={(id) => {
-                setFocusApprovalId(id);
-                setActiveView('approvals');
-              }}
-              onRescheduleReel={handleRescheduleReel}
-              onApplySchedulePlan={handleApplySchedulePlan}
-              onDeleteReel={handleDeleteReel}
-            />
-          ) : activeView === 'approvals' ? (
-            <ApprovalsView
-              reels={reels}
-              initialFocusId={focusApprovalId}
-              onApproveReel={handleApproveReel}
-              onReturnToDraft={handleReturnToDraft}
-              onDeleteReel={handleDeleteReel}
-              onEditInStudio={(id) => {
-                setActiveReelId(id);
-                setActiveView('studio');
-              }}
-            />
-          ) : activeView === 'thumbnails' ? (
-            <ThumbnailStudioView reels={reels} activeReelId={activeReelId} />
-          ) : activeView === 'analytics' ? (
-            <AnalyticsView
-              reels={reels}
-              onOpenStudio={(id) => {
-                setActiveReelId(id);
-                setActiveView('studio');
-              }}
-            />
           ) : (
-            <PlatformsView
-              platforms={platforms}
-              onUpdatePlatform={handleUpdatePlatform}
-            />
+            <div key={activeView} className="view-enter">
+              {activeView === 'studio' ? (
+                <StudioView
+                  projects={projects}
+                  reels={reels}
+                  brandTemplates={brandTemplates}
+                  activeReelId={activeReelId}
+                  activeMonthKey={activeMonthKey}
+                  ownerId={user?.uid || 'preview'}
+                  onSelectReel={setActiveReelId}
+                  onUpdateReel={handleUpdateReel}
+                  onApplyTemplateToAll={handleApplyTemplateToAll}
+                  onSaveBrandTemplate={handleSaveBrandTemplate}
+                  onDeleteBrandTemplate={handleDeleteBrandTemplate}
+                  onCreateGeneratedBatch={handleCreateGeneratedBatch}
+                  onSubmitForApproval={handleSubmitForApproval}
+                  onDeleteReel={handleDeleteReel}
+                  onDeleteReels={handleDeleteReels}
+                  onOpenCalendar={() => setActiveView('calendar')}
+                  onOpenThumbnails={() => setActiveView('thumbnails')}
+                />
+              ) : activeView === 'calendar' ? (
+                <CalendarView
+                  reels={reels}
+                  activeMonthDate={activeMonthDate}
+                  onChangeMonth={setActiveMonthDate}
+                  onEditInStudio={(id) => {
+                    setActiveReelId(id);
+                    setActiveView('studio');
+                  }}
+                  onOpenApprovals={(id) => {
+                    setFocusApprovalId(id);
+                    setActiveView('approvals');
+                  }}
+                  onRescheduleReel={handleRescheduleReel}
+                  onApplySchedulePlan={handleApplySchedulePlan}
+                  onDeleteReel={handleDeleteReel}
+                />
+              ) : activeView === 'approvals' ? (
+                <ApprovalsView
+                  reels={reels}
+                  initialFocusId={focusApprovalId}
+                  onApproveReel={handleApproveReel}
+                  onReturnToDraft={handleReturnToDraft}
+                  onDeleteReel={handleDeleteReel}
+                  onEditInStudio={(id) => {
+                    setActiveReelId(id);
+                    setActiveView('studio');
+                  }}
+                />
+              ) : activeView === 'thumbnails' ? (
+                <ThumbnailStudioView reels={reels} activeReelId={activeReelId} />
+              ) : activeView === 'analytics' ? (
+                <AnalyticsView
+                  reels={reels}
+                  onOpenStudio={(id) => {
+                    setActiveReelId(id);
+                    setActiveView('studio');
+                  }}
+                />
+              ) : (
+                <PlatformsView
+                  platforms={platforms}
+                  onUpdatePlatform={handleUpdatePlatform}
+                />
+              )}
+            </div>
           )}
         </main>
       </div>
