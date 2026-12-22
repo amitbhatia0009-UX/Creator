@@ -8,9 +8,11 @@ import {
   Check,
   Copy,
   Download,
+  ExternalLink,
   FileAudio,
   Film,
   Languages,
+  Link2,
   Maximize2,
   Mic,
   Plus,
@@ -127,9 +129,24 @@ export function StudioView({
 
   // Source long-video importer state
   const [sourceOpen, setSourceOpen] = useState(reels.length === 0);
+  const [importMode, setImportMode] = useState<'youtube' | 'upload'>('youtube');
+  const [youtubeUrl, setYoutubeUrl] = useState('');
+  const [isFetchingYoutube, setIsFetchingYoutube] = useState(false);
+  const [youtubeMeta, setYoutubeMeta] = useState<{
+    videoId: string;
+    canonicalUrl: string;
+    title: string;
+    author: string;
+    thumbnailUrl: string;
+    durationSec: number;
+    transcriptSource: 'captions' | 'description' | 'url_context' | 'none';
+    captionLanguage?: string;
+    warning?: string;
+  } | null>(null);
   const [sourceTitle, setSourceTitle] = useState('');
   const [sourceTranscript, setSourceTranscript] = useState('');
   const [sourceDuration, setSourceDuration] = useState(600);
+  const [sourceThumbnailUrl, setSourceThumbnailUrl] = useState('');
   const [targetReelCount, setTargetReelCount] = useState(5);
   const [autoAnalyzeOnUpload, setAutoAnalyzeOnUpload] = useState(true);
   const [uploadedFileName, setUploadedFileName] = useState('');
@@ -223,6 +240,7 @@ export function StudioView({
     transcript?: string;
     durationSec?: number;
     videoUrl?: string;
+    thumbnailUrl?: string;
     autoTriggered?: boolean;
   }) => {
     setStudioError('');
@@ -231,6 +249,7 @@ export function StudioView({
     const effectiveTitle = (overrides?.title ?? sourceTitle).trim() || 'Untitled Long Video';
     const effectiveDuration = overrides?.durationSec ?? sourceDuration;
     const effectiveVideoUrl = overrides?.videoUrl ?? uploadedVideoUrl;
+    const effectiveThumb = (overrides?.thumbnailUrl ?? sourceThumbnailUrl).trim();
     const safeCount = clampNumber(Math.round(targetReelCount || 4), 1, 20);
 
     if (effectiveTranscript.length < 15) {
@@ -284,17 +303,19 @@ export function StudioView({
         sourceType: effectiveVideoUrl ? 'upload' : 'transcript',
         durationSec: effectiveDuration,
         transcript: effectiveTranscript.slice(0, 14000),
-        thumbnailUrl: STUDIO_MEDIA.longVideoThumb,
+        thumbnailUrl: effectiveThumb || STUDIO_MEDIA.longVideoThumb,
         reelCount: data.reels.length,
         localVideoUrl: effectiveVideoUrl || undefined,
       };
 
-      const fallbackThumbs = [
-        STUDIO_MEDIA.founderReel,
-        STUDIO_MEDIA.workshopReel,
-        STUDIO_MEDIA.deskReel,
-        STUDIO_MEDIA.keynoteReel,
-      ];
+      const fallbackThumbs = effectiveThumb
+        ? [effectiveThumb]
+        : [
+            STUDIO_MEDIA.founderReel,
+            STUDIO_MEDIA.workshopReel,
+            STUDIO_MEDIA.deskReel,
+            STUDIO_MEDIA.keynoteReel,
+          ];
 
       const [yearStr, monthStr] = activeMonthKey.split('-');
       const maxDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
@@ -399,6 +420,8 @@ export function StudioView({
     if (!file) return;
     setStudioError('');
     setStudioNotice('');
+    setYoutubeMeta(null);
+    setSourceThumbnailUrl('');
     setUploadedFileName(file.name);
     const derivedTitle = sourceTitle.trim() || file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
     if (!sourceTitle.trim()) {
@@ -463,6 +486,95 @@ export function StudioView({
       );
       setStudioNotice('');
       setIsTranscribing(false);
+    }
+  };
+
+  const handleImportYouTube = async () => {
+    const trimmed = youtubeUrl.trim();
+    if (!trimmed) {
+      setStudioError('Paste a YouTube video URL first.');
+      return;
+    }
+
+    setStudioError('');
+    setStudioNotice('Fetching YouTube video details and captions...');
+    setIsFetchingYoutube(true);
+    try {
+      const res = await fetch('/api/youtube/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: trimmed }),
+      });
+      const data = (await res.json()) as {
+        videoId?: string;
+        canonicalUrl?: string;
+        title?: string;
+        author?: string;
+        thumbnailUrl?: string;
+        durationSec?: number;
+        transcript?: string;
+        transcriptSource?: 'captions' | 'description' | 'url_context' | 'none';
+        captionLanguage?: string;
+        hasCaptions?: boolean;
+        warning?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !data.videoId) {
+        throw new Error(data.error || 'Could not load that YouTube video.');
+      }
+
+      const nextTitle = data.title || `YouTube Video (${data.videoId})`;
+      const nextDuration = clampNumber(Math.round(data.durationSec || 600), 30, 14400);
+      const nextThumb = data.thumbnailUrl || '';
+      const nextTranscript = data.transcript || '';
+
+      setUploadedFileName('');
+      setUploadedVideoUrl('');
+      setSourceTitle(nextTitle);
+      setSourceDuration(nextDuration);
+      setSourceThumbnailUrl(nextThumb);
+      setSourceTranscript(nextTranscript);
+      setYoutubeMeta({
+        videoId: data.videoId,
+        canonicalUrl: data.canonicalUrl || `https://www.youtube.com/watch?v=${data.videoId}`,
+        title: nextTitle,
+        author: data.author || '',
+        thumbnailUrl: nextThumb,
+        durationSec: nextDuration,
+        transcriptSource: data.transcriptSource || 'none',
+        captionLanguage: data.captionLanguage,
+        warning: data.warning,
+      });
+
+      setIsFetchingYoutube(false);
+
+      if (autoAnalyzeOnUpload && data.hasCaptions && nextTranscript.trim().length >= 15) {
+        await runGenerateReels({
+          title: nextTitle,
+          transcript: nextTranscript,
+          durationSec: nextDuration,
+          videoUrl: '',
+          thumbnailUrl: nextThumb,
+          autoTriggered: true,
+        });
+      } else if (nextTranscript.trim().length >= 15) {
+        setStudioNotice(
+          data.warning ||
+            'YouTube captions loaded. Review reel count and click Generate reels.'
+        );
+      } else {
+        setStudioNotice(
+          data.warning ||
+            'YouTube video loaded. Add transcript notes below or upload the video file to auto-transcribe.'
+        );
+      }
+    } catch (error) {
+      setStudioError(
+        error instanceof Error ? error.message : 'Unable to fetch that YouTube URL.'
+      );
+      setStudioNotice('');
+      setIsFetchingYoutube(false);
     }
   };
 
@@ -542,12 +654,14 @@ export function StudioView({
         throw new Error(data.error || 'No variations returned.');
       }
 
-      const fallbackThumbs = [
-        activeReel?.thumbnailUrl || STUDIO_MEDIA.founderReel,
-        STUDIO_MEDIA.workshopReel,
-        STUDIO_MEDIA.deskReel,
-        STUDIO_MEDIA.keynoteReel,
-      ];
+      const fallbackThumbs = sourceThumbnailUrl
+        ? [sourceThumbnailUrl]
+        : [
+            activeReel?.thumbnailUrl || STUDIO_MEDIA.founderReel,
+            STUDIO_MEDIA.workshopReel,
+            STUDIO_MEDIA.deskReel,
+            STUDIO_MEDIA.keynoteReel,
+          ];
       const validAnims: CaptionAnimation[] = ['none', 'pop', 'slide_up', 'bounce', 'typewriter', 'karaoke', 'fade'];
       const validPresets: CaptionPreset[] = ['clean_box', 'bold_outline', 'highlight_active', 'minimal_shadow'];
       const validPlacements: CaptionPlacement[] = ['top', 'center', 'bottom'];
@@ -566,7 +680,7 @@ export function StudioView({
         sourceType: uploadedVideoUrl ? 'upload' : 'transcript',
         durationSec: videoDuration,
         transcript: videoTranscript.slice(0, 14000),
-        thumbnailUrl: STUDIO_MEDIA.longVideoThumb,
+        thumbnailUrl: sourceThumbnailUrl || STUDIO_MEDIA.longVideoThumb,
         reelCount: data.variations.length,
         localVideoUrl: uploadedVideoUrl || undefined,
       };
@@ -1020,46 +1134,174 @@ export function StudioView({
             <div>
               <h2 className="text-base font-semibold text-slate-900">Convert long video into polished reels</h2>
               <p className="text-sm text-slate-500 mt-0.5">
-                Upload an MP4, MOV, or WebM file for automatic transcription, or paste your script below.
+                Paste a YouTube video URL, upload an MP4/MOV/WebM file, or enter your script below.
               </p>
             </div>
             <span className="text-xs text-slate-500 font-medium">
-              01 Upload · 02 Auto-caption · 03 Reframe & polish
+              01 Import · 02 Auto-caption · 03 Reframe & polish
             </span>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-4 space-y-3">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="video/*,audio/*"
-                onChange={handleVideoUpload}
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full h-36 border border-dashed border-slate-300 rounded-xl bg-slate-50/70 hover:bg-slate-100/70 transition-colors flex flex-col items-center justify-center gap-2 px-4 text-center cursor-pointer"
-              >
-                {uploadedFileName ? (
-                  <>
-                    <Film className="w-6 h-6 text-blue-600" />
-                    <span className="text-sm font-medium text-slate-900 truncate max-w-full">
-                      {uploadedFileName}
-                    </span>
-                    <span className="text-xs text-slate-500 tabular-nums">
-                      {formatTimecode(sourceDuration)} · Click to replace
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <FileAudio className="w-6 h-6 text-slate-500" />
-                    <span className="text-sm font-medium text-slate-800">Upload long video</span>
-                    <span className="text-xs text-slate-500">MP4, MOV, WebM, or audio</span>
-                  </>
-                )}
-              </button>
+              {/* Source Mode Toggle: YouTube URL vs Upload File */}
+              <div className="flex p-1 bg-slate-100 rounded-lg border border-slate-200/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportMode('youtube');
+                    setStudioError('');
+                  }}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
+                    importMode === 'youtube'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  YouTube URL
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportMode('upload');
+                    setStudioError('');
+                  }}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
+                    importMode === 'upload'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Upload file
+                </button>
+              </div>
+
+              {importMode === 'youtube' ? (
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="url"
+                      value={youtubeUrl}
+                      onChange={(e) => setYoutubeUrl(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleImportYouTube();
+                        }
+                      }}
+                      placeholder="https://www.youtube.com/watch?v=..."
+                      aria-label="YouTube video URL"
+                      className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={isFetchingYoutube || isGenerating}
+                      onClick={() => void handleImportYouTube()}
+                      className="px-3 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    >
+                      {isFetchingYoutube ? 'Fetching...' : 'Get video'}
+                    </button>
+                  </div>
+
+                  {youtubeMeta ? (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                      <div className="relative aspect-video bg-slate-900">
+                        <img
+                          src={youtubeMeta.thumbnailUrl}
+                          alt={youtubeMeta.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-mono tabular-nums text-white">
+                          {formatTimecode(youtubeMeta.durationSec)}
+                        </span>
+                      </div>
+                      <div className="p-2.5 space-y-1">
+                        <p className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug">
+                          {youtubeMeta.title}
+                        </p>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                          <span className="truncate">
+                            {youtubeMeta.author || 'YouTube'}
+                            <span aria-hidden="true" className="mx-1">·</span>
+                            <span
+                              className={
+                                youtubeMeta.transcriptSource === 'captions'
+                                  ? 'text-emerald-700 font-medium'
+                                  : 'text-amber-700 font-medium'
+                              }
+                            >
+                              {youtubeMeta.transcriptSource === 'captions'
+                                ? `Captions (${youtubeMeta.captionLanguage || 'en'})`
+                                : youtubeMeta.transcriptSource === 'description'
+                                  ? 'Description loaded'
+                                  : youtubeMeta.transcriptSource === 'url_context'
+                                    ? 'Summary loaded'
+                                    : 'Add notes'}
+                            </span>
+                          </span>
+                          {youtubeMeta.canonicalUrl.startsWith('https://www.youtube.com/watch?v=') && (
+                            <a
+                              href={youtubeMeta.canonicalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-medium shrink-0"
+                            >
+                              Open
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="h-24 border border-dashed border-slate-200 rounded-xl bg-slate-50/60 flex flex-col items-center justify-center gap-1 px-4 text-center">
+                      <Link2 className="w-5 h-5 text-slate-400" />
+                      <span className="text-xs font-medium text-slate-700">
+                        Paste a public YouTube link
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        Supports watch, youtu.be, and Shorts URLs
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="video/*,audio/*"
+                    onChange={handleVideoUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full h-36 border border-dashed border-slate-300 rounded-xl bg-slate-50/70 hover:bg-slate-100/70 transition-colors flex flex-col items-center justify-center gap-2 px-4 text-center cursor-pointer"
+                  >
+                    {uploadedFileName ? (
+                      <>
+                        <Film className="w-6 h-6 text-blue-600" />
+                        <span className="text-sm font-medium text-slate-900 truncate max-w-full">
+                          {uploadedFileName}
+                        </span>
+                        <span className="text-xs text-slate-500 tabular-nums">
+                          {formatTimecode(sourceDuration)} · Click to replace
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <FileAudio className="w-6 h-6 text-slate-500" />
+                        <span className="text-sm font-medium text-slate-800">Upload long video</span>
+                        <span className="text-xs text-slate-500">MP4, MOV, WebM, or audio</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              )}
 
               <div className="space-y-3">
                 <label className="block">
@@ -1136,13 +1378,20 @@ export function StudioView({
 
               <label className="block">
                 <span className="text-xs font-medium text-slate-600">
-                  Transcript {isTranscribing ? '(transcribing speech...)' : isGenerating ? '(AI picking best moments...)' : ''}
+                  Transcript{' '}
+                  {isFetchingYoutube
+                    ? '(fetching YouTube captions...)'
+                    : isTranscribing
+                      ? '(transcribing speech...)'
+                      : isGenerating
+                        ? '(AI picking best moments...)'
+                        : ''}
                 </span>
                 <textarea
                   rows={4}
                   value={sourceTranscript}
                   onChange={(e) => setSourceTranscript(e.target.value)}
-                  placeholder="Upload a video to auto-transcribe and auto-generate your top reels, or paste your transcript notes..."
+                  placeholder="Paste a YouTube link or upload a video to extract captions automatically, or paste your transcript notes..."
                   className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 resize-y"
                 />
               </label>
@@ -1158,6 +1407,8 @@ export function StudioView({
                   <button
                     type="button"
                     onClick={() => {
+                      setYoutubeMeta(null);
+                      setSourceThumbnailUrl('');
                       setSourceTitle('How Small Creative Teams Win With Editorial Cadence');
                       setSourceTranscript(
                         'Every creator thinks they need to film every single day to stay visible. In reality, publishing rushed clips hurts retention faster than taking a quiet week. When we record one thoughtful 20-minute session per week, pull six crisp insights, and burn clean captions into each vertical cut, our watch rate jumps from 38% to 72%. The real secret is opening with the sharpest opinion in the first two seconds, cutting every throat-clearing pause, and ending with a single clear takeaway your viewers want to save and share.'
@@ -1170,7 +1421,7 @@ export function StudioView({
                   </button>
                   <button
                     type="button"
-                    disabled={isGenerating || isTranscribing}
+                    disabled={isGenerating || isTranscribing || isFetchingYoutube}
                     onClick={handleGenerateReels}
                     className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >

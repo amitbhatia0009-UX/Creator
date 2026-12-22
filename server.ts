@@ -721,6 +721,341 @@ app.post('/api/ai/thumbnail-copy', async (req, res) => {
   }
 });
 
+// YouTube URL Import: strict allowlist validation + oEmbed metadata + public caption track extraction
+const YOUTUBE_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+  'www.youtu.be',
+  'youtube-nocookie.com',
+  'www.youtube-nocookie.com',
+]);
+
+function extractYouTubeVideoId(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed.startsWith('http://') || trimmed.startsWith('https://') ? trimmed : `https://${trimmed}`);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!YOUTUBE_HOSTS.has(host)) return null;
+
+  let candidate = '';
+  if (host === 'youtu.be' || host === 'www.youtu.be') {
+    candidate = parsed.pathname.split('/').filter(Boolean)[0] || '';
+  } else if (parsed.pathname === '/watch') {
+    candidate = parsed.searchParams.get('v') || '';
+  } else {
+    const match = parsed.pathname.match(/^\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})(?:\/|$)/);
+    if (match) candidate = match[1];
+  }
+
+  return /^[a-zA-Z0-9_-]{11}$/.test(candidate) ? candidate : null;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    });
+}
+
+function parseJsonObjectAfterMarker(source: string, marker: string): Record<string, unknown> | null {
+  const idx = source.indexOf(marker);
+  if (idx === -1) return null;
+  const start = source.indexOf('{', idx + marker.length);
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(source.slice(start, i + 1)) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 9000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.post('/api/youtube/import', async (req, res) => {
+  try {
+    const { url } = req.body as { url?: string };
+    if (!url || typeof url !== 'string') {
+      res.status(400).json({ error: 'Please enter a YouTube video URL.' });
+      return;
+    }
+
+    const videoId = extractYouTubeVideoId(url);
+    if (!videoId) {
+      res.status(400).json({
+        error: 'Enter a valid YouTube link (youtube.com/watch?v=..., youtu.be/..., or /shorts/...).',
+      });
+      return;
+    }
+
+    const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`;
+    const defaultThumb = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    let title = '';
+    let author = '';
+    let thumbnailUrl = defaultThumb;
+    let durationSec = 600;
+    let description = '';
+    let transcript = '';
+    let transcriptSource: 'captions' | 'description' | 'url_context' | 'none' = 'none';
+    let captionLanguage = '';
+    let warning = '';
+
+    // 1. Official public oEmbed metadata (title, channel, thumbnail)
+    try {
+      const oembedRes = await fetchWithTimeout(oembedUrl, {
+        headers: { 'User-Agent': 'CadenceCut/1.0' },
+      });
+      if (oembedRes.ok) {
+        const meta = (await oembedRes.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (typeof meta.title === 'string') title = meta.title.trim().slice(0, 140);
+        if (typeof meta.author_name === 'string') author = meta.author_name.trim().slice(0, 80);
+        if (typeof meta.thumbnail_url === 'string' && meta.thumbnail_url.startsWith('https://i.ytimg.com/')) {
+          thumbnailUrl = meta.thumbnail_url;
+        }
+      } else if (oembedRes.status === 404 || oembedRes.status === 401) {
+        res.status(404).json({
+          error: 'That YouTube video could not be accessed. Make sure it is public and the link is correct.',
+        });
+        return;
+      }
+    } catch {
+      // Continue to watch page / fallback
+    }
+
+    // 2. Watch page player response (duration, description, public caption tracks)
+    try {
+      const pageRes = await fetchWithTimeout(`${canonicalUrl}&hl=en`, {
+        headers: {
+          'Accept-Language': 'en-US,en;q=0.9',
+          'User-Agent':
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        },
+      });
+      if (pageRes.ok) {
+        const html = await pageRes.text();
+        const player =
+          parseJsonObjectAfterMarker(html, 'var ytInitialPlayerResponse =') ||
+          parseJsonObjectAfterMarker(html, 'ytInitialPlayerResponse =');
+
+        if (player) {
+          const videoDetails = player.videoDetails as Record<string, unknown> | undefined;
+          if (videoDetails) {
+            if (!title && typeof videoDetails.title === 'string') {
+              title = videoDetails.title.trim().slice(0, 140);
+            }
+            if (!author && typeof videoDetails.author === 'string') {
+              author = videoDetails.author.trim().slice(0, 80);
+            }
+            if (typeof videoDetails.shortDescription === 'string') {
+              description = videoDetails.shortDescription.trim().slice(0, 4000);
+            }
+            const parsedLen = Number(videoDetails.lengthSeconds);
+            if (Number.isFinite(parsedLen) && parsedLen > 0) {
+              durationSec = Math.min(14400, Math.max(30, Math.round(parsedLen)));
+            }
+          }
+
+          const captionsObj = player.captions as Record<string, unknown> | undefined;
+          const renderer = captionsObj?.playerCaptionsTracklistRenderer as
+            | { captionTracks?: Array<{ baseUrl?: string; languageCode?: string; kind?: string; name?: { simpleText?: string } }> }
+            | undefined;
+          const tracks = Array.isArray(renderer?.captionTracks) ? renderer!.captionTracks : [];
+
+          if (tracks.length > 0) {
+            const preferredTrack =
+              tracks.find((t) => t.languageCode?.startsWith('en') && t.kind !== 'asr') ||
+              tracks.find((t) => t.languageCode?.startsWith('en')) ||
+              tracks[0];
+
+            if (preferredTrack?.baseUrl) {
+              let trackUrl: URL | null = null;
+              try {
+                trackUrl = new URL(preferredTrack.baseUrl);
+              } catch {
+                trackUrl = null;
+              }
+
+              // Strictly allowlist official YouTube timedtext endpoint
+              if (
+                trackUrl &&
+                trackUrl.protocol === 'https:' &&
+                (trackUrl.hostname === 'www.youtube.com' || trackUrl.hostname === 'youtube.com') &&
+                trackUrl.pathname === '/api/timedtext'
+              ) {
+                trackUrl.searchParams.set('fmt', 'json3');
+                const capRes = await fetchWithTimeout(trackUrl.toString(), {
+                  headers: { 'Accept-Language': 'en-US,en;q=0.9' },
+                });
+                if (capRes.ok) {
+                  const rawCap = await capRes.text();
+                  let extractedLines: string[] = [];
+
+                  if (rawCap.trim().startsWith('{')) {
+                    try {
+                      const jsonCap = JSON.parse(rawCap) as {
+                        events?: Array<{ segs?: Array<{ utf8?: string }> }>;
+                      };
+                      extractedLines = (jsonCap.events || [])
+                        .map((ev) => (ev.segs || []).map((s) => s.utf8 || '').join(''))
+                        .map((s) => s.replace(/\s+/g, ' ').trim())
+                        .filter(Boolean);
+                    } catch {
+                      extractedLines = [];
+                    }
+                  } else {
+                    const textMatches = rawCap.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/g);
+                    for (const match of textMatches) {
+                      const cleaned = decodeHtmlEntities(match[1].replace(/<[^>]+>/g, ''))
+                        .replace(/\s+/g, ' ')
+                        .trim();
+                      if (cleaned) extractedLines.push(cleaned);
+                    }
+                  }
+
+                  const joined = extractedLines.join(' ').replace(/\s+/g, ' ').trim();
+                  if (joined.length >= 20) {
+                    transcript = joined.slice(0, 14000);
+                    transcriptSource = 'captions';
+                    captionLanguage =
+                      preferredTrack.name?.simpleText || preferredTrack.languageCode || 'auto';
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to description / url_context fallback
+    }
+
+    // 3. Fallback: use real video description if present
+    if (!transcript && description.length >= 40) {
+      transcript = description.slice(0, 14000);
+      transcriptSource = 'description';
+      warning =
+        'Public speech captions were unavailable for this video, so the video description was loaded. You can edit or add spoken notes before generating reels.';
+    }
+
+    // 4. Fallback: Gemini URL context to summarize public page content (without inventing spoken lines)
+    if (!transcript && process.env.GEMINI_API_KEY) {
+      try {
+        const ctxInteraction = await ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction:
+            'Extract only verifiable public details (title, topic, chapter outline, key points) available from the provided YouTube video page URL. Do not invent dialogue or fake quotes. Respond in concise plain text notes.',
+          input: `Inspect this public YouTube video URL and summarize its real metadata, chapters, and description points if accessible: ${canonicalUrl}`,
+          tools: [{ type: 'url_context' }],
+          store: false,
+        });
+        const ctxText = ctxInteraction.output_text?.trim() || '';
+        if (ctxText.length >= 40) {
+          transcript = ctxText.slice(0, 14000);
+          transcriptSource = 'url_context';
+          warning =
+            'No caption track was exposed directly, so notes were pulled from the public YouTube page. Review or expand the text before generating reels.';
+        }
+      } catch {
+        // Ignore fallback failure and return metadata cleanly
+      }
+    }
+
+    if (!title && !transcript) {
+      res.status(404).json({
+        error: 'Could not read details from that YouTube link. Check that the video is public or upload the video file directly.',
+      });
+      return;
+    }
+
+    if (!warning && !transcript) {
+      warning =
+        'Video details loaded, but no public captions were found. Paste the script/notes or upload the video file to auto-transcribe.';
+    }
+
+    res.json({
+      videoId,
+      canonicalUrl,
+      title: title || `YouTube Video (${videoId})`,
+      author,
+      thumbnailUrl,
+      durationSec,
+      description,
+      transcript,
+      transcriptSource,
+      captionLanguage,
+      hasCaptions: transcriptSource === 'captions',
+      warning,
+    });
+  } catch (error) {
+    console.error('YouTube import error:', getErrorMessage(error));
+    res.status(500).json({
+      error: 'Unable to fetch that YouTube video right now. Please try again or upload the video file.',
+    });
+  }
+});
+
 async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
