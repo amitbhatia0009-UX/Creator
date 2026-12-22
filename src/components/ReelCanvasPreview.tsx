@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Download, Loader2, Mic, MicOff, Pause, Play, Volume1, Volume2, VolumeX } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
   type CaptionSegment,
@@ -7,7 +7,60 @@ import {
   type ReelRecord,
 } from '../types';
 import { formatTimecode } from '../lib/validation';
-import { getOrCreateAudioChain } from '../lib/audioMaster';
+import { getExistingAudioChain, getOrCreateAudioChain } from '../lib/audioMaster';
+
+// Module-level cache so generated voiceover WAV URLs stay instant across reel switches & replays
+const narrationCache = new Map<string, string>();
+
+const VOICE_PREF_VIDEO_KEY = 'cadence_caption_voice_for_videos';
+const VOICE_PREF_SAMPLE_KEY = 'cadence_caption_voice_for_samples';
+
+function extractYouTubeIdFromThumbnail(url: string): string | null {
+  if (!url || typeof url !== 'string') return null;
+  const match = url.match(/^https:\/\/(?:i\.ytimg\.com|img\.youtube\.com)\/vi\/([a-zA-Z0-9_-]{11})\//);
+  return match ? match[1] : null;
+}
+
+function readVoicePref(hasSourceAudio: boolean): boolean {
+  try {
+    const key = hasSourceAudio ? VOICE_PREF_VIDEO_KEY : VOICE_PREF_SAMPLE_KEY;
+    const raw = window.localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } catch {
+    // ignore storage errors
+  }
+  // Default: use real video/YouTube music & sound (caption voice OFF) when source audio exists
+  return !hasSourceAudio;
+}
+
+function writeVoicePref(hasSourceAudio: boolean, enabled: boolean): void {
+  try {
+    const key = hasSourceAudio ? VOICE_PREF_VIDEO_KEY : VOICE_PREF_SAMPLE_KEY;
+    window.localStorage.setItem(key, String(enabled));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function buildNarrationScript(reel: ReelRecord): string {
+  const captionLines = reel.captions
+    .map((c) => c.text.trim())
+    .filter((t) => t && t !== '...');
+  if (captionLines.length > 0) {
+    return captionLines.join(' ').slice(0, 2000);
+  }
+  return [reel.hook, reel.title].filter(Boolean).join('. ').slice(0, 1000);
+}
+
+function base64ToWavUrl(base64: string, mimeType = 'audio/wav'): string {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+}
 
 interface ReelCanvasPreviewProps {
   reel: ReelRecord;
@@ -30,13 +83,31 @@ export function ReelCanvasPreview({
 }: ReelCanvasPreviewProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState('');
+  const [generatedVoiceUrl, setGeneratedVoiceUrl] = useState('');
+  const [isLoadingVoice, setIsLoadingVoice] = useState(false);
+  const [voiceError, setVoiceError] = useState('');
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const duration = Math.max(5, reel.durationSec || 30);
+
+  const youtubeVideoId = useMemo(
+    () => (!reel.localVideoUrl ? extractYouTubeIdFromThumbnail(reel.thumbnailUrl) : null),
+    [reel.localVideoUrl, reel.thumbnailUrl]
+  );
+  const hasUploadedVideo = Boolean(reel.localVideoUrl);
+  const hasYouTubeVideo = !hasUploadedVideo && Boolean(youtubeVideoId);
+  const hasSourceAudio = hasUploadedVideo || hasYouTubeVideo;
+
+  const [captionVoiceEnabled, setCaptionVoiceEnabled] = useState<boolean>(() =>
+    Boolean(reel.dubbedAudioUrl) || readVoicePref(hasSourceAudio)
+  );
+  const [ytReady, setYtReady] = useState(false);
 
   const style: CaptionStyle = reel.captionStyle;
   const aspectMeta =
@@ -48,10 +119,45 @@ export function ReelCanvasPreview({
   const focalY = style.focalY ?? 45;
   const audioPreset = style.audioPreset || 'studio_voice';
 
+  const narrationScript = useMemo(() => buildNarrationScript(reel), [reel]);
+  const cacheKey = `${reel.id}:${narrationScript}`;
+  const cachedOrDubbedVoice = reel.dubbedAudioUrl || generatedVoiceUrl || narrationCache.get(cacheKey) || '';
+  const effectiveVoiceUrl = captionVoiceEnabled ? cachedOrDubbedVoice : '';
+
+  const sendYouTubeCommand = useCallback((func: string, args: unknown[] = []) => {
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(
+      JSON.stringify({ event: 'command', func, args }),
+      'https://www.youtube.com'
+    );
+  }, []);
+
+  const youtubeEmbedSrc = useMemo(() => {
+    if (!youtubeVideoId) return '';
+    const startSec = Math.max(0, Math.floor(reel.startSec || 0));
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const params = new URLSearchParams({
+      enablejsapi: '1',
+      playsinline: '1',
+      controls: '0',
+      modestbranding: '1',
+      rel: '0',
+      iv_load_policy: '3',
+      start: String(startSec),
+    });
+    if (origin) params.set('origin', origin);
+    return `https://www.youtube.com/embed/${youtubeVideoId}?${params.toString()}`;
+  }, [youtubeVideoId, reel.startSec]);
+
   useEffect(() => {
     setImgFailed(false);
     setCurrentTime(0);
     setIsPlaying(false);
+    setVoiceError('');
+    setYtReady(false);
+    setGeneratedVoiceUrl(narrationCache.get(cacheKey) || '');
+    setCaptionVoiceEnabled(Boolean(reel.dubbedAudioUrl) || readVoicePref(hasSourceAudio));
     if (videoRef.current && reel.localVideoUrl) {
       videoRef.current.currentTime = reel.startSec || 0;
     }
@@ -59,15 +165,79 @@ export function ReelCanvasPreview({
       dubAudioRef.current.pause();
       dubAudioRef.current.currentTime = 0;
     }
-  }, [reel.id, reel.thumbnailUrl, reel.localVideoUrl, reel.startSec, reel.dubbedAudioUrl]);
+  }, [reel.id, reel.thumbnailUrl, reel.localVideoUrl, reel.startSec, reel.dubbedAudioUrl, cacheKey, hasSourceAudio]);
 
-  // Apply real-time Web Audio mastering preset whenever user switches presets
+  // Listen for official YouTube player time/state updates to keep animated captions tightly synced
+  useEffect(() => {
+    if (!hasYouTubeVideo) return;
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== 'https://www.youtube.com' && event.origin !== 'https://www.youtube-nocookie.com') {
+        return;
+      }
+      if (event.source !== ytIframeRef.current?.contentWindow) return;
+      let payload: unknown = event.data;
+      if (typeof payload === 'string') {
+        try {
+          payload = JSON.parse(payload);
+        } catch {
+          return;
+        }
+      }
+      if (!payload || typeof payload !== 'object') return;
+      const msg = payload as {
+        event?: string;
+        info?: { currentTime?: number; playerState?: number };
+      };
+      if (msg.event === 'onReady') {
+        setYtReady(true);
+      }
+      if (msg.info && typeof msg.info.currentTime === 'number' && !effectiveVoiceUrl) {
+        const rel = msg.info.currentTime - (reel.startSec || 0);
+        if (rel >= duration) {
+          sendYouTubeCommand('seekTo', [reel.startSec || 0, true]);
+          setCurrentTime(0);
+        } else if (rel >= 0) {
+          setCurrentTime(rel);
+        }
+      }
+      if (msg.info && msg.info.playerState === 0) {
+        // Ended -> loop clip cleanly
+        sendYouTubeCommand('seekTo', [reel.startSec || 0, true]);
+        sendYouTubeCommand('playVideo');
+        setCurrentTime(0);
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [hasYouTubeVideo, reel.startSec, duration, effectiveVoiceUrl, sendYouTubeCommand]);
+
+  // Keep native video, YouTube embed, & caption voiceover volume/mute synced (duck source music when caption voice is active)
+  useEffect(() => {
+    const safeVol = Math.max(0, Math.min(1, volume));
+    const duckFactor = effectiveVoiceUrl ? 0.28 : 1;
+    const sourceVol = safeVol * duckFactor;
+
+    if (videoRef.current) {
+      videoRef.current.volume = sourceVol;
+      videoRef.current.muted = isMuted;
+    }
+    if (hasYouTubeVideo && ytReady) {
+      sendYouTubeCommand('setVolume', [Math.round(sourceVol * 100)]);
+      sendYouTubeCommand(isMuted ? 'mute' : 'unMute');
+    }
+    if (dubAudioRef.current) {
+      dubAudioRef.current.volume = safeVol;
+      dubAudioRef.current.muted = isMuted || !captionVoiceEnabled;
+    }
+  }, [volume, isMuted, effectiveVoiceUrl, captionVoiceEnabled, hasYouTubeVideo, ytReady, sendYouTubeCommand, reel.localVideoUrl]);
+
+  // Update Web Audio mastering preset ONLY if chain was already attached during user play gesture
+  // (never call createMediaElementSource on mount or the AudioContext starts suspended and mutes audio)
   useEffect(() => {
     if (videoRef.current) {
-      const chain = getOrCreateAudioChain(videoRef.current);
-      chain?.applyPreset(audioPreset);
+      getExistingAudioChain(videoRef.current)?.applyPreset(audioPreset);
     }
-  }, [audioPreset, reel.localVideoUrl]);
+  }, [audioPreset]);
 
   useEffect(() => {
     if (externalSeekSec === null || externalSeekSec === undefined) return;
@@ -76,14 +246,20 @@ export function ReelCanvasPreview({
     if (videoRef.current && reel.localVideoUrl) {
       videoRef.current.currentTime = (reel.startSec || 0) + clamped;
     }
-    if (dubAudioRef.current && reel.dubbedAudioUrl) {
-      dubAudioRef.current.currentTime = Math.min(clamped, dubAudioRef.current.duration || clamped);
+    if (hasYouTubeVideo && ytReady) {
+      sendYouTubeCommand('seekTo', [(reel.startSec || 0) + clamped, true]);
     }
-  }, [externalSeekSec, duration, reel.localVideoUrl, reel.startSec, reel.dubbedAudioUrl]);
+    if (dubAudioRef.current && effectiveVoiceUrl && Number.isFinite(dubAudioRef.current.duration) && dubAudioRef.current.duration > 0) {
+      dubAudioRef.current.currentTime = Math.min(
+        dubAudioRef.current.duration,
+        (clamped / duration) * dubAudioRef.current.duration
+      );
+    }
+  }, [externalSeekSec, duration, reel.localVideoUrl, reel.startSec, hasYouTubeVideo, ytReady, sendYouTubeCommand, effectiveVoiceUrl]);
 
-  // Smooth playback clock for sample stills (real <video> drives itself)
+  // Smooth playback clock for sample stills when neither real video nor voice drives time
   useEffect(() => {
-    if (!isPlaying || reel.localVideoUrl) return;
+    if (!isPlaying || hasUploadedVideo || effectiveVoiceUrl || (hasYouTubeVideo && ytReady)) return;
     let rafId = 0;
     let last = performance.now();
 
@@ -99,11 +275,50 @@ export function ReelCanvasPreview({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, reel.localVideoUrl, duration]);
+  }, [isPlaying, hasUploadedVideo, hasYouTubeVideo, ytReady, effectiveVoiceUrl, duration]);
 
   useEffect(() => {
     onTimeUpdate?.(currentTime);
   }, [currentTime, onTimeUpdate]);
+
+  const ensureVoiceoverUrl = useCallback(async (): Promise<string> => {
+    if (reel.dubbedAudioUrl) return reel.dubbedAudioUrl;
+    const cached = narrationCache.get(cacheKey);
+    if (cached) {
+      setGeneratedVoiceUrl(cached);
+      return cached;
+    }
+    if (!narrationScript || narrationScript.length < 3) {
+      return '';
+    }
+
+    setIsLoadingVoice(true);
+    setVoiceError('');
+    try {
+      const res = await fetch('/api/ai/narrate-reel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: narrationScript,
+          voice: 'Kore',
+          languageCode: 'en-US',
+        }),
+      });
+      const data = (await res.json()) as { audioBase64?: string; mimeType?: string; error?: string };
+      if (!res.ok || !data.audioBase64) {
+        throw new Error(data.error || 'Could not generate reel voiceover.');
+      }
+      const wavUrl = base64ToWavUrl(data.audioBase64, data.mimeType || 'audio/wav');
+      narrationCache.set(cacheKey, wavUrl);
+      setGeneratedVoiceUrl(wavUrl);
+      return wavUrl;
+    } catch (error) {
+      setVoiceError(error instanceof Error ? error.message : 'Voice unavailable');
+      return '';
+    } finally {
+      setIsLoadingVoice(false);
+    }
+  }, [reel.dubbedAudioUrl, cacheKey, narrationScript]);
 
   const activeCaptionIndex = useMemo(() => {
     const idx = reel.captions.findIndex(
@@ -120,45 +335,174 @@ export function ReelCanvasPreview({
     return Math.max(0, Math.min(1, (currentTime - activeCaption.startSec) / segDur));
   }, [activeCaption, currentTime]);
 
-  const togglePlay = () => {
-    if (reel.localVideoUrl && videoRef.current) {
-      if (isPlaying) {
-        videoRef.current.pause();
-        dubAudioRef.current?.pause();
+  const playVoiceAudioElement = (audioEl: HTMLAudioElement, url: string, seekRatio: number) => {
+    if (audioEl.src !== url) {
+      audioEl.src = url;
+      audioEl.load();
+    }
+    audioEl.volume = Math.max(0, Math.min(1, volume));
+    audioEl.muted = isMuted;
+    const startAt = () => {
+      if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+        audioEl.currentTime = Math.min(audioEl.duration * 0.99, Math.max(0, seekRatio * audioEl.duration));
+      }
+      void audioEl.play().catch((err) => {
+        console.warn('Voice playback blocked:', err);
+        setVoiceError('Tap play again to start voice');
         setIsPlaying(false);
-      } else {
-        const chain = getOrCreateAudioChain(videoRef.current);
-        chain?.applyPreset(audioPreset);
-        void chain?.resume();
-        const targetStart = reel.startSec || 0;
-        const targetEnd = targetStart + duration;
-        if (videoRef.current.currentTime < targetStart || videoRef.current.currentTime >= targetEnd) {
-          videoRef.current.currentTime = targetStart;
-        }
-        if (reel.dubbedAudioUrl && dubAudioRef.current) {
-          videoRef.current.muted = true;
-          dubAudioRef.current.currentTime = Math.max(0, videoRef.current.currentTime - targetStart);
-          void dubAudioRef.current.play();
-        } else {
-          videoRef.current.muted = isMuted;
-        }
-        void videoRef.current.play();
-        setIsPlaying(true);
+      });
+    };
+    if (audioEl.readyState >= 1) {
+      startAt();
+    } else {
+      audioEl.onloadedmetadata = () => {
+        audioEl.onloadedmetadata = null;
+        startAt();
+      };
+      void audioEl.play().catch(() => {
+        // Wait for loadedmetadata startAt
+      });
+    }
+  };
+
+  const handleToggleCaptionVoice = async () => {
+    const next = !captionVoiceEnabled;
+    setCaptionVoiceEnabled(next);
+    writeVoicePref(hasSourceAudio, next);
+    setVoiceError('');
+
+    if (!next) {
+      dubAudioRef.current?.pause();
+      if (videoRef.current) videoRef.current.volume = Math.max(0, Math.min(1, volume));
+      if (hasYouTubeVideo && ytReady) {
+        sendYouTubeCommand('setVolume', [Math.round(Math.max(0, Math.min(1, volume)) * 100)]);
       }
       return;
     }
 
     if (isPlaying) {
-      dubAudioRef.current?.pause();
-      setIsPlaying(false);
-    } else {
-      if (reel.dubbedAudioUrl && dubAudioRef.current) {
-        dubAudioRef.current.currentTime = Math.min(currentTime, dubAudioRef.current.duration || 0);
-        dubAudioRef.current.muted = isMuted;
-        void dubAudioRef.current.play();
+      let voiceUrl = cachedOrDubbedVoice;
+      if (!voiceUrl && !isLoadingVoice) {
+        voiceUrl = await ensureVoiceoverUrl();
+      }
+      if (voiceUrl && dubAudioRef.current) {
+        const ratio = Math.max(0, Math.min(0.99, currentTime / duration));
+        playVoiceAudioElement(dubAudioRef.current, voiceUrl, ratio);
+      }
+    }
+  };
+
+  const togglePlay = async () => {
+    setVoiceError('');
+
+    // 1. Uploaded video file: always keep original video music & sound playing (duck if caption voice is ON)
+    if (hasUploadedVideo && videoRef.current) {
+      if (isPlaying) {
+        videoRef.current.pause();
+        dubAudioRef.current?.pause();
+        setIsPlaying(false);
+      } else {
+        if (audioPreset !== 'off') {
+          const chain = getOrCreateAudioChain(videoRef.current);
+          chain?.applyPreset(audioPreset);
+          void chain?.resume();
+        } else {
+          const existing = getExistingAudioChain(videoRef.current);
+          existing?.applyPreset('off');
+          void existing?.resume();
+        }
+        const targetStart = reel.startSec || 0;
+        const targetEnd = targetStart + duration;
+        if (videoRef.current.currentTime < targetStart || videoRef.current.currentTime >= targetEnd) {
+          videoRef.current.currentTime = targetStart;
+        }
+        const safeVol = Math.max(0, Math.min(1, volume));
+        videoRef.current.muted = isMuted;
+
+        if (captionVoiceEnabled) {
+          let voiceUrl = cachedOrDubbedVoice;
+          if (!voiceUrl && !isLoadingVoice) {
+            voiceUrl = await ensureVoiceoverUrl();
+          }
+          if (voiceUrl && dubAudioRef.current) {
+            videoRef.current.volume = safeVol * 0.28;
+            const ratio = Math.max(0, Math.min(1, (videoRef.current.currentTime - targetStart) / duration));
+            playVoiceAudioElement(dubAudioRef.current, voiceUrl, ratio);
+          } else {
+            videoRef.current.volume = safeVol;
+          }
+        } else {
+          videoRef.current.volume = safeVol;
+          dubAudioRef.current?.pause();
+        }
+
+        try {
+          await videoRef.current.play();
+          setIsPlaying(true);
+        } catch (err) {
+          console.warn('Video play blocked:', err);
+          setVoiceError('Could not start video playback');
+          setIsPlaying(false);
+        }
+      }
+      return;
+    }
+
+    // 2. YouTube video reel: play official YouTube embed with its real music & sound (duck if caption voice is ON)
+    if (hasYouTubeVideo) {
+      if (isPlaying) {
+        sendYouTubeCommand('pauseVideo');
+        dubAudioRef.current?.pause();
+        setIsPlaying(false);
+        return;
+      }
+
+      const safeVol = Math.max(0, Math.min(1, volume));
+      const targetSec = (reel.startSec || 0) + (currentTime >= duration - 0.3 ? 0 : currentTime);
+      if (currentTime >= duration - 0.3) setCurrentTime(0);
+
+      let voiceUrl = '';
+      if (captionVoiceEnabled) {
+        voiceUrl = cachedOrDubbedVoice;
+        if (!voiceUrl && !isMuted && !isLoadingVoice) {
+          voiceUrl = await ensureVoiceoverUrl();
+        }
+      }
+
+      sendYouTubeCommand('seekTo', [targetSec, true]);
+      sendYouTubeCommand('setVolume', [Math.round(safeVol * (voiceUrl ? 0.28 : 1) * 100)]);
+      sendYouTubeCommand(isMuted ? 'mute' : 'unMute');
+      sendYouTubeCommand('playVideo');
+
+      if (voiceUrl && dubAudioRef.current) {
+        const ratio = currentTime >= duration - 0.3 ? 0 : currentTime / duration;
+        playVoiceAudioElement(dubAudioRef.current, voiceUrl, ratio);
+      } else {
+        dubAudioRef.current?.pause();
       }
       setIsPlaying(true);
+      return;
     }
+
+    // 3. Static sample / transcript reel without source video
+    if (isPlaying) {
+      dubAudioRef.current?.pause();
+      setIsPlaying(false);
+      return;
+    }
+
+    if (captionVoiceEnabled) {
+      let voiceUrl = cachedOrDubbedVoice;
+      if (!voiceUrl && !isMuted && !isLoadingVoice) {
+        voiceUrl = await ensureVoiceoverUrl();
+      }
+      if (voiceUrl && dubAudioRef.current) {
+        const ratio = currentTime >= duration - 0.3 ? 0 : currentTime / duration;
+        if (ratio === 0) setCurrentTime(0);
+        playVoiceAudioElement(dubAudioRef.current, voiceUrl, ratio);
+      }
+    }
+    setIsPlaying(true);
   };
 
   const handleVideoTimeUpdate = () => {
@@ -173,14 +517,29 @@ export function ReelCanvasPreview({
     }
   };
 
+  const handleVoiceTimeUpdate = () => {
+    if (hasUploadedVideo || !captionVoiceEnabled || !dubAudioRef.current) return;
+    const aDur = dubAudioRef.current.duration;
+    if (Number.isFinite(aDur) && aDur > 0) {
+      const ratio = Math.max(0, Math.min(1, dubAudioRef.current.currentTime / aDur));
+      setCurrentTime(ratio * duration);
+    }
+  };
+
   const handleScrub = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = Number(e.target.value);
     setCurrentTime(next);
     if (videoRef.current && reel.localVideoUrl) {
       videoRef.current.currentTime = (reel.startSec || 0) + next;
     }
-    if (dubAudioRef.current && reel.dubbedAudioUrl) {
-      dubAudioRef.current.currentTime = Math.min(next, dubAudioRef.current.duration || next);
+    if (hasYouTubeVideo) {
+      sendYouTubeCommand('seekTo', [(reel.startSec || 0) + next, true]);
+    }
+    if (dubAudioRef.current && effectiveVoiceUrl && Number.isFinite(dubAudioRef.current.duration) && dubAudioRef.current.duration > 0) {
+      dubAudioRef.current.currentTime = Math.min(
+        dubAudioRef.current.duration,
+        (next / duration) * dubAudioRef.current.duration
+      );
     }
   };
 
@@ -210,20 +569,69 @@ export function ReelCanvasPreview({
         });
       }
 
-      const stream = canvas.captureStream(24);
-      const recorder = new MediaRecorder(stream, {
-        mimeType: MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-          ? 'video/webm;codecs=vp9'
-          : 'video/webm',
-      });
+      const videoStream = canvas.captureStream(24);
+      const exportTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+
+      // Mux real voiceover or source video audio track into the exported WebM file
+      let exportAudioCtx: AudioContext | null = null;
+      let exportSourceNode: AudioBufferSourceNode | null = null;
+      let exportAudioDuration = 0;
+      try {
+        let audioUrlForExport = captionVoiceEnabled ? effectiveVoiceUrl : '';
+        let audioOffsetSec = 0;
+        if (!audioUrlForExport && reel.localVideoUrl) {
+          audioUrlForExport = reel.localVideoUrl;
+          audioOffsetSec = reel.startSec || 0;
+        } else if (captionVoiceEnabled && !audioUrlForExport && !hasYouTubeVideo) {
+          setExportStatus('Generating voice...');
+          audioUrlForExport = await ensureVoiceoverUrl();
+        }
+
+        if (audioUrlForExport) {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          if (AudioCtx) {
+            exportAudioCtx = new AudioCtx();
+            if (exportAudioCtx.state === 'suspended') {
+              await exportAudioCtx.resume();
+            }
+            const res = await fetch(audioUrlForExport);
+            const buf = await res.arrayBuffer();
+            const decoded = await exportAudioCtx.decodeAudioData(buf);
+            exportAudioDuration = Math.max(0, decoded.duration - audioOffsetSec);
+            const dest = exportAudioCtx.createMediaStreamDestination();
+            exportSourceNode = exportAudioCtx.createBufferSource();
+            exportSourceNode.buffer = decoded;
+            exportSourceNode.connect(dest);
+            exportTracks.push(...dest.stream.getAudioTracks());
+          }
+        }
+      } catch (audioErr) {
+        console.warn('Could not attach audio track to export:', audioErr);
+      }
+
+      const combinedStream = new MediaStream(exportTracks);
+      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
+        ? 'video/webm;codecs=vp9,opus'
+        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+          ? 'video/webm;codecs=vp8,opus'
+          : 'video/webm';
+      const recorder = new MediaRecorder(combinedStream, { mimeType });
       const chunks: BlobPart[] = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
 
-      const renderSeconds = Math.min(8, duration);
+      const renderSeconds =
+        exportAudioDuration > 0 ? Math.min(Math.max(4, exportAudioDuration), 30) : Math.min(8, duration);
+      setExportStatus(`Rendering ${aspectMeta.id}...`);
       const startPerf = performance.now();
       recorder.start();
+      if (exportSourceNode?.buffer) {
+        const offset = reel.localVideoUrl && !effectiveVoiceUrl ? reel.startSec || 0 : 0;
+        exportSourceNode.start(0, Math.min(offset, Math.max(0, exportSourceNode.buffer.duration - 0.1)));
+      }
 
       await new Promise<void>((resolve) => {
         const drawFrame = () => {
@@ -340,6 +748,14 @@ export function ReelCanvasPreview({
       const blob = await new Promise<Blob>((resolve) => {
         recorder.onstop = () => resolve(new Blob(chunks, { type: 'video/webm' }));
       });
+      try {
+        exportSourceNode?.stop();
+      } catch {
+        // already stopped
+      }
+      if (exportAudioCtx) {
+        void exportAudioCtx.close();
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -445,17 +861,20 @@ export function ReelCanvasPreview({
 
   return (
     <div className="flex flex-col items-center w-full">
-      {reel.dubbedAudioUrl && (
-        <audio
-          ref={dubAudioRef}
-          src={reel.dubbedAudioUrl}
-          preload="auto"
-          className="hidden"
-          onEnded={() => {
-            if (!reel.localVideoUrl) setIsPlaying(false);
-          }}
-        />
-      )}
+      {/* Hidden voiceover / dubbing audio element */}
+      <audio
+        ref={dubAudioRef}
+        src={effectiveVoiceUrl || undefined}
+        preload="auto"
+        onTimeUpdate={handleVoiceTimeUpdate}
+        className="hidden"
+        onEnded={() => {
+          if (!reel.localVideoUrl) {
+            setIsPlaying(false);
+            setCurrentTime(duration);
+          }
+        }}
+      />
 
       <div
         className={`relative w-full overflow-hidden bg-slate-950 select-none transition-all duration-200 ${frameMaxWidth} ${
@@ -479,12 +898,43 @@ export function ReelCanvasPreview({
           <video
             ref={videoRef}
             src={reel.localVideoUrl}
-            muted={isMuted || Boolean(reel.dubbedAudioUrl)}
+            muted={isMuted}
             playsInline
             onTimeUpdate={handleVideoTimeUpdate}
             style={{ objectPosition }}
             className={`relative w-full h-full ${fitMode === 'contain_blur' ? 'object-contain' : 'object-cover'}`}
           />
+        ) : hasYouTubeVideo && !compact ? (
+          <div className="relative w-full h-full overflow-hidden bg-black">
+            <iframe
+              ref={ytIframeRef}
+              src={youtubeEmbedSrc}
+              title={reel.title}
+              allow="autoplay; encrypted-media; picture-in-picture"
+              referrerPolicy="strict-origin-when-cross-origin"
+              onLoad={() => {
+                setYtReady(true);
+                const win = ytIframeRef.current?.contentWindow;
+                win?.postMessage(
+                  JSON.stringify({ event: 'listening', id: reel.id }),
+                  'https://www.youtube.com'
+                );
+                sendYouTubeCommand('setVolume', [Math.round(Math.max(0, Math.min(1, volume)) * (effectiveVoiceUrl ? 0.28 : 1) * 100)]);
+                sendYouTubeCommand(isMuted ? 'mute' : 'unMute');
+              }}
+              className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 border-0 pointer-events-none ${
+                fitMode === 'contain_blur'
+                  ? 'w-full aspect-video'
+                  : aspectMeta.id === '9:16'
+                    ? 'h-full w-[316%] max-w-none'
+                    : aspectMeta.id === '4:5'
+                      ? 'h-full w-[222%] max-w-none'
+                      : aspectMeta.id === '1:1'
+                        ? 'h-full w-[178%] max-w-none'
+                        : 'w-full h-full'
+              }`}
+            />
+          </div>
         ) : !imgFailed ? (
           <img
             src={reel.thumbnailUrl}
@@ -560,7 +1010,13 @@ export function ReelCanvasPreview({
               isPlaying ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'
             }`}
           >
-            {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 ml-0.5" />}
+            {isLoadingVoice ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : isPlaying ? (
+              <Pause className="w-5 h-5" />
+            ) : (
+              <Play className="w-5 h-5 ml-0.5" />
+            )}
           </span>
         </button>
       </div>
@@ -568,18 +1024,25 @@ export function ReelCanvasPreview({
       {/* Transport & Export Controls */}
       {!compact && (
         <div className={`w-full mt-5 space-y-3 ${aspectMeta.id === '16:9' ? 'max-w-full' : 'max-w-[350px]'}`}>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={togglePlay}
+              disabled={isLoadingVoice}
+              onClick={() => void togglePlay()}
               aria-label={isPlaying ? 'Pause' : 'Play'}
-              className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+              className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors shrink-0 cursor-pointer disabled:opacity-60 ${
                 isDark
                   ? 'bg-white/10 hover:bg-white/18 text-white ring-1 ring-white/10'
                   : 'border border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
               }`}
             >
-              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+              {isLoadingVoice ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : isPlaying ? (
+                <Pause className="w-4 h-4" />
+              ) : (
+                <Play className="w-4 h-4 ml-0.5" />
+              )}
             </button>
             <input
               type="range"
@@ -603,20 +1066,123 @@ export function ReelCanvasPreview({
             >
               {formatTimecode(currentTime)} / {formatTimecode(duration)}
             </span>
-            {(reel.localVideoUrl || reel.dubbedAudioUrl) && (
-              <button
-                type="button"
-                onClick={() => setIsMuted((m) => !m)}
-                aria-label={isMuted ? 'Unmute' : 'Mute'}
-                className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
-                  isDark
-                    ? 'bg-white/10 hover:bg-white/18 text-white ring-1 ring-white/10'
-                    : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-            )}
+          </div>
+
+          {/* Dedicated Volume Bar (always available for native video & AI voiceover) */}
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (isMuted) {
+                  setIsMuted(false);
+                  if (volume === 0) setVolume(0.8);
+                } else {
+                  setIsMuted(true);
+                }
+              }}
+              aria-label={isMuted || volume === 0 ? 'Unmute' : 'Mute'}
+              className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                isDark
+                  ? 'bg-white/10 hover:bg-white/18 text-slate-200 ring-1 ring-white/10'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {isMuted || volume === 0 ? (
+                <VolumeX className="w-3.5 h-3.5" />
+              ) : volume < 0.5 ? (
+                <Volume1 className="w-3.5 h-3.5" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={isMuted ? 0 : volume}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setVolume(next);
+                if (next > 0 && isMuted) setIsMuted(false);
+                if (next === 0) setIsMuted(true);
+              }}
+              aria-label="Reel volume"
+              style={{
+                background: isDark
+                  ? `linear-gradient(to right, #38BDF8 ${(isMuted ? 0 : volume) * 100}%, rgba(148,163,184,0.28) ${(isMuted ? 0 : volume) * 100}%)`
+                  : `linear-gradient(to right, #0284C7 ${(isMuted ? 0 : volume) * 100}%, #E2E8F0 ${(isMuted ? 0 : volume) * 100}%)`,
+              }}
+              className={`w-24 shrink-0 ${isDark ? 'range-dark' : ''}`}
+            />
+            <span
+              className={`text-[11px] font-mono tabular-nums w-8 shrink-0 ${
+                isDark ? 'text-slate-400' : 'text-slate-500'
+              }`}
+            >
+              {isMuted ? '0%' : `${Math.round(volume * 100)}%`}
+            </span>
+            <span
+              className={`text-[11px] truncate flex-1 text-right ${
+                voiceError
+                  ? isDark
+                    ? 'text-amber-300'
+                    : 'text-amber-700'
+                  : isDark
+                    ? 'text-slate-400'
+                    : 'text-slate-500'
+              }`}
+            >
+              {voiceError
+                ? voiceError
+                : isLoadingVoice
+                  ? 'Generating voice...'
+                  : hasYouTubeVideo
+                    ? captionVoiceEnabled
+                      ? 'Voice + YouTube music'
+                      : 'YouTube audio'
+                    : hasUploadedVideo
+                      ? captionVoiceEnabled
+                        ? 'Voice + video sound'
+                        : 'Original video audio'
+                      : reel.dubbedLanguage
+                        ? `Dubbed · ${reel.dubbedLanguage}`
+                        : captionVoiceEnabled
+                          ? effectiveVoiceUrl
+                            ? 'Caption voice ready'
+                            : 'Caption voice on'
+                          : 'Caption voice off'}
+            </span>
+          </div>
+
+          {/* Caption Voice Enable / Disable Toggle */}
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => void handleToggleCaptionVoice()}
+              aria-pressed={captionVoiceEnabled}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                captionVoiceEnabled
+                  ? isDark
+                    ? 'bg-blue-600/25 text-blue-200 ring-1 ring-blue-400/40 hover:bg-blue-600/35'
+                    : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
+                  : isDark
+                    ? 'bg-white/8 text-slate-300 ring-1 ring-white/12 hover:bg-white/14'
+                    : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {captionVoiceEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+              {captionVoiceEnabled ? 'Caption voice: On' : 'Caption voice: Off'}
+            </button>
+            <span className={`text-[11px] truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+              {hasSourceAudio
+                ? captionVoiceEnabled
+                  ? 'Original music ducked'
+                  : 'Using original sound'
+                : captionVoiceEnabled
+                  ? 'Reads captions aloud'
+                  : 'Muted narration'}
+            </span>
           </div>
 
           {enableExport && (

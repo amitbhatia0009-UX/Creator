@@ -41,13 +41,60 @@ function getErrorMessage(error: unknown): string {
   return String(error);
 }
 
+function isRateLimitError(error: unknown): boolean {
+  const msg = getErrorMessage(error);
+  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.toLowerCase().includes('rate limit');
+}
+
 function getHttpStatus(error: unknown): number {
   const msg = getErrorMessage(error);
-  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) return 429;
+  if (isRateLimitError(error)) return 429;
   if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) return 403;
   if (msg.includes('401') || msg.includes('API_KEY_INVALID')) return 401;
   if (msg.includes('400') || msg.includes('INVALID_ARGUMENT')) return 400;
   return 500;
+}
+
+function formatClientError(prefix: string, error: unknown): string {
+  const msg = getErrorMessage(error);
+  if (isRateLimitError(error)) {
+    return `${prefix}: Free Tier daily quota reached across available Gemini models. Please retry later or select a billing-enabled API key in Settings > Secrets.`;
+  }
+  return `${prefix}: ${msg}`;
+}
+
+// Rotate across free-tier text models when a model's daily request quota returns 429
+const FREE_TIER_TEXT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-helium',
+] as const;
+
+type TextInteractionParams = Omit<Parameters<typeof ai.interactions.create>[0], 'model' | 'stream'>;
+
+async function createTextInteraction(
+  params: TextInteractionParams
+): Promise<{ output_text?: string }> {
+  let lastError: unknown;
+  for (const model of FREE_TIER_TEXT_MODELS) {
+    try {
+      const result = await ai.interactions.create({
+        ...params,
+        model,
+        store: false,
+        stream: false,
+      } as Parameters<typeof ai.interactions.create>[0]);
+      return result as { output_text?: string };
+    } catch (error) {
+      lastError = error;
+      if (isRateLimitError(error)) {
+        console.warn(`Model ${model} hit 429 rate limit; trying next free-tier model...`);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
 }
 
 // Health check
@@ -150,11 +197,9 @@ For each reel (each 24 to 55 seconds long), produce:
 - suggestedTime in HH:MM 24-hour format (e.g. "09:30", "12:15", "18:00")
 Avoid clickbait spam, fake hype, or emojis.`;
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const interaction = await createTextInteraction({
       system_instruction: systemInstruction,
       input: `Video Title: ${safeTitle}\nSource Duration: ${safeDuration} seconds\nTarget Month: ${activeMonth}\n\nTranscript / Source Notes:\n${transcript.slice(0, 12000)}`,
-      store: false,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -223,7 +268,7 @@ Avoid clickbait spam, fake hype, or emojis.`;
   } catch (error) {
     console.error('Generate reels error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
-      error: `Could not generate reels: ${getErrorMessage(error)}`,
+      error: formatClientError('Could not generate reels', error),
     });
   }
 });
@@ -307,11 +352,9 @@ Avoid clickbait spam or emojis.`;
           },
         });
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const interaction = await createTextInteraction({
       system_instruction: systemInstruction,
       input: inputPayload,
-      store: false,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -387,7 +430,7 @@ Avoid clickbait spam or emojis.`;
   } catch (error) {
     console.error('Reel variations error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
-      error: `Could not create variations: ${getErrorMessage(error)}`,
+      error: formatClientError('Could not create variations', error),
     });
   }
 });
@@ -409,11 +452,9 @@ app.post('/api/ai/plan-month', async (req, res) => {
       ? monthKey
       : new Date().toISOString().slice(0, 7);
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const interaction = await createTextInteraction({
       system_instruction: `You are a social media content scheduler. Distribute the provided reels across optimal publishing dates in ${activeMonth} (YYYY-MM-DD) and peak engagement times (HH:MM 24h format). Avoid scheduling two reels on the same day unless necessary. Space posts evenly (2-4 days apart).`,
       input: JSON.stringify(reels.slice(0, 20)),
-      store: false,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -449,7 +490,7 @@ app.post('/api/ai/plan-month', async (req, res) => {
   } catch (error) {
     console.error('Plan month error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
-      error: `Failed to optimize monthly calendar: ${getErrorMessage(error)}`,
+      error: formatClientError('Failed to optimize monthly calendar', error),
     });
   }
 });
@@ -479,8 +520,7 @@ app.post('/api/ai/edit-reel', async (req, res) => {
         ? instruction.trim().slice(0, 600)
         : 'Auto-polish this reel: remove filler words, sharpen the hook and caption punchiness, set an energetic creator animation, and refine the social description.';
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const interaction = await createTextInteraction({
       system_instruction: `You are an expert short-form video editor (OpusClip-caliber). Edit the provided reel strictly according to the creator's instruction.
 Return updated fields and a concise 1-sentence editSummary describing what changed.
 Constraints:
@@ -495,7 +535,6 @@ Constraints:
         instruction: userPrompt,
         currentReel: reel,
       }),
-      store: false,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -549,7 +588,7 @@ Constraints:
   } catch (error) {
     console.error('AI edit error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
-      error: `AI edit failed: ${getErrorMessage(error)}`,
+      error: formatClientError('AI edit failed', error),
     });
   }
 });
@@ -586,11 +625,9 @@ app.post('/api/ai/dub-reel', async (req, res) => {
     ).slice(0, 120);
 
     // Step 1: Translate / adapt captions naturally to match timing
-    const translation = await ai.interactions.create({
-      model: 'gemini-helium',
+    const translation = await createTextInteraction({
       system_instruction: `Translate and naturally adapt these timed short-form video captions into ${safeLang}. Keep each line concise so spoken duration matches the original startSec/endSec timing. Pick one strong emphasisWord from each translated line.`,
       input: JSON.stringify(captions.slice(0, 40)),
-      store: false,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -667,7 +704,79 @@ app.post('/api/ai/dub-reel', async (req, res) => {
   } catch (error) {
     console.error('Voice dubbing error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
-      error: `Voice dubbing failed: ${getErrorMessage(error)}`,
+      error: formatClientError('Voice dubbing failed', error),
+    });
+  }
+});
+
+// Fast single-step voiceover narration for reel preview & export (gemini-3.8-flash-lite-tts)
+app.post('/api/ai/narrate-reel', async (req, res) => {
+  try {
+    const { text, voice, languageCode, speakingStyle } = req.body as {
+      text?: string;
+      voice?: string;
+      languageCode?: string;
+      speakingStyle?: string;
+    };
+
+    const script = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim().slice(0, 2200) : '';
+    if (script.length < 3) {
+      res.status(400).json({ error: 'No caption script available to narrate.' });
+      return;
+    }
+
+    const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+    const safeVoice = allowedVoices.includes(voice || '') ? String(voice) : 'Kore';
+    const safeCode =
+      typeof languageCode === 'string' && /^[a-z]{2}-[A-Z]{2}$/.test(languageCode)
+        ? languageCode
+        : 'en-US';
+    const safeStyle = (typeof speakingStyle === 'string' && speakingStyle.trim()
+      ? speakingStyle.trim()
+      : 'Clear, natural, engaging short-form creator voiceover'
+    ).slice(0, 120);
+
+    const tts = await audioAi.interactions.create({
+      model: 'gemini-3.8-flash-lite-tts',
+      input: [
+        {
+          type: 'text',
+          text: script,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: safeStyle,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
+          {
+            language: safeCode,
+            voice: safeVoice,
+          },
+        ],
+      },
+      store: false,
+    });
+
+    const audio = tts.output_audio;
+    if (!audio?.data) {
+      res.status(502).json({ error: 'Voice narration returned no audio data.' });
+      return;
+    }
+
+    res.json({
+      audioBase64: audio.data,
+      mimeType: audio.mime_type || 'audio/wav',
+      voice: safeVoice,
+    });
+  } catch (error) {
+    console.error('Voice narration error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('Voice narration failed', error),
     });
   }
 });
@@ -681,11 +790,9 @@ app.post('/api/ai/thumbnail-copy', async (req, res) => {
       description?: string;
     };
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const interaction = await createTextInteraction({
       system_instruction: `You are a YouTube packaging strategist. Create 3 distinct high-CTR thumbnail text concepts for a video. Each headline must be 2 to 4 punchy words (no clickbait spam, no emojis), paired with a short 2-3 word kicker badge, a recommended template id from ["split_impact", "editorial_dark", "bold_center", "spotlight_left"], and a high-contrast hex accent color.`,
       input: `Title: ${(title || '').slice(0, 140)}\nHook: ${(hook || '').slice(0, 240)}\nSummary: ${(description || '').slice(0, 600)}`,
-      store: false,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -716,7 +823,7 @@ app.post('/api/ai/thumbnail-copy', async (req, res) => {
   } catch (error) {
     console.error('Thumbnail copy error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
-      error: `Could not suggest thumbnail concepts: ${getErrorMessage(error)}`,
+      error: formatClientError('Could not suggest thumbnail concepts', error),
     });
   }
 });
@@ -1002,13 +1109,11 @@ app.post('/api/youtube/import', async (req, res) => {
     // 4. Fallback: Gemini URL context to summarize public page content (without inventing spoken lines)
     if (!transcript && process.env.GEMINI_API_KEY) {
       try {
-        const ctxInteraction = await ai.interactions.create({
-          model: 'gemini-helium',
+        const ctxInteraction = await createTextInteraction({
           system_instruction:
             'Extract only verifiable public details (title, topic, chapter outline, key points) available from the provided YouTube video page URL. Do not invent dialogue or fake quotes. Respond in concise plain text notes.',
           input: `Inspect this public YouTube video URL and summarize its real metadata, chapters, and description points if accessible: ${canonicalUrl}`,
           tools: [{ type: 'url_context' }],
-          store: false,
         });
         const ctxText = ctxInteraction.output_text?.trim() || '';
         if (ctxText.length >= 40) {

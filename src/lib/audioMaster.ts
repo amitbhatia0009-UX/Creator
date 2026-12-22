@@ -2,11 +2,16 @@ import { AUDIO_PRESET_OPTIONS, type AudioPreset } from '../types';
 
 export interface LiveAudioChain {
   applyPreset: (preset: AudioPreset) => void;
-  resume: () => Promise<void>;
+  resume: () => Promise<boolean>;
+  isRunning: () => boolean;
   dispose: () => void;
 }
 
 const elementChains = new WeakMap<HTMLMediaElement, LiveAudioChain>();
+
+export function getExistingAudioChain(mediaEl: HTMLMediaElement): LiveAudioChain | null {
+  return elementChains.get(mediaEl) ?? null;
+}
 
 export function getOrCreateAudioChain(mediaEl: HTMLMediaElement): LiveAudioChain | null {
   const existing = elementChains.get(mediaEl);
@@ -77,10 +82,17 @@ export function getOrCreateAudioChain(mediaEl: HTMLMediaElement): LiveAudioChain
     const chain: LiveAudioChain = {
       applyPreset,
       resume: async () => {
-        if (ctx.state === 'suspended') {
-          await ctx.resume();
+        try {
+          if (ctx.state === 'suspended') {
+            await ctx.resume();
+          }
+          return ctx.state === 'running';
+        } catch (err) {
+          console.warn('Could not resume AudioContext:', err);
+          return false;
         }
       },
+      isRunning: () => ctx.state === 'running',
       dispose: () => {
         void ctx.close();
         elementChains.delete(mediaEl);
