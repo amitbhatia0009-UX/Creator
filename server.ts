@@ -1,8 +1,31 @@
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import path from 'path';
+import os from 'os';
+import crypto from 'crypto';
+import fs from 'fs/promises';
+import { createReadStream } from 'fs';
+import { execFile } from 'child_process';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
+import {
+  ALLOWED_SOCIAL_PROVIDERS,
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  createPkcePair,
+  deleteProviderSession,
+  getRedirectUri,
+  getSessionProviders,
+  isAllowedRequestOrigin,
+  isSocialOAuthProvider,
+  renderOAuthCallbackHtml,
+  saveProviderSession,
+  type SocialOAuthProvider,
+  type SocialProfile,
+} from './server/oauthHelpers.ts';
 
 dotenv.config();
 
@@ -34,7 +57,10 @@ const audioAi = new GoogleGenAI({
 });
 
 const app = express();
+// Nginx terminates TLS and forwards X-Forwarded-Proto: https; required for Secure cookies.
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '25mb' }));
+app.use(cookieParser());
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -100,6 +126,340 @@ async function createTextInteraction(
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'cadence-cut' });
+});
+
+// --- Third-party OAuth 2.0 (Popup Authorization Code flow) for Instagram, LinkedIn & TikTok ---
+const SESSION_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/',
+};
+
+const STATE_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/auth/callback',
+};
+
+interface ProviderConfig {
+  label: string;
+  idEnv: string;
+  secretEnv: string;
+  authorizeUrl: string;
+  tokenUrl: string;
+  scope: string;
+  usesPkce?: boolean;
+  usesClientKey?: boolean;
+}
+
+const SOCIAL_PROVIDER_CONFIG: Record<SocialOAuthProvider, ProviderConfig> = {
+  instagram: {
+    label: 'Instagram Reels',
+    idEnv: 'INSTAGRAM_CLIENT_ID',
+    secretEnv: 'INSTAGRAM_CLIENT_SECRET',
+    authorizeUrl: 'https://www.instagram.com/oauth/authorize',
+    tokenUrl: 'https://api.instagram.com/oauth/access_token',
+    scope: 'instagram_business_basic,instagram_business_content_publish',
+  },
+  linkedin: {
+    label: 'LinkedIn Video',
+    idEnv: 'LINKEDIN_CLIENT_ID',
+    secretEnv: 'LINKEDIN_CLIENT_SECRET',
+    authorizeUrl: 'https://www.linkedin.com/oauth/v2/authorization',
+    tokenUrl: 'https://www.linkedin.com/oauth/v2/accessToken',
+    scope: 'openid profile w_member_social',
+  },
+  tiktok: {
+    label: 'TikTok',
+    idEnv: 'TIKTOK_CLIENT_ID',
+    secretEnv: 'TIKTOK_CLIENT_SECRET',
+    authorizeUrl: 'https://www.tiktok.com/v2/auth/authorize/',
+    tokenUrl: 'https://open.tiktokapis.com/v2/oauth/token/',
+    scope: 'user.info.basic,video.publish',
+    usesPkce: true,
+    usesClientKey: true,
+  },
+};
+
+function getMissingProviderSecrets(provider: SocialOAuthProvider): string[] {
+  const cfg = SOCIAL_PROVIDER_CONFIG[provider];
+  const missing: string[] = [];
+  if (!process.env[cfg.idEnv]?.trim()) missing.push(cfg.idEnv);
+  if (!process.env[cfg.secretEnv]?.trim()) missing.push(cfg.secretEnv);
+  return missing;
+}
+
+async function fetchSocialProfile(
+  provider: SocialOAuthProvider,
+  accessToken: string
+): Promise<SocialProfile> {
+  try {
+    if (provider === 'instagram') {
+      const resp = await fetchWithTimeout(
+        `https://graph.instagram.com/me?fields=id,username,profile_picture_url&access_token=${encodeURIComponent(accessToken)}`,
+        {},
+        8000
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          username?: string;
+          id?: string;
+          profile_picture_url?: string;
+        };
+        const username = data.username?.trim() || data.id?.trim() || 'instagram';
+        return {
+          name: username,
+          handle: username.startsWith('@') ? username : `@${username}`,
+          avatarUrl: data.profile_picture_url,
+          profileUrl: `https://www.instagram.com/${encodeURIComponent(username.replace(/^@/, ''))}/`,
+        };
+      }
+    } else if (provider === 'linkedin') {
+      const resp = await fetchWithTimeout(
+        'https://api.linkedin.com/v2/userinfo',
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        8000
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          name?: string;
+          given_name?: string;
+          picture?: string;
+        };
+        const name = data.name?.trim() || data.given_name?.trim() || 'LinkedIn Member';
+        return {
+          name,
+          handle: name,
+          avatarUrl: data.picture,
+          profileUrl: 'https://www.linkedin.com/feed/',
+        };
+      }
+    } else if (provider === 'tiktok') {
+      const resp = await fetchWithTimeout(
+        'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url',
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        8000
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          data?: { user?: { display_name?: string; avatar_url?: string; open_id?: string } };
+        };
+        const user = data.data?.user;
+        const name = user?.display_name?.trim() || 'TikTok Creator';
+        return {
+          name,
+          handle: name,
+          avatarUrl: user?.avatar_url,
+          profileUrl: 'https://www.tiktok.com/',
+        };
+      }
+    }
+  } catch (err) {
+    console.warn(`Profile fetch warning for ${provider}:`, getErrorMessage(err));
+  }
+  return {
+    name: SOCIAL_PROVIDER_CONFIG[provider].label,
+    handle: 'Connected',
+  };
+}
+
+app.get('/api/auth/url', (req, res) => {
+  const rawProvider = typeof req.query['provider'] === 'string' ? req.query['provider'].trim().toLowerCase() : '';
+  if (!isSocialOAuthProvider(rawProvider)) {
+    res.status(400).json({ error: 'Unsupported provider. Choose instagram, linkedin, or tiktok.' });
+    return;
+  }
+
+  const cfg = SOCIAL_PROVIDER_CONFIG[rawProvider];
+  const missingEnv = getMissingProviderSecrets(rawProvider);
+  if (missingEnv.length > 0) {
+    res.status(400).json({
+      error: `Add ${missingEnv.join(' and ')} in Settings > Secrets to connect ${cfg.label}.`,
+      setupRequired: true,
+      missingEnv,
+    });
+    return;
+  }
+
+  const clientId = process.env[cfg.idEnv]!.trim();
+  const pkce = cfg.usesPkce ? createPkcePair() : null;
+  const { state, nonce } = createOAuthState(rawProvider, pkce?.codeVerifier);
+
+  res.cookie(STATE_COOKIE_NAME, nonce, {
+    ...STATE_COOKIE_OPTIONS,
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const params = new URLSearchParams();
+  if (cfg.usesClientKey) {
+    params.set('client_key', clientId);
+  } else {
+    params.set('client_id', clientId);
+  }
+  params.set('redirect_uri', getRedirectUri('/auth/callback'));
+  params.set('response_type', 'code');
+  params.set('scope', cfg.scope);
+  params.set('state', state);
+  if (pkce) {
+    params.set('code_challenge', pkce.codeChallenge);
+    params.set('code_challenge_method', 'S256');
+  }
+
+  res.json({ url: `${cfg.authorizeUrl}?${params.toString()}` });
+});
+
+app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+  const errorDesc =
+    typeof req.query['error_description'] === 'string' ? req.query['error_description'] : undefined;
+  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+  const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+  res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
+
+  const consumed = consumeOAuthState(state, stateNonce);
+  if (error || !code || !consumed) {
+    res
+      .status(400)
+      .type('html')
+      .send(
+        renderOAuthCallbackHtml(
+          false,
+          consumed?.provider,
+          errorDesc || error || 'Invalid or expired authorization session.'
+        )
+      );
+    return;
+  }
+
+  const { provider, codeVerifier } = consumed;
+  const cfg = SOCIAL_PROVIDER_CONFIG[provider];
+  const clientId = process.env[cfg.idEnv]?.trim() || '';
+  const clientSecret = process.env[cfg.secretEnv]?.trim() || '';
+
+  if (!clientId || !clientSecret) {
+    res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, provider, `Missing ${cfg.idEnv} or ${cfg.secretEnv}.`));
+    return;
+  }
+
+  try {
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: getRedirectUri('/auth/callback'),
+    });
+    if (cfg.usesClientKey) {
+      body.set('client_key', clientId);
+      body.set('client_secret', clientSecret);
+    } else {
+      body.set('client_id', clientId);
+      body.set('client_secret', clientSecret);
+    }
+    if (codeVerifier) {
+      body.set('code_verifier', codeVerifier);
+    }
+
+    const tokenResp = await fetchWithTimeout(
+      cfg.tokenUrl,
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body,
+      },
+      12000
+    );
+
+    const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      error?: string;
+      error_description?: string;
+      error_message?: string;
+      data?: { access_token?: string; refresh_token?: string; expires_in?: number };
+    };
+
+    const accessToken = tokenData.access_token || tokenData.data?.access_token;
+    const refreshToken = tokenData.refresh_token || tokenData.data?.refresh_token;
+    const expiresIn = tokenData.expires_in || tokenData.data?.expires_in;
+
+    if (!tokenResp.ok || !accessToken) {
+      throw new Error(
+        tokenData.error_description || tokenData.error_message || tokenData.error || 'Token exchange failed'
+      );
+    }
+
+    const profile = await fetchSocialProfile(provider, accessToken);
+    const existingSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const sessionId = saveProviderSession(existingSid, provider, {
+      accessToken,
+      refreshToken,
+      expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : undefined,
+      profile,
+    });
+
+    res.cookie(SESSION_COOKIE_NAME, sessionId, {
+      ...SESSION_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    res.type('html').send(renderOAuthCallbackHtml(true, provider));
+  } catch (err) {
+    console.error(`OAuth callback error (${provider}):`, getErrorMessage(err));
+    // Never emit 502/503/504 (intercepted by proxy warmup page).
+    res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, provider, 'Could not complete account connection.'));
+  }
+});
+
+app.get('/api/auth/status', (req, res) => {
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const connectedProfiles = getSessionProviders(sid);
+  const providers: Record<
+    SocialOAuthProvider,
+    { configured: boolean; connected: boolean; profile: SocialProfile | null; missingSecrets: string[] }
+  > = {
+    instagram: { configured: false, connected: false, profile: null, missingSecrets: [] },
+    linkedin: { configured: false, connected: false, profile: null, missingSecrets: [] },
+    tiktok: { configured: false, connected: false, profile: null, missingSecrets: [] },
+  };
+  for (const p of ALLOWED_SOCIAL_PROVIDERS) {
+    const missingSecrets = getMissingProviderSecrets(p);
+    const profile = connectedProfiles[p] || null;
+    providers[p] = {
+      configured: missingSecrets.length === 0,
+      connected: Boolean(profile),
+      profile,
+      missingSecrets,
+    };
+  }
+  res.json({ providers });
+});
+
+// CSRF protection: enforce exact Origin header on all SameSite=None cookie mutations.
+app.post('/api/auth/logout', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const rawProvider = (req.body as { provider?: unknown } | undefined)?.provider;
+  const provider = isSocialOAuthProvider(rawProvider) ? rawProvider : undefined;
+  const sessionCleared = deleteProviderSession(sid, provider);
+  if (sessionCleared) {
+    res.clearCookie(SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS);
+  }
+  res.json({ ok: true });
 });
 
 // Transcribe uploaded audio (extracted from long video on the client or audio file)
@@ -828,6 +1188,479 @@ app.post('/api/ai/thumbnail-copy', async (req, res) => {
   }
 });
 
+const HOOK_STYLE_GUIDES: Record<string, string> = {
+  mix: 'Provide a diverse mix covering curiosity gap, contrarian truth, story opener, direct value, and specific outcome.',
+  curiosity: 'Focus on curiosity-gap openers that open a compelling mental loop without clickbait or exaggeration.',
+  contrarian: 'Focus on bold, counter-intuitive claims that challenge common advice and stop scrolling immediately.',
+  story: 'Focus on vivid mini-story openers that drop viewers straight into a relatable turning point or mistake.',
+  value: 'Focus on crisp, tangible promise openers highlighting a specific takeaway, number, or shortcut.',
+};
+
+// High-retention opening hook generator for the selected reel
+app.post('/api/ai/generate-hooks', async (req, res) => {
+  try {
+    const { title, currentHook, description, transcript, platforms, style } = req.body as {
+      title?: string;
+      currentHook?: string;
+      description?: string;
+      transcript?: string;
+      platforms?: string[];
+      style?: string;
+    };
+
+    const safeTitle = typeof title === 'string' ? title.trim().slice(0, 140) : '';
+    const safeHook = typeof currentHook === 'string' ? currentHook.trim().slice(0, 240) : '';
+    const safeDesc = typeof description === 'string' ? description.trim().slice(0, 600) : '';
+    const safeTranscript = typeof transcript === 'string' ? transcript.trim().slice(0, 2400) : '';
+
+    if (!safeTitle && !safeHook && !safeDesc && !safeTranscript) {
+      res.status(400).json({ error: 'Add a reel title or caption text before generating hooks.' });
+      return;
+    }
+
+    const safePlatforms = Array.isArray(platforms)
+      ? platforms.map((p) => String(p).slice(0, 20)).slice(0, 4).join(', ')
+      : 'Instagram Reels, YouTube Shorts, TikTok';
+    const styleKey = typeof style === 'string' && style in HOOK_STYLE_GUIDES ? style : 'mix';
+
+    const interaction = await createTextInteraction({
+      system_instruction: `You are a short-form video retention strategist. Generate 5 distinct opening hook lines (first 3 seconds) for the provided reel.
+Style direction: ${HOOK_STYLE_GUIDES[styleKey]}
+Rules:
+- Each hook text must be crisp, spoken-natural, and 5 to 12 words long (max 110 characters).
+- No emojis, no hashtags, no quotes around the hook, no spammy clickbait.
+- Choose 1 single memorable word from each hook as emphasisWord for caption highlighting.
+- Keep angle short (1-2 words, e.g. "Curiosity", "Contrarian", "Story", "Value", "Proof").
+- Keep reason to 1 short sentence explaining why it holds viewer attention in the first 3 seconds.`,
+      input: [
+        `Target platforms: ${safePlatforms}`,
+        safeTitle ? `Reel title: ${safeTitle}` : '',
+        safeHook ? `Current hook: ${safeHook}` : '',
+        safeDesc ? `Summary: ${safeDesc}` : '',
+        safeTranscript ? `Transcript/captions excerpt:\n${safeTranscript}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            hooks: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  text: { type: 'string' },
+                  angle: { type: 'string' },
+                  emphasisWord: { type: 'string' },
+                  reason: { type: 'string' },
+                },
+                required: ['text', 'angle', 'emphasisWord', 'reason'],
+              },
+            },
+          },
+          required: ['hooks'],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim() || '{"hooks":[]}';
+    const parsed = JSON.parse(rawText) as {
+      hooks?: Array<{ text?: string; angle?: string; emphasisWord?: string; reason?: string }>;
+    };
+    const hooks = Array.isArray(parsed.hooks)
+      ? parsed.hooks
+          .map((item) => ({
+            text: String(item.text || '').trim().slice(0, 140),
+            angle: String(item.angle || 'Hook').trim().slice(0, 28),
+            emphasisWord: String(item.emphasisWord || '').trim().slice(0, 32),
+            reason: String(item.reason || '').trim().slice(0, 160),
+          }))
+          .filter((item) => item.text.length > 0)
+          .slice(0, 5)
+      : [];
+
+    if (hooks.length === 0) {
+      res.status(502).json({ error: 'No hook options were returned. Please try again.' });
+      return;
+    }
+
+    res.json({ hooks });
+  } catch (error) {
+    console.error('Generate hooks error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('Could not generate hook options', error),
+    });
+  }
+});
+
+// AI Social Copy & Hashtags Generator (platform-aware post caption, titles, hashtags, timing tip)
+const COPY_TONE_GUIDES: Record<string, string> = {
+  punchy: 'Short, energetic, scroll-stopping, direct CTA.',
+  educational: 'Clear, helpful, value-forward breakdown with save/share CTA.',
+  story: 'Personal, relatable, narrative-driven with a warm conversation prompt.',
+  bold: 'Confident, opinionated, contrarian take that sparks comments.',
+};
+
+app.post('/api/ai/social-copy', async (req, res) => {
+  try {
+    const body = req.body as {
+      title?: string;
+      hook?: string;
+      description?: string;
+      transcript?: string;
+      platforms?: string[];
+      tone?: string;
+    };
+
+    const title = String(body.title || '').trim().slice(0, 140);
+    const hook = String(body.hook || '').trim().slice(0, 240);
+    const description = String(body.description || '').trim().slice(0, 600);
+    const transcript = String(body.transcript || '').trim().slice(0, 2400);
+    const platforms = Array.isArray(body.platforms)
+      ? body.platforms.map((p) => String(p).trim().slice(0, 32)).filter(Boolean).slice(0, 4)
+      : ['instagram', 'youtube'];
+    const toneKey = String(body.tone || 'punchy').toLowerCase();
+    const toneGuide = COPY_TONE_GUIDES[toneKey] || COPY_TONE_GUIDES.punchy;
+
+    if (!title && !hook && !description && !transcript) {
+      res.status(400).json({ error: 'Add a reel title, hook, or captions before writing post copy.' });
+      return;
+    }
+
+    const prompt = [
+      'Write ready-to-publish short-form video social copy for this reel.',
+      `Target platforms: ${platforms.join(', ')}`,
+      `Tone: ${toneKey} — ${toneGuide}`,
+      title ? `Current title: ${title}` : '',
+      hook ? `Opening hook: ${hook}` : '',
+      description ? `Existing draft caption: ${description}` : '',
+      transcript ? `Spoken captions excerpt: ${transcript}` : '',
+      'Return:',
+      '- postCaption: 2-4 crisp, natural sentences with a clear CTA (no hashtags inside postCaption).',
+      '- hashtags: 6 to 8 lowercase niche hashtags starting with #.',
+      '- titleOptions: 3 clickable, concise titles under 65 characters each.',
+      '- bestTimeTip: 1 short practical sentence about posting timing or format.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const interaction = await createTextInteraction({
+      system_instruction:
+        'You are an experienced short-form social media strategist. Return strictly valid JSON with concrete, natural copy. No fluff or placeholders.',
+      input: prompt,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            postCaption: { type: 'string' },
+            hashtags: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            titleOptions: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            bestTimeTip: { type: 'string' },
+          },
+          required: ['postCaption', 'hashtags', 'titleOptions', 'bestTimeTip'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(interaction.output_text || '{}') as {
+      postCaption?: string;
+      hashtags?: string[];
+      titleOptions?: string[];
+      bestTimeTip?: string;
+    };
+
+    const postCaption = String(parsed.postCaption || '').trim().slice(0, 900);
+    const hashtags = Array.isArray(parsed.hashtags)
+      ? parsed.hashtags
+          .map((tag) => {
+            const clean = String(tag || '').trim().replace(/\s+/g, '').replace(/[^a-zA-Z0-9_#]/g, '').toLowerCase();
+            if (!clean) return '';
+            return clean.startsWith('#') ? clean : `#${clean}`;
+          })
+          .filter((t) => t.length > 1)
+          .slice(0, 8)
+      : [];
+    const titleOptions = Array.isArray(parsed.titleOptions)
+      ? parsed.titleOptions.map((t) => String(t || '').trim().slice(0, 100)).filter(Boolean).slice(0, 3)
+      : [];
+    const bestTimeTip = String(parsed.bestTimeTip || '').trim().slice(0, 220);
+
+    if (!postCaption) {
+      res.status(502).json({ error: 'The AI returned empty post copy. Please try again.' });
+      return;
+    }
+
+    res.json({ postCaption, hashtags, titleOptions, bestTimeTip });
+  } catch (error) {
+    console.error('Social copy error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('Could not generate social copy', error),
+    });
+  }
+});
+
+// AI Reel Retention & Virality Review (scores + actionable one-click fixes)
+app.post('/api/ai/review-reel', async (req, res) => {
+  try {
+    const body = req.body as {
+      title?: string;
+      hook?: string;
+      description?: string;
+      durationSec?: number;
+      platforms?: string[];
+      captions?: Array<{ text?: string; startSec?: number; endSec?: number }>;
+    };
+
+    const title = String(body.title || '').trim().slice(0, 140);
+    const hook = String(body.hook || '').trim().slice(0, 240);
+    const description = String(body.description || '').trim().slice(0, 600);
+    const durationSec = Math.max(1, Math.min(300, Math.round(Number(body.durationSec || 30))));
+    const platforms = Array.isArray(body.platforms)
+      ? body.platforms.map((p) => String(p).trim().slice(0, 32)).filter(Boolean).slice(0, 4)
+      : ['instagram', 'youtube'];
+    const captionLines = Array.isArray(body.captions)
+      ? body.captions
+          .slice(0, 40)
+          .map((c) => `${Number(c.startSec || 0).toFixed(1)}s-${Number(c.endSec || 0).toFixed(1)}s: ${String(c.text || '').trim()}`)
+          .filter((line) => line.length > 6)
+          .join('\n')
+      : '';
+
+    if (!title && !hook && !description && !captionLines) {
+      res.status(400).json({ error: 'Add a title, hook, or captions before running a retention review.' });
+      return;
+    }
+
+    const prompt = [
+      'Audit this short-form reel for viewer retention, hook strength, pacing, clarity, and CTA.',
+      `Duration: ${durationSec} seconds`,
+      `Platforms: ${platforms.join(', ')}`,
+      title ? `Title: ${title}` : 'Title: (empty)',
+      hook ? `Opening hook: ${hook}` : 'Opening hook: (empty)',
+      description ? `Post caption: ${description}` : 'Post caption: (empty)',
+      captionLines ? `Timed captions:\n${captionLines}` : 'Timed captions: (none)',
+      'Score each category honestly from 0 to 100 (avoid inflating weak hooks).',
+      'For each improvement, optionally set applyField to "hook", "title", or "description" with a ready-to-use suggestedText, or "" if it is an editing/pacing note.',
+    ].join('\n');
+
+    const interaction = await createTextInteraction({
+      system_instruction:
+        'You are a sharp short-form retention coach. Give concise, specific, honest feedback based strictly on the provided reel content. Return valid JSON only.',
+      input: prompt,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            overallScore: { type: 'integer' },
+            hookScore: { type: 'integer' },
+            pacingScore: { type: 'integer' },
+            clarityScore: { type: 'integer' },
+            ctaScore: { type: 'integer' },
+            summary: { type: 'string' },
+            strengths: { type: 'array', items: { type: 'string' } },
+            improvements: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  issue: { type: 'string' },
+                  fix: { type: 'string' },
+                  applyField: { type: 'string' },
+                  suggestedText: { type: 'string' },
+                },
+                required: ['issue', 'fix', 'applyField', 'suggestedText'],
+              },
+            },
+          },
+          required: [
+            'overallScore',
+            'hookScore',
+            'pacingScore',
+            'clarityScore',
+            'ctaScore',
+            'summary',
+            'strengths',
+            'improvements',
+          ],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(interaction.output_text || '{}') as {
+      overallScore?: number;
+      hookScore?: number;
+      pacingScore?: number;
+      clarityScore?: number;
+      ctaScore?: number;
+      summary?: string;
+      strengths?: string[];
+      improvements?: Array<{
+        issue?: string;
+        fix?: string;
+        applyField?: string;
+        suggestedText?: string;
+      }>;
+    };
+
+    const clampScore = (v: unknown) => Math.max(0, Math.min(100, Math.round(Number(v || 0))));
+    const allowedFields = new Set(['hook', 'title', 'description']);
+
+    res.json({
+      overallScore: clampScore(parsed.overallScore),
+      hookScore: clampScore(parsed.hookScore),
+      pacingScore: clampScore(parsed.pacingScore),
+      clarityScore: clampScore(parsed.clarityScore),
+      ctaScore: clampScore(parsed.ctaScore),
+      summary: String(parsed.summary || '').trim().slice(0, 360),
+      strengths: Array.isArray(parsed.strengths)
+        ? parsed.strengths.map((s) => String(s || '').trim().slice(0, 180)).filter(Boolean).slice(0, 3)
+        : [],
+      improvements: Array.isArray(parsed.improvements)
+        ? parsed.improvements
+            .slice(0, 4)
+            .map((item) => {
+              const rawField = String(item.applyField || '').trim().toLowerCase();
+              const applyField = allowedFields.has(rawField) ? rawField : '';
+              return {
+                issue: String(item.issue || '').trim().slice(0, 180),
+                fix: String(item.fix || '').trim().slice(0, 260),
+                applyField,
+                suggestedText: applyField ? String(item.suggestedText || '').trim().slice(0, 600) : '',
+              };
+            })
+            .filter((item) => item.issue && item.fix)
+        : [],
+    });
+  } catch (error) {
+    console.error('Review reel error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('Could not review this reel', error),
+    });
+  }
+});
+
+// AI Analytics Insights & Next Reel Ideas
+app.post('/api/ai/analytics-insights', async (req, res) => {
+  try {
+    const body = req.body as {
+      platformFilter?: string;
+      reels?: Array<{
+        title?: string;
+        hook?: string;
+        durationSec?: number;
+        platforms?: string[];
+        views?: number;
+        likes?: number;
+        comments?: number;
+        shares?: number;
+        watchRate?: number;
+      }>;
+    };
+
+    const reelsList = Array.isArray(body.reels) ? body.reels.slice(0, 30) : [];
+    if (reelsList.length === 0) {
+      res.status(400).json({ error: 'Publish at least one reel to generate performance insights.' });
+      return;
+    }
+
+    const digest = reelsList
+      .map((r, i) => {
+        const title = String(r.title || 'Untitled').slice(0, 90);
+        const hook = String(r.hook || '').slice(0, 120);
+        const plats = Array.isArray(r.platforms) ? r.platforms.join('/') : '';
+        return `${i + 1}. "${title}" | hook="${hook}" | ${Math.round(Number(r.durationSec || 0))}s | ${plats} | views=${Math.round(Number(r.views || 0))} | likes=${Math.round(Number(r.likes || 0))} | comments=${Math.round(Number(r.comments || 0))} | shares=${Math.round(Number(r.shares || 0))} | watchRate=${Math.round(Number(r.watchRate || 0))}%`;
+      })
+      .join('\n');
+
+    const prompt = [
+      `Analyze these published short-form reels (filter: ${String(body.platformFilter || 'all')}):`,
+      digest,
+      'Give grounded, specific takeaways referencing the actual titles/metrics above, then propose 3 concrete next reel ideas inspired by the top performers.',
+    ].join('\n\n');
+
+    const interaction = await createTextInteraction({
+      system_instruction:
+        'You are a data-driven short-form video growth analyst. Be concrete, cite real patterns from the supplied metrics, and return strictly valid JSON.',
+      input: prompt,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            headline: { type: 'string' },
+            topPatterns: { type: 'array', items: { type: 'string' } },
+            dropOffDiagnosis: { type: 'string' },
+            nextReelIdeas: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  hook: { type: 'string' },
+                  format: { type: 'string' },
+                  whyItFits: { type: 'string' },
+                },
+                required: ['title', 'hook', 'format', 'whyItFits'],
+              },
+            },
+          },
+          required: ['headline', 'topPatterns', 'dropOffDiagnosis', 'nextReelIdeas'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(interaction.output_text || '{}') as {
+      headline?: string;
+      topPatterns?: string[];
+      dropOffDiagnosis?: string;
+      nextReelIdeas?: Array<{
+        title?: string;
+        hook?: string;
+        format?: string;
+        whyItFits?: string;
+      }>;
+    };
+
+    res.json({
+      headline: String(parsed.headline || '').trim().slice(0, 220),
+      topPatterns: Array.isArray(parsed.topPatterns)
+        ? parsed.topPatterns.map((p) => String(p || '').trim().slice(0, 220)).filter(Boolean).slice(0, 3)
+        : [],
+      dropOffDiagnosis: String(parsed.dropOffDiagnosis || '').trim().slice(0, 340),
+      nextReelIdeas: Array.isArray(parsed.nextReelIdeas)
+        ? parsed.nextReelIdeas
+            .slice(0, 3)
+            .map((idea) => ({
+              title: String(idea.title || '').trim().slice(0, 120),
+              hook: String(idea.hook || '').trim().slice(0, 180),
+              format: String(idea.format || '').trim().slice(0, 60),
+              whyItFits: String(idea.whyItFits || '').trim().slice(0, 220),
+            }))
+            .filter((idea) => idea.title && idea.hook)
+        : [],
+    });
+  } catch (error) {
+    console.error('Analytics insights error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('Could not analyze reel performance', error),
+    });
+  }
+});
+
 // YouTube URL Import: strict allowlist validation + oEmbed metadata + public caption track extraction
 const YOUTUBE_HOSTS = new Set([
   'youtube.com',
@@ -1159,6 +1992,1106 @@ app.post('/api/youtube/import', async (req, res) => {
       error: 'Unable to fetch that YouTube video right now. Please try again or upload the video file.',
     });
   }
+});
+
+async function detectMeanVolumeDb(filePath: string): Promise<number | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'ffmpeg',
+      ['-i', filePath, '-af', 'volumedetect', '-f', 'null', '-'],
+      { timeout: 20000, maxBuffer: 4 * 1024 * 1024 },
+      (_err, _stdout, stderr) => {
+        const m = String(stderr || '').match(/mean_volume:\s*(-?\d+(?:\.\d+)?|-inf)\s*dB/i);
+        if (!m) return resolve(null);
+        if (m[1].toLowerCase() === '-inf') return resolve(-999);
+        const val = Number(m[1]);
+        resolve(Number.isFinite(val) ? val : null);
+      }
+    );
+  });
+}
+
+async function measureDecodedDurationSec(filePath: string): Promise<number> {
+  return new Promise((resolve) => {
+    execFile(
+      'ffmpeg',
+      ['-i', filePath, '-f', 'null', '-'],
+      { timeout: 25000, maxBuffer: 4 * 1024 * 1024 },
+      (_err, _stdout, stderr) => {
+        const matches = [...String(stderr || '').matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)];
+        if (matches.length === 0) return resolve(0);
+        const last = matches[matches.length - 1];
+        const sec = Number(last[1]) * 3600 + Number(last[2]) * 60 + Number(last[3]);
+        resolve(Number.isFinite(sec) && sec > 0 ? sec : 0);
+      }
+    );
+  });
+}
+
+// Warm stereo ambient music bed (A-maj7 pad with gentle evolving chord pulse), audible on mobile & laptop speakers.
+function buildAmbientMusicSpec(durationSec: number): { lavfiInput: string; audioFilter: string } {
+  const musicDur = Math.max(1, Math.min(120, durationSec > 0 ? durationSec : 30));
+  const fadeOutStart = Math.max(0, musicDur - 1.4).toFixed(2);
+  // Subtle harmonic motion between A-maj7 and F#m7/D-maj9 flavors with soft rhythmic shimmer
+  const leftExpr =
+    `0.14*sin(2*PI*220*t)+0.11*sin(2*PI*277.18*t)+0.09*sin(2*PI*329.63*t)+0.07*sin(2*PI*415.30*t)*(0.55+0.45*sin(2*PI*0.25*t))+0.09*sin(2*PI*110*t)*(0.65+0.35*sin(2*PI*0.5*t))`;
+  const rightExpr =
+    `0.13*sin(2*PI*220.6*t)+0.11*sin(2*PI*277.18*t)+0.09*sin(2*PI*330.2*t)+0.07*sin(2*PI*440*t)*(0.55+0.45*cos(2*PI*0.25*t))+0.09*sin(2*PI*110*t)*(0.65+0.35*sin(2*PI*0.5*t))`;
+  return {
+    lavfiInput: `aevalsrc=${leftExpr}|${rightExpr}:s=48000:d=${musicDur.toFixed(2)}`,
+    audioFilter: `lowpass=f=1200,acompressor=threshold=-16dB:ratio=3:attack=20:release=250,afade=t=in:st=0:d=0.5,afade=t=out:st=${fadeOutStart}:d=1.4`,
+  };
+}
+
+// Transcode MediaRecorder WebM into universally playable H.264 + AAC faststart MP4 for browsers & social media.
+// Always guarantees targetDuration (even for headerless Chrome WebMs) and adds stereo ambient music when silent.
+app.post(
+  '/api/video/remux',
+  express.raw({
+    type: (req) => !String(req.headers['content-type'] || '').toLowerCase().includes('application/json'),
+    limit: '45mb',
+  }),
+  async (req, res) => {
+    const rawBody = req.body;
+    if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
+      res.status(400).json({ error: 'Missing video data.' });
+      return;
+    }
+
+    const workDir = path.join(os.tmpdir(), `cadence-remux-${crypto.randomUUID()}`);
+    const inputPath = path.join(workDir, 'input.video');
+    const outputPath = path.join(workDir, 'output.mp4');
+
+    const requestedDur = clampVal(req.query.targetDuration, 0, 120, 0);
+    const addMusicIfSilent = req.query.addMusicIfSilent === '1' || req.query.addMusicIfSilent === 'true';
+
+    try {
+      await fs.mkdir(workDir, { recursive: true });
+      await fs.writeFile(inputPath, rawBody);
+
+      const inInfo = await probeMedia(inputPath);
+      const srcDur =
+        inInfo.durationSec > 0 ? inInfo.durationSec : await measureDecodedDurationSec(inputPath);
+      // Chrome MediaRecorder WebMs often lack EBML Duration metadata; always loop when shorter or unknown
+      const shouldExtend = requestedDur > 0 && (srcDur === 0 || srcDur + 0.8 < requestedDur);
+      const finalDur =
+        requestedDur > 0
+          ? shouldExtend
+            ? requestedDur
+            : Math.max(srcDur, requestedDur)
+          : srcDur;
+
+      let hasAudibleAudio = inInfo.hasAudio;
+      if (inInfo.hasAudio && addMusicIfSilent) {
+        const meanDb = await detectMeanVolumeDb(inputPath);
+        if (meanDb !== null && meanDb < -62) {
+          hasAudibleAudio = false;
+        }
+      }
+
+      const needsSyntheticMusic = addMusicIfSilent && !hasAudibleAudio;
+      const musicDur = Math.max(1, Math.min(120, finalDur > 0 ? finalDur : 30));
+      const musicSpec = buildAmbientMusicSpec(musicDur);
+
+      const args: string[] = ['-y'];
+      if (shouldExtend) {
+        args.push('-stream_loop', '-1');
+      }
+      args.push('-i', inputPath);
+
+      if (needsSyntheticMusic) {
+        args.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+      }
+
+      if (shouldExtend || needsSyntheticMusic || requestedDur > 0) {
+        args.push('-t', musicDur.toFixed(2));
+      }
+
+      args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+
+      if (needsSyntheticMusic) {
+        args.push('-map', '0:v:0', '-map', '1:a:0', '-af', musicSpec.audioFilter);
+      } else if (inInfo.hasAudio) {
+        args.push('-map', '0:v:0', '-map', '0:a:0');
+      } else {
+        args.push('-map', '0:v:0');
+      }
+
+      args.push(
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '23',
+        '-pix_fmt',
+        'yuv420p'
+      );
+
+      if (needsSyntheticMusic || inInfo.hasAudio) {
+        args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2');
+      }
+
+      args.push('-movflags', '+faststart', outputPath);
+
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          'ffmpeg',
+          args,
+          { timeout: 90000, maxBuffer: 6 * 1024 * 1024 },
+          (err, _stdout, stderr) => {
+            if (err) reject(new Error(stderr?.slice(-400) || err.message));
+            else resolve();
+          }
+        );
+      });
+
+      const outInfo = await probeMedia(outputPath);
+      const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
+      const mp4Buffer = await fs.readFile(outputPath);
+      if (mp4Buffer.length === 0) {
+        res.status(500).json({ error: 'MP4 conversion produced an empty file.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(mp4Buffer.length));
+      if (outInfo.durationSec > 0) {
+        res.setHeader('X-Render-Duration', outInfo.durationSec.toFixed(2));
+      }
+      res.setHeader('X-Render-Has-Audio', outInfo.hasAudio ? 'true' : 'false');
+      if (outMeanDb !== null) {
+        res.setHeader('X-Render-Audio-Mean-Db', outMeanDb.toFixed(1));
+      }
+      res.status(200).send(mp4Buffer);
+    } catch (error) {
+      console.error('MP4 remux error:', getErrorMessage(error));
+      res.status(500).json({ error: 'Could not convert video to MP4.' });
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {
+        // Ignore cleanup errors
+      });
+    }
+  }
+);
+
+interface RenderMetaPayload {
+  width?: number;
+  height?: number;
+  startSec?: number;
+  durationSec?: number;
+  focalX?: number;
+  focalY?: number;
+  fitMode?: 'cover' | 'contain_blur';
+  audioPreset?: 'off' | 'studio_voice' | 'podcast_warm' | 'crisp_broadcast' | 'noisy_room';
+  burnCaptions?: boolean;
+  captionStyle?: {
+    fontSize?: number;
+    textColor?: string;
+    accentColor?: string;
+    preset?: string;
+    alignment?: 'left' | 'center' | 'right';
+    verticalOffset?: number;
+    brandWatermark?: string;
+  };
+  captions?: Array<{
+    startSec: number;
+    endSec: number;
+    text: string;
+    emphasisWord?: string;
+  }>;
+}
+
+const AUDIO_FILTER_PRESETS: Record<string, string> = {
+  off: '',
+  studio_voice:
+    'highpass=f=85,equalizer=f=240:width_type=q:width=1:g=2,equalizer=f=3200:width_type=q:width=1.1:g=3.5,acompressor=threshold=-18dB:ratio=4:attack=8:release=160,volume=1.15,',
+  podcast_warm:
+    'highpass=f=70,equalizer=f=240:width_type=q:width=1:g=3.5,equalizer=f=3200:width_type=q:width=1.1:g=2,acompressor=threshold=-20dB:ratio=4:attack=8:release=160,volume=1.2,',
+  crisp_broadcast:
+    'highpass=f=110,equalizer=f=240:width_type=q:width=1:g=1,equalizer=f=3200:width_type=q:width=1.1:g=5,acompressor=threshold=-22dB:ratio=4:attack=8:release=160,volume=1.25,',
+  noisy_room:
+    'highpass=f=150,equalizer=f=240:width_type=q:width=1:g=-1,equalizer=f=3200:width_type=q:width=1.1:g=4.5,acompressor=threshold=-24dB:ratio=6:attack=8:release=160,volume=1.2,',
+};
+
+function clampVal(n: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
+function hexToAssColor(hex: string | undefined, alphaHex = '00', fallbackRgb = 'FFFFFF'): string {
+  const clean = typeof hex === 'string' ? hex.trim().replace(/^#/, '') : '';
+  const rgb = /^[0-9a-fA-F]{6}$/.test(clean) ? clean.toUpperCase() : fallbackRgb;
+  const r = rgb.slice(0, 2);
+  const g = rgb.slice(2, 4);
+  const b = rgb.slice(4, 6);
+  return `&H${alphaHex}${b}${g}${r}`;
+}
+
+function formatAssTimestamp(sec: number): string {
+  const safe = Math.max(0, sec);
+  const totalCs = Math.round(safe * 100);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const s = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const m = totalMin % 60;
+  const h = Math.floor(totalMin / 60);
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(input: string): string {
+  return input
+    .replace(/\\/g, '')
+    .replace(/\{/g, '(')
+    .replace(/\}/g, ')')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function wrapCaptionLines(text: string, maxCharsPerLine: number): string[] {
+  const words = text.split(' ').filter(Boolean);
+  const lines: string[] = [];
+  let line = '';
+  for (const w of words) {
+    const test = line ? `${line} ${w}` : w;
+    if (test.length > maxCharsPerLine && line) {
+      lines.push(line);
+      line = w;
+    } else {
+      line = test;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+function buildAssContent(
+  meta: RenderMetaPayload,
+  width: number,
+  height: number,
+  clipDurationSec: number
+): string {
+  const style = meta.captionStyle || {};
+  const previewBaseW = width > height ? 560 : width === height ? 360 : 330;
+  const baseSizeScale = width > height ? 0.64 : width === height ? 0.78 : height / width < 1.5 ? 0.88 : 1;
+  const rawFontSize = clampVal(style.fontSize, 14, 72, 28);
+  const fontPx = Math.max(24, Math.min(110, Math.round(rawFontSize * baseSizeScale * (width / previewBaseW))));
+
+  const alignment = style.alignment === 'left' || style.alignment === 'right' ? style.alignment : 'center';
+  const anCode = alignment === 'left' ? 4 : alignment === 'right' ? 6 : 5;
+  const padX = Math.round(width * 0.08);
+  const posX = alignment === 'left' ? padX : alignment === 'right' ? width - padX : Math.round(width / 2);
+  const posY = Math.round((clampVal(style.verticalOffset, 10, 90, 72) / 100) * height);
+
+  const preset = typeof style.preset === 'string' ? style.preset : 'highlight_active';
+  const primaryColor = hexToAssColor(style.textColor, '00', 'FFFFFF');
+  const accentColor = hexToAssColor(style.accentColor, '00', '2563EB');
+
+  let borderStyle = 1;
+  let outlineW = 4;
+  let shadowW = 2;
+  let outlineColor = '&H00020617';
+  let backColor = '&H80000000';
+
+  if (preset === 'clean_box') {
+    borderStyle = 3;
+    outlineW = Math.round(fontPx * 0.28);
+    shadowW = 0;
+    outlineColor = '&H2E0F172A';
+    backColor = '&H2E0F172A';
+  } else if (preset === 'bold_outline') {
+    borderStyle = 1;
+    outlineW = Math.max(4, Math.round(fontPx * 0.12));
+    shadowW = 3;
+    outlineColor = '&H00020617';
+    backColor = '&H90000000';
+  } else if (preset === 'minimal_shadow') {
+    borderStyle = 1;
+    outlineW = 1;
+    shadowW = 4;
+    outlineColor = '&H60000000';
+    backColor = '&H99000000';
+  }
+
+  const wmFontPx = Math.max(18, Math.round(width * 0.028));
+  const wmMarginX = Math.round(width * 0.05);
+  const wmMarginY = Math.round(height * 0.045);
+
+  const lines: string[] = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${width}`,
+    `PlayResY: ${height}`,
+    'WrapStyle: 2',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Caption,Noto Sans,${fontPx},${primaryColor},${accentColor},${outlineColor},${backColor},-1,0,0,0,100,100,0,0,${borderStyle},${outlineW},${shadowW},${anCode},${padX},${padX},0,1`,
+    `Style: Watermark,Noto Sans,${wmFontPx},&H20FFFFFF,&H00FFFFFF,&H90000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,7,${wmMarginX},${wmMarginX},${wmMarginY},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+
+  const watermark = escapeAssText(typeof style.brandWatermark === 'string' ? style.brandWatermark.slice(0, 60) : '');
+  if (watermark) {
+    lines.push(
+      `Dialogue: 1,0:00:00.00,${formatAssTimestamp(clipDurationSec)},Watermark,,0,0,0,,${watermark}`
+    );
+  }
+
+  if (meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) {
+    const maxCharsPerLine = Math.max(14, Math.floor((width * 0.84) / (fontPx * 0.56)));
+    for (const seg of meta.captions.slice(0, 80)) {
+      const text = escapeAssText(typeof seg.text === 'string' ? seg.text : '');
+      if (!text) continue;
+      const segStart = clampVal(seg.startSec, 0, clipDurationSec, 0);
+      const segEnd = clampVal(seg.endSec, segStart + 0.1, clipDurationSec, Math.min(clipDurationSec, segStart + 3));
+      if (segEnd <= segStart) continue;
+
+      const emphasis = escapeAssText(typeof seg.emphasisWord === 'string' ? seg.emphasisWord : '').toLowerCase();
+      const wrapped = wrapCaptionLines(text, maxCharsPerLine);
+      const renderedText = wrapped
+        .map((row) => {
+          if (preset !== 'highlight_active' || !emphasis) return row;
+          return row
+            .split(' ')
+            .map((word) => {
+              const clean = word.replace(/[^a-zA-Z0-9'-]/g, '').toLowerCase();
+              if (clean && clean === emphasis) {
+                return `{\\c${accentColor}&}${word}{\\c${primaryColor}&}`;
+              }
+              return word;
+            })
+            .join(' ');
+        })
+        .join('\\N');
+
+      lines.push(
+        `Dialogue: 2,${formatAssTimestamp(segStart)},${formatAssTimestamp(segEnd)},Caption,,0,0,0,,{\\an${anCode}\\pos(${posX},${posY})}${renderedText}`
+      );
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+async function probeMedia(filePath: string): Promise<{
+  durationSec: number;
+  hasVideo: boolean;
+  hasAudio: boolean;
+}> {
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      { timeout: 15000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve({ durationSec: 0, hasVideo: true, hasAudio: false });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as {
+            format?: { duration?: string };
+            streams?: Array<{ codec_type?: string; duration?: string }>;
+          };
+          const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+          const hasVideo = streams.some((s) => s.codec_type === 'video');
+          const hasAudio = streams.some((s) => s.codec_type === 'audio');
+          const fmtDur = Number(parsed.format?.duration);
+          const vidDur = Number(streams.find((s) => s.codec_type === 'video')?.duration);
+          const durationSec =
+            Number.isFinite(fmtDur) && fmtDur > 0
+              ? fmtDur
+              : Number.isFinite(vidDur) && vidDur > 0
+                ? vidDur
+                : 0;
+          resolve({ durationSec, hasVideo, hasAudio });
+        } catch {
+          resolve({ durationSec: 0, hasVideo: true, hasAudio: false });
+        }
+      }
+    );
+  });
+}
+
+// Exact server-side MP4 renderer for uploaded/attached source videos:
+// Guarantees exact reel duration, original music/sound, optional caption voice ducking, framing & optional captions.
+app.post(
+  '/api/video/render',
+  express.raw({
+    type: ['application/octet-stream'],
+    limit: '85mb',
+  }),
+  async (req, res) => {
+    const rawBody = req.body;
+    if (!Buffer.isBuffer(rawBody) || rawBody.length < 16) {
+      res.status(400).json({ error: 'Missing render payload.' });
+      return;
+    }
+
+    const metaLen = rawBody.readUInt32BE(0);
+    if (metaLen < 2 || metaLen > 65536 || 4 + metaLen + 4 > rawBody.length) {
+      res.status(400).json({ error: 'Invalid render metadata header.' });
+      return;
+    }
+
+    let meta: RenderMetaPayload;
+    try {
+      meta = JSON.parse(rawBody.subarray(4, 4 + metaLen).toString('utf8')) as RenderMetaPayload;
+    } catch {
+      res.status(400).json({ error: 'Malformed render metadata JSON.' });
+      return;
+    }
+
+    const voiceLenOffset = 4 + metaLen;
+    const voiceLen = rawBody.readUInt32BE(voiceLenOffset);
+    const voiceStart = voiceLenOffset + 4;
+    const voiceEnd = voiceStart + voiceLen;
+    if (voiceLen > 15 * 1024 * 1024 || voiceEnd >= rawBody.length) {
+      res.status(400).json({ error: 'Invalid audio/video payload size.' });
+      return;
+    }
+
+    const voiceBuffer = voiceLen > 0 ? rawBody.subarray(voiceStart, voiceEnd) : null;
+    const sourceBuffer = rawBody.subarray(voiceEnd);
+    if (sourceBuffer.length === 0) {
+      res.status(400).json({ error: 'Missing source video bytes.' });
+      return;
+    }
+
+    const workDir = path.join(os.tmpdir(), `cadence-render-${crypto.randomUUID()}`);
+    const sourcePath = path.join(workDir, 'source.video');
+    const voicePath = path.join(workDir, 'voice.audio');
+    const assPath = path.join(workDir, 'captions.ass');
+    const outputPath = path.join(workDir, 'output.mp4');
+
+    try {
+      await fs.mkdir(workDir, { recursive: true });
+      await fs.writeFile(sourcePath, sourceBuffer);
+      const hasVoice = Boolean(voiceBuffer && voiceBuffer.length > 0);
+      if (hasVoice && voiceBuffer) {
+        await fs.writeFile(voicePath, voiceBuffer);
+      }
+
+      const sourceInfo = await probeMedia(sourcePath);
+      if (!sourceInfo.hasVideo) {
+        res.status(400).json({ error: 'Uploaded file does not contain a playable video track.' });
+        return;
+      }
+
+      const actualSrcDur =
+        sourceInfo.durationSec > 0 ? sourceInfo.durationSec : await measureDecodedDurationSec(sourcePath);
+
+      const requestedW = clampVal(meta.width, 256, 1920, 720);
+      const requestedH = clampVal(meta.height, 256, 1920, 1280);
+      const outW = Math.max(256, Math.floor(requestedW / 2) * 2);
+      const outH = Math.max(256, Math.floor(requestedH / 2) * 2);
+
+      const requestedStart = Math.max(0, Number(meta.startSec) || 0);
+      const requestedDuration = clampVal(meta.durationSec, 1, 120, 30);
+
+      let safeStartSec = requestedStart;
+      let shouldLoopSource = false;
+      const safeDurationSec = requestedDuration;
+      if (actualSrcDur > 0) {
+        if (actualSrcDur + 0.5 < requestedDuration) {
+          // Source clip itself is shorter than requested reel length; loop seamlessly to preserve full reel duration
+          safeStartSec = 0;
+          shouldLoopSource = true;
+        } else if (safeStartSec + requestedDuration > actualSrcDur) {
+          safeStartSec = Math.max(0, actualSrcDur - requestedDuration);
+        }
+      }
+
+      const focalX = clampVal(meta.focalX, 0, 100, 50) / 100;
+      const focalY = clampVal(meta.focalY, 0, 100, 45) / 100;
+      // Default to contain_blur so 16:9 videos inside vertical 9:16 exports never get aggressively cropped
+      const fitMode = meta.fitMode === 'cover' ? 'cover' : 'contain_blur';
+
+      const filterParts: string[] = [];
+      if (fitMode === 'contain_blur') {
+        filterParts.push(
+          `[0:v]split=2[bg][fg]`,
+          `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:2,eq=brightness=-0.16[bgout]`,
+          `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[fgout]`,
+          `[bgout][fgout]overlay=(W-w)/2:(H-h)/2[vbase]`
+        );
+      } else {
+        filterParts.push(
+          `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH}:(iw-${outW})*${focalX.toFixed(4)}:(ih-${outH})*${focalY.toFixed(4)}[vbase]`
+        );
+      }
+
+      const shouldWriteAss =
+        Boolean(meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) ||
+        Boolean(meta.captionStyle?.brandWatermark?.trim());
+
+      if (shouldWriteAss) {
+        const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
+        await fs.writeFile(assPath, assContent, 'utf8');
+        const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+        filterParts.push(`[vbase]ass=${escapedAssPath},format=yuv420p[vout]`);
+      } else {
+        filterParts.push(`[vbase]format=yuv420p[vout]`);
+      }
+
+      let sourceHasAudibleAudio = sourceInfo.hasAudio;
+      if (sourceInfo.hasAudio) {
+        const srcMeanDb = await detectMeanVolumeDb(sourcePath);
+        if (srcMeanDb !== null && srcMeanDb < -62) {
+          sourceHasAudibleAudio = false;
+        }
+      }
+
+      const presetFilter =
+        AUDIO_FILTER_PRESETS[meta.audioPreset || 'off'] !== undefined
+          ? AUDIO_FILTER_PRESETS[meta.audioPreset || 'off']
+          : '';
+      const needsAmbientMusic = !sourceHasAudibleAudio;
+      const musicSpec = buildAmbientMusicSpec(safeDurationSec);
+
+      const ffmpegArgs: string[] = ['-y'];
+      if (shouldLoopSource) {
+        ffmpegArgs.push('-stream_loop', '-1');
+      }
+      if (safeStartSec > 0) {
+        ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
+      }
+      ffmpegArgs.push('-i', sourcePath);
+
+      let nextInputIdx = 1;
+      let voiceInputIdx = -1;
+      if (hasVoice) {
+        voiceInputIdx = nextInputIdx++;
+        ffmpegArgs.push('-i', voicePath);
+      }
+      let musicInputIdx = -1;
+      if (needsAmbientMusic) {
+        musicInputIdx = nextInputIdx++;
+        ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+      }
+
+      if (sourceHasAudibleAudio && hasVoice) {
+        filterParts.push(
+          `[0:a]${presetFilter}volume=0.28[srca]`,
+          `[${voiceInputIdx}:a]volume=1.0,apad[voa]`,
+          `[srca][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
+        );
+      } else if (sourceHasAudibleAudio) {
+        filterParts.push(`[0:a]${presetFilter}anull[aout]`);
+      } else if (hasVoice && musicInputIdx >= 0) {
+        filterParts.push(
+          `[${musicInputIdx}:a]${musicSpec.audioFilter},volume=0.32[bgmusic]`,
+          `[${voiceInputIdx}:a]volume=1.0,apad[voa]`,
+          `[bgmusic][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
+        );
+      } else if (musicInputIdx >= 0) {
+        filterParts.push(`[${musicInputIdx}:a]${musicSpec.audioFilter}[aout]`);
+      }
+
+      ffmpegArgs.push(
+        '-t',
+        safeDurationSec.toFixed(3),
+        '-filter_complex',
+        filterParts.join(';'),
+        '-map',
+        '[vout]',
+        '-map',
+        '[aout]',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '22',
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        outputPath
+      );
+
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          'ffmpeg',
+          ffmpegArgs,
+          { timeout: 120000, maxBuffer: 8 * 1024 * 1024 },
+          (err, _stdout, stderr) => {
+            if (err) reject(new Error(stderr?.slice(-500) || err.message));
+            else resolve();
+          }
+        );
+      });
+
+      const outInfo = await probeMedia(outputPath);
+      const mp4Buffer = await fs.readFile(outputPath);
+      if (mp4Buffer.length === 0) {
+        res.status(500).json({ error: 'Video render produced an empty file.' });
+        return;
+      }
+
+      const finalDur = outInfo.durationSec > 0 ? outInfo.durationSec : safeDurationSec;
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(mp4Buffer.length));
+      res.setHeader('X-Render-Duration', finalDur.toFixed(2));
+      res.setHeader('X-Render-Width', String(outW));
+      res.setHeader('X-Render-Height', String(outH));
+      res.setHeader('X-Render-Has-Audio', outInfo.hasAudio ? 'true' : 'false');
+      res.status(200).send(mp4Buffer);
+    } catch (error) {
+      console.error('Server MP4 render error:', getErrorMessage(error));
+      res.status(500).json({ error: `Could not render video: ${getErrorMessage(error)}` });
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {
+        // Ignore cleanup errors
+      });
+    }
+  }
+);
+
+const ALLOWED_THUMBNAIL_HOSTS = new Set([
+  'i.ytimg.com',
+  'img.youtube.com',
+  'images.unsplash.com',
+  'images.pexels.com',
+]);
+
+function isAllowedThumbnailUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    if (!ALLOWED_THUMBNAIL_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+// Fast exact MP4 card renderer for sample/YouTube reels without an attached video file.
+// Produces exact full reel duration, uncropped framing (contain_blur by default), optional captions,
+// and guaranteed audible stereo music bed (+ optional voiceover narration) in ~2-4 seconds.
+app.post(
+  '/api/video/render-card',
+  express.raw({
+    type: ['application/octet-stream'],
+    limit: '25mb',
+  }),
+  async (req, res) => {
+    const rawBody = req.body;
+    if (!Buffer.isBuffer(rawBody) || rawBody.length < 12) {
+      res.status(400).json({ error: 'Missing render-card payload.' });
+      return;
+    }
+
+    const metaLen = rawBody.readUInt32BE(0);
+    if (metaLen < 2 || metaLen > 65536 || 4 + metaLen + 4 > rawBody.length) {
+      res.status(400).json({ error: 'Invalid render-card metadata header.' });
+      return;
+    }
+
+    let meta: RenderMetaPayload & { thumbnailUrl?: string };
+    try {
+      meta = JSON.parse(rawBody.subarray(4, 4 + metaLen).toString('utf8')) as RenderMetaPayload & {
+        thumbnailUrl?: string;
+      };
+    } catch {
+      res.status(400).json({ error: 'Malformed render-card metadata JSON.' });
+      return;
+    }
+
+    const voiceLenOffset = 4 + metaLen;
+    const voiceLen = rawBody.readUInt32BE(voiceLenOffset);
+    const voiceStart = voiceLenOffset + 4;
+    const voiceEnd = voiceStart + voiceLen;
+    if (voiceLen > 15 * 1024 * 1024 || voiceEnd > rawBody.length) {
+      res.status(400).json({ error: 'Invalid audio payload size.' });
+      return;
+    }
+
+    const voiceBuffer = voiceLen > 0 ? rawBody.subarray(voiceStart, voiceEnd) : null;
+    const hasVoice = Boolean(voiceBuffer && voiceBuffer.length > 0);
+
+    const workDir = path.join(os.tmpdir(), `cadence-card-${crypto.randomUUID()}`);
+    const imagePath = path.join(workDir, 'thumb.img');
+    const voicePath = path.join(workDir, 'voice.audio');
+    const assPath = path.join(workDir, 'captions.ass');
+    const outputPath = path.join(workDir, 'output.mp4');
+
+    try {
+      await fs.mkdir(workDir, { recursive: true });
+      if (hasVoice && voiceBuffer) {
+        await fs.writeFile(voicePath, voiceBuffer);
+      }
+
+      const requestedW = clampVal(meta.width, 256, 1920, 720);
+      const requestedH = clampVal(meta.height, 256, 1920, 1280);
+      const outW = Math.max(256, Math.floor(requestedW / 2) * 2);
+      const outH = Math.max(256, Math.floor(requestedH / 2) * 2);
+      const safeDurationSec = clampVal(meta.durationSec, 3, 120, 30);
+
+      let hasImage = false;
+      const safeThumbUrl = isAllowedThumbnailUrl(meta.thumbnailUrl);
+      if (safeThumbUrl) {
+        try {
+          const imgRes = await fetchWithTimeout(safeThumbUrl, {
+            headers: { 'User-Agent': 'CadenceCut/1.0' },
+          }, 8000);
+          if (imgRes.ok) {
+            const ctype = (imgRes.headers.get('content-type') || '').toLowerCase();
+            if (ctype.startsWith('image/')) {
+              const arrBuf = await imgRes.arrayBuffer();
+              const buf = Buffer.from(arrBuf);
+              if (buf.length > 0 && buf.length <= 10 * 1024 * 1024) {
+                await fs.writeFile(imagePath, buf);
+                hasImage = true;
+              }
+            }
+          }
+        } catch {
+          hasImage = false;
+        }
+      }
+
+      const focalX = clampVal(meta.focalX, 0, 100, 50) / 100;
+      const focalY = clampVal(meta.focalY, 0, 100, 45) / 100;
+      const fitMode = meta.fitMode === 'cover' ? 'cover' : 'contain_blur';
+
+      const filterParts: string[] = [];
+      if (hasImage) {
+        if (fitMode === 'contain_blur') {
+          filterParts.push(
+            `[0:v]split=2[bg][fg]`,
+            `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:2,eq=brightness=-0.18[bgout]`,
+            `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[fgout]`,
+            `[bgout][fgout]overlay=(W-w)/2:(H-h)/2,fps=25,drawbox=x=0:y=ih-10:w='iw*(t/${safeDurationSec.toFixed(2)})':h=10:color=0x3B82F6@0.9:t=fill[vbase]`
+          );
+        } else {
+          filterParts.push(
+            `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH}:(iw-${outW})*${focalX.toFixed(4)}:(ih-${outH})*${focalY.toFixed(4)},fps=25,drawbox=x=0:y=ih-10:w='iw*(t/${safeDurationSec.toFixed(2)})':h=10:color=0x3B82F6@0.9:t=fill[vbase]`
+          );
+        }
+      } else {
+        filterParts.push(
+          `[0:v]drawbox=x=0:y=ih-10:w='iw*(t/${safeDurationSec.toFixed(2)})':h=10:color=0x3B82F6@0.9:t=fill[vbase]`
+        );
+      }
+
+      const shouldWriteAss =
+        Boolean(meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) ||
+        Boolean(meta.captionStyle?.brandWatermark?.trim());
+
+      if (shouldWriteAss) {
+        const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
+        await fs.writeFile(assPath, assContent, 'utf8');
+        const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+        filterParts.push(`[vbase]ass=${escapedAssPath},format=yuv420p[vout]`);
+      } else {
+        filterParts.push(`[vbase]format=yuv420p[vout]`);
+      }
+
+      const musicSpec = buildAmbientMusicSpec(safeDurationSec);
+      const ffmpegArgs: string[] = ['-y'];
+      if (hasImage) {
+        ffmpegArgs.push('-loop', '1', '-i', imagePath);
+      } else {
+        ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=25:d=${safeDurationSec.toFixed(2)}`);
+      }
+
+      let musicIdx = 1;
+      if (hasVoice) {
+        ffmpegArgs.push('-i', voicePath);
+        musicIdx = 2;
+        ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+        filterParts.push(
+          `[${musicIdx}:a]${musicSpec.audioFilter},volume=0.34[bgmusic]`,
+          `[1:a]volume=1.0,apad[voa]`,
+          `[bgmusic][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
+        );
+      } else {
+        ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+        filterParts.push(`[${musicIdx}:a]${musicSpec.audioFilter}[aout]`);
+      }
+
+      ffmpegArgs.push(
+        '-t',
+        safeDurationSec.toFixed(2),
+        '-filter_complex',
+        filterParts.join(';'),
+        '-map',
+        '[vout]',
+        '-map',
+        '[aout]',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-tune',
+        'stillimage',
+        '-crf',
+        '23',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '160k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-movflags',
+        '+faststart',
+        outputPath
+      );
+
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          'ffmpeg',
+          ffmpegArgs,
+          { timeout: 90000, maxBuffer: 6 * 1024 * 1024 },
+          (err, _stdout, stderr) => {
+            if (err) reject(new Error(stderr?.slice(-500) || err.message));
+            else resolve();
+          }
+        );
+      });
+
+      const outInfo = await probeMedia(outputPath);
+      const mp4Buffer = await fs.readFile(outputPath);
+      if (mp4Buffer.length === 0) {
+        res.status(500).json({ error: 'Card render produced an empty file.' });
+        return;
+      }
+
+      const finalDur = outInfo.durationSec > 0 ? outInfo.durationSec : safeDurationSec;
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(mp4Buffer.length));
+      res.setHeader('X-Render-Duration', finalDur.toFixed(2));
+      res.setHeader('X-Render-Width', String(outW));
+      res.setHeader('X-Render-Height', String(outH));
+      res.setHeader('X-Render-Has-Audio', outInfo.hasAudio ? 'true' : 'false');
+      res.status(200).send(mp4Buffer);
+    } catch (error) {
+      console.error('Server card render error:', getErrorMessage(error));
+      res.status(500).json({ error: `Could not render reel video: ${getErrorMessage(error)}` });
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {
+        // Ignore cleanup errors
+      });
+    }
+  }
+);
+
+// --- Staged HTTP Downloads (reliable Content-Disposition: attachment saves across browsers & iframes) ---
+const STAGED_DOWNLOADS_DIR = path.join(os.tmpdir(), 'cadence-downloads');
+const STAGED_DOWNLOAD_TTL_MS = 10 * 60 * 1000;
+const MAX_STAGED_DOWNLOADS = 40;
+const UUID_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ALLOWED_DOWNLOAD_MIMES = new Map<string, string>([
+  ['video/mp4', '.mp4'],
+  ['video/webm', '.webm'],
+  ['audio/wav', '.wav'],
+  ['audio/x-wav', '.wav'],
+  ['audio/mpeg', '.mp3'],
+  ['image/png', '.png'],
+  ['image/jpeg', '.jpg'],
+  ['text/plain', '.txt'],
+  ['text/plain; charset=utf-8', '.srt'],
+  ['application/octet-stream', '.bin'],
+]);
+
+interface StagedDownloadEntry {
+  token: string;
+  filePath: string;
+  filename: string;
+  contentType: string;
+  size: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const stagedDownloads = new Map<string, StagedDownloadEntry>();
+
+function normalizeDownloadMime(raw: unknown): string {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  const base = cleaned.split(';')[0].trim();
+  if (cleaned === 'text/plain; charset=utf-8') return 'text/plain; charset=utf-8';
+  if (ALLOWED_DOWNLOAD_MIMES.has(base)) return base;
+  return 'application/octet-stream';
+}
+
+function sanitizeDownloadFilename(raw: unknown, contentType: string): string {
+  const baseFallbackExt = ALLOWED_DOWNLOAD_MIMES.get(contentType) || '.mp4';
+  const stripped = String(raw || '')
+    .replace(/[\r\n\t/\\:*?"<>|]+/g, '-')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 96);
+
+  if (!stripped) return `cadence-cut-download${baseFallbackExt}`;
+  if (/\.[a-z0-9]{2,5}$/i.test(stripped)) return stripped;
+  return `${stripped}${baseFallbackExt}`;
+}
+
+async function removeStagedDownload(token: string): Promise<void> {
+  const entry = stagedDownloads.get(token);
+  if (!entry) return;
+  stagedDownloads.delete(token);
+  await fs.rm(entry.filePath, { force: true }).catch(() => {
+    // Ignore cleanup errors
+  });
+}
+
+async function sweepExpiredDownloads(): Promise<void> {
+  const now = Date.now();
+  const expiredTokens: string[] = [];
+  for (const [token, entry] of stagedDownloads.entries()) {
+    if (entry.expiresAt <= now) {
+      expiredTokens.push(token);
+    }
+  }
+  await Promise.all(expiredTokens.map((token) => removeStagedDownload(token)));
+}
+
+const downloadSweepTimer = setInterval(() => {
+  void sweepExpiredDownloads();
+}, 120_000);
+downloadSweepTimer.unref();
+
+app.post(
+  '/api/downloads/stage',
+  express.raw({
+    type: (req) => !String(req.headers['content-type'] || '').toLowerCase().includes('application/json'),
+    limit: '50mb',
+  }),
+  async (req, res) => {
+    const rawBody = req.body;
+    if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
+      res.status(400).json({ error: 'Missing file data to stage for download.' });
+      return;
+    }
+
+    try {
+      await sweepExpiredDownloads();
+      await fs.mkdir(STAGED_DOWNLOADS_DIR, { recursive: true });
+
+      if (stagedDownloads.size >= MAX_STAGED_DOWNLOADS) {
+        const oldest = Array.from(stagedDownloads.values()).sort((a, b) => a.createdAt - b.createdAt)[0];
+        if (oldest) {
+          await removeStagedDownload(oldest.token);
+        }
+      }
+
+      const contentType = normalizeDownloadMime(req.query.mime);
+      const filename = sanitizeDownloadFilename(req.query.filename, contentType);
+      const token = crypto.randomUUID();
+      const filePath = path.join(STAGED_DOWNLOADS_DIR, token);
+      const now = Date.now();
+
+      await fs.writeFile(filePath, rawBody);
+
+      const entry: StagedDownloadEntry = {
+        token,
+        filePath,
+        filename,
+        contentType,
+        size: rawBody.length,
+        createdAt: now,
+        expiresAt: now + STAGED_DOWNLOAD_TTL_MS,
+      };
+      stagedDownloads.set(token, entry);
+
+      res.status(200).json({
+        token,
+        downloadUrl: `/api/downloads/${token}`,
+        filename,
+        contentType,
+        size: entry.size,
+        expiresAt: entry.expiresAt,
+      });
+    } catch (error) {
+      console.error('Stage download error:', getErrorMessage(error));
+      res.status(500).json({ error: 'Could not prepare file for download.' });
+    }
+  }
+);
+
+function setDownloadResponseHeaders(res: express.Response, entry: StagedDownloadEntry): void {
+  const encodedName = encodeURIComponent(entry.filename).replace(/'/g, '%27');
+  res.setHeader('Content-Type', entry.contentType);
+  res.setHeader('Content-Length', String(entry.size));
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${entry.filename}"; filename*=UTF-8''${encodedName}`
+  );
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+}
+
+app.head('/api/downloads/:token', async (req, res) => {
+  const token = String(req.params.token || '');
+  if (!UUID_TOKEN_RE.test(token)) {
+    res.status(400).end();
+    return;
+  }
+  const entry = stagedDownloads.get(token);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    await removeStagedDownload(token);
+    res.status(404).end();
+    return;
+  }
+  setDownloadResponseHeaders(res, entry);
+  res.status(200).end();
+});
+
+app.get('/api/downloads/:token', async (req, res) => {
+  const token = String(req.params.token || '');
+  if (!UUID_TOKEN_RE.test(token)) {
+    res.status(400).json({ error: 'Invalid download link.' });
+    return;
+  }
+  const entry = stagedDownloads.get(token);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    await removeStagedDownload(token);
+    res.status(404).json({ error: 'Download link expired. Please click Download again.' });
+    return;
+  }
+
+  try {
+    await fs.access(entry.filePath);
+  } catch {
+    await removeStagedDownload(token);
+    res.status(404).json({ error: 'Download file is no longer available.' });
+    return;
+  }
+
+  setDownloadResponseHeaders(res, entry);
+  const stream = createReadStream(entry.filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Could not stream download file.' });
+    } else {
+      res.end();
+    }
+  });
+  stream.pipe(res);
 });
 
 async function startServer() {

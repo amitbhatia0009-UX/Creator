@@ -34,6 +34,7 @@ export type AudioPreset =
 
 export type AppView =
   | 'studio'
+  | 'saved'
   | 'calendar'
   | 'approvals'
   | 'analytics'
@@ -175,10 +176,10 @@ export const ASPECT_RATIO_OPTIONS: Array<{
   height: number;
   cssRatio: string;
 }> = [
-  { id: '9:16', label: '9:16 Vertical', platforms: 'Reels · Shorts · TikTok', width: 540, height: 960, cssRatio: '9 / 16' },
-  { id: '4:5', label: '4:5 Portrait', platforms: 'Instagram · LinkedIn Feed', width: 600, height: 750, cssRatio: '4 / 5' },
-  { id: '1:1', label: '1:1 Square', platforms: 'Feed · X · LinkedIn', width: 640, height: 640, cssRatio: '1 / 1' },
-  { id: '16:9', label: '16:9 Landscape', platforms: 'YouTube · Web · Desktop', width: 854, height: 480, cssRatio: '16 / 9' },
+  { id: '9:16', label: '9:16 Vertical', platforms: 'Reels · Shorts · TikTok', width: 720, height: 1280, cssRatio: '9 / 16' },
+  { id: '4:5', label: '4:5 Portrait', platforms: 'Instagram · LinkedIn Feed', width: 720, height: 900, cssRatio: '4 / 5' },
+  { id: '1:1', label: '1:1 Square', platforms: 'Feed · X · LinkedIn', width: 720, height: 720, cssRatio: '1 / 1' },
+  { id: '16:9', label: '16:9 Landscape', platforms: 'YouTube · Web · Desktop', width: 1280, height: 720, cssRatio: '16 / 9' },
 ];
 
 export const AUDIO_PRESET_OPTIONS: Array<{
@@ -284,7 +285,7 @@ export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
   accentColor: '#3B82F6',
   animation: 'pop',
   aspectRatio: '9:16',
-  fitMode: 'cover',
+  fitMode: 'contain_blur',
   focalX: 50,
   focalY: 45,
   brandWatermark: '',

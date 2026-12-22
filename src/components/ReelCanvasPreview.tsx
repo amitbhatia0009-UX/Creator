@@ -1,13 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Loader2, Mic, MicOff, Pause, Play, Volume1, Volume2, VolumeX } from 'lucide-react';
+import { BookmarkCheck, Captions, CaptionsOff, Download, Loader2, Mic, MicOff, Move, Pause, Play, Save, Volume1, Volume2, VolumeX } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
+  AUDIO_PRESET_OPTIONS,
   type CaptionSegment,
   type CaptionStyle,
   type ReelRecord,
 } from '../types';
 import { formatTimecode } from '../lib/validation';
 import { getExistingAudioChain, getOrCreateAudioChain } from '../lib/audioMaster';
+import { isReelCaptionsVisible, setReelCaptionsVisible } from '../lib/captionPrefs';
+import { getVideoExtension, type SavedVideoRecord } from '../lib/savedVideosStore';
+import { renderCardViaServer, renderReelViaServer } from '../lib/videoRender';
+import { stageAndDownloadBlob } from '../lib/download';
 
 // Module-level cache so generated voiceover WAV URLs stay instant across reel switches & replays
 const narrationCache = new Map<string, string>();
@@ -70,6 +75,13 @@ interface ReelCanvasPreviewProps {
   onTimeUpdate?: (sec: number) => void;
   externalSeekSec?: number | null;
   enableExport?: boolean;
+  showCaptions?: boolean;
+  onToggleCaptions?: (next: boolean) => void;
+  onReposition?: (focalX: number, focalY: number) => void;
+  ownerId?: string;
+  onSaveVideo?: (record: SavedVideoRecord, blob: Blob) => Promise<void> | void;
+  onOpenSavedVideos?: () => void;
+  onAttachSourceVideo?: (reelId: string, file: File) => Promise<void> | void;
 }
 
 export function ReelCanvasPreview({
@@ -80,6 +92,12 @@ export function ReelCanvasPreview({
   onTimeUpdate,
   externalSeekSec,
   enableExport = false,
+  showCaptions,
+  onToggleCaptions,
+  onReposition,
+  ownerId = 'preview',
+  onSaveVideo,
+  onOpenSavedVideos,
 }: ReelCanvasPreviewProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -87,6 +105,8 @@ export function ReelCanvasPreview({
   const [currentTime, setCurrentTime] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [isSavingVideo, setIsSavingVideo] = useState(false);
+  const [justSavedVideo, setJustSavedVideo] = useState(false);
   const [exportStatus, setExportStatus] = useState('');
   const [generatedVoiceUrl, setGeneratedVoiceUrl] = useState('');
   const [isLoadingVoice, setIsLoadingVoice] = useState(false);
@@ -107,17 +127,47 @@ export function ReelCanvasPreview({
   const [captionVoiceEnabled, setCaptionVoiceEnabled] = useState<boolean>(() =>
     Boolean(reel.dubbedAudioUrl) || readVoicePref(hasSourceAudio)
   );
+  const [internalShowCaptions, setInternalShowCaptions] = useState<boolean>(() =>
+    isReelCaptionsVisible(reel.id)
+  );
   const [ytReady, setYtReady] = useState(false);
+  const [dragFocal, setDragFocal] = useState<{ x: number; y: number } | null>(null);
+  const [isDraggingFrame, setIsDraggingFrame] = useState(false);
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    baseX: number;
+    baseY: number;
+    moved: boolean;
+    lastX: number;
+    lastY: number;
+  } | null>(null);
+
+  const captionsVisible = showCaptions ?? internalShowCaptions;
+
+  const handleToggleCaptions = () => {
+    const next = !captionsVisible;
+    setReelCaptionsVisible(reel.id, next);
+    if (showCaptions === undefined) {
+      setInternalShowCaptions(next);
+    }
+    onToggleCaptions?.(next);
+  };
 
   const style: CaptionStyle = reel.captionStyle;
   const aspectMeta =
     ASPECT_RATIO_OPTIONS.find((a) => a.id === (style.aspectRatio || '9:16')) ??
     ASPECT_RATIO_OPTIONS[0];
   const animation = style.animation || 'pop';
-  const fitMode = style.fitMode || 'cover';
+  const fitMode = style.fitMode || 'contain_blur';
   const focalX = style.focalX ?? 50;
   const focalY = style.focalY ?? 45;
+  const effectiveFocalX = dragFocal ? dragFocal.x : focalX;
+  const effectiveFocalY = dragFocal ? dragFocal.y : focalY;
   const audioPreset = style.audioPreset || 'studio_voice';
+  const canDragFrame = !compact && Boolean(onReposition);
 
   const narrationScript = useMemo(() => buildNarrationScript(reel), [reel]);
   const cacheKey = `${reel.id}:${narrationScript}`;
@@ -156,6 +206,10 @@ export function ReelCanvasPreview({
     setIsPlaying(false);
     setVoiceError('');
     setYtReady(false);
+    setDragFocal(null);
+    setIsDraggingFrame(false);
+    dragRef.current = null;
+    setInternalShowCaptions(isReelCaptionsVisible(reel.id));
     setGeneratedVoiceUrl(narrationCache.get(cacheKey) || '');
     setCaptionVoiceEnabled(Boolean(reel.dubbedAudioUrl) || readVoicePref(hasSourceAudio));
     if (videoRef.current && reel.localVideoUrl) {
@@ -166,6 +220,10 @@ export function ReelCanvasPreview({
       dubAudioRef.current.currentTime = 0;
     }
   }, [reel.id, reel.thumbnailUrl, reel.localVideoUrl, reel.startSec, reel.dubbedAudioUrl, cacheKey, hasSourceAudio]);
+
+  useEffect(() => {
+    setDragFocal(null);
+  }, [focalX, focalY]);
 
   // Listen for official YouTube player time/state updates to keep animated captions tightly synced
   useEffect(() => {
@@ -543,150 +601,446 @@ export function ReelCanvasPreview({
     }
   };
 
-  // Export WebM at the exact selected platform aspect ratio with burned-in captions & watermark
-  const handleExportWebM = async () => {
-    if (isExporting) return;
-    setIsExporting(true);
-    setExportStatus(`Rendering ${aspectMeta.id}...`);
+  // Render exact HD platform aspect ratio video with real moving video, audio/music & optional burned-in captions
+  const renderFinalVideoBlob = async (): Promise<{
+    blob: Blob;
+    width: number;
+    height: number;
+    durationSec: number;
+    audioAttached: boolean;
+    hasMovingVideo: boolean;
+    captionsBurned: boolean;
+    mimeType: string;
+  }> => {
+    const shouldBurnCaptions = showCaptions !== undefined ? showCaptions : isReelCaptionsVisible(reel.id);
+    setExportStatus(`Preparing ${aspectMeta.id} (${aspectMeta.width}×${aspectMeta.height})...`);
+
+    const width = aspectMeta.width;
+    const height = aspectMeta.height;
+
+    // Resolve optional caption voiceover (only when user enabled Caption voice or dubbed)
+    let voiceUrlForExport = captionVoiceEnabled ? cachedOrDubbedVoice : '';
+    if (captionVoiceEnabled && !voiceUrlForExport) {
+      setExportStatus('Generating caption voice...');
+      voiceUrlForExport = await ensureVoiceoverUrl();
+    }
+
+    // Primary exact path 1: server-side ffmpeg MP4 render for uploaded/attached videos.
+    // Guarantees exact full duration, real audio/music (or ambient bed if silent), uncropped framing, and optional captions.
+    if (reel.localVideoUrl) {
+      setExportStatus(`Rendering MP4 ${aspectMeta.id} · ${formatTimecode(duration)}...`);
+      const sourceRes = await fetch(reel.localVideoUrl);
+      if (sourceRes.ok) {
+        const sourceBlob = await sourceRes.blob();
+        let voiceBlob: Blob | null = null;
+        if (voiceUrlForExport) {
+          try {
+            const voiceRes = await fetch(voiceUrlForExport);
+            if (voiceRes.ok) voiceBlob = await voiceRes.blob();
+          } catch {
+            voiceBlob = null;
+          }
+        }
+
+        if (sourceBlob.size > 0 && sourceBlob.size <= 75 * 1024 * 1024) {
+          const serverOut = await renderReelViaServer({
+            sourceBlob,
+            voiceBlob,
+            width,
+            height,
+            startSec: reel.startSec || 0,
+            durationSec: duration,
+            focalX,
+            focalY,
+            fitMode,
+            audioPreset,
+            burnCaptions: shouldBurnCaptions,
+            captionStyle: {
+              fontSize: style.fontSize,
+              textColor: style.textColor,
+              accentColor: style.accentColor,
+              preset: style.preset,
+              alignment: style.alignment,
+              verticalOffset: style.verticalOffset,
+              brandWatermark: style.brandWatermark,
+            },
+            captions: reel.captions,
+          });
+          return {
+            blob: serverOut.blob,
+            width: serverOut.width,
+            height: serverOut.height,
+            durationSec: serverOut.durationSec,
+            audioAttached: serverOut.hasAudio,
+            hasMovingVideo: true,
+            captionsBurned: shouldBurnCaptions,
+            mimeType: serverOut.mimeType,
+          };
+        }
+      }
+    } else {
+      // Primary exact path 2: fast server-side ffmpeg MP4 render for YouTube/sample reels.
+      // Never falls back to a fragile real-time MediaRecorder or 4-second silent WebM.
+      setExportStatus(`Rendering MP4 ${aspectMeta.id} · ${formatTimecode(duration)}...`);
+      let voiceBlob: Blob | null = null;
+      if (voiceUrlForExport) {
+        try {
+          const voiceRes = await fetch(voiceUrlForExport);
+          if (voiceRes.ok) voiceBlob = await voiceRes.blob();
+        } catch {
+          voiceBlob = null;
+        }
+      }
+      const cardOut = await renderCardViaServer({
+        thumbnailUrl: reel.thumbnailUrl,
+        voiceBlob,
+        width,
+        height,
+        durationSec: duration,
+        focalX,
+        focalY,
+        fitMode,
+        burnCaptions: shouldBurnCaptions,
+        captionStyle: {
+          fontSize: style.fontSize,
+          textColor: style.textColor,
+          accentColor: style.accentColor,
+          preset: style.preset,
+          alignment: style.alignment,
+          verticalOffset: style.verticalOffset,
+          brandWatermark: style.brandWatermark,
+        },
+        captions: reel.captions,
+      });
+      return {
+        blob: cardOut.blob,
+        width: cardOut.width,
+        height: cardOut.height,
+        durationSec: cardOut.durationSec,
+        audioAttached: cardOut.hasAudio,
+        hasMovingVideo: true,
+        captionsBurned: shouldBurnCaptions,
+        mimeType: cardOut.mimeType,
+      };
+    }
+
+    let exportAudioCtx: AudioContext | null = null;
+    let exportSourceNode: AudioBufferSourceNode | null = null;
+    let exportVideoEl: HTMLVideoElement | null = null;
+    let audioAttached = false;
+    let stopLoop = false;
+    let rafId = 0;
+    let pumpTimer = 0;
+
     try {
-      const width = aspectMeta.width;
-      const height = aspectMeta.height;
+      // Create & resume AudioContext synchronously inside user click gesture so browsers never mute the track
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        exportAudioCtx = new AudioCtx();
+        void exportAudioCtx.resume().catch(() => {
+          // Will re-check state below
+        });
+      }
+
       const canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas unavailable');
 
+      // Load static/thumbnail fallback image cleanly (used only if no playable source video is attached)
       let imgEl: HTMLImageElement | null = null;
-      if (!reel.localVideoUrl && reel.thumbnailUrl) {
+      if (reel.thumbnailUrl) {
         imgEl = new Image();
-        imgEl.crossOrigin = 'anonymous';
+        if (/^https?:\/\//i.test(reel.thumbnailUrl)) {
+          imgEl.crossOrigin = 'anonymous';
+        }
         await new Promise<void>((resolve) => {
           if (!imgEl) return resolve();
-          imgEl.onload = () => resolve();
-          imgEl.onerror = () => resolve();
+          const t = window.setTimeout(resolve, 2500);
+          imgEl.onload = () => {
+            window.clearTimeout(t);
+            resolve();
+          };
+          imgEl.onerror = () => {
+            window.clearTimeout(t);
+            resolve();
+          };
           imgEl.src = reel.thumbnailUrl;
         });
       }
 
-      const videoStream = canvas.captureStream(24);
+      const videoStream = canvas.captureStream(30);
       const exportTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+      const dest = exportAudioCtx ? exportAudioCtx.createMediaStreamDestination() : null;
 
-      // Mux real voiceover or source video audio track into the exported WebM file
-      let exportAudioCtx: AudioContext | null = null;
-      let exportSourceNode: AudioBufferSourceNode | null = null;
-      let exportAudioDuration = 0;
-      try {
-        let audioUrlForExport = captionVoiceEnabled ? effectiveVoiceUrl : '';
-        let audioOffsetSec = 0;
-        if (!audioUrlForExport && reel.localVideoUrl) {
-          audioUrlForExport = reel.localVideoUrl;
-          audioOffsetSec = reel.startSec || 0;
-        } else if (captionVoiceEnabled && !audioUrlForExport && !hasYouTubeVideo) {
-          setExportStatus('Generating voice...');
-          audioUrlForExport = await ensureVoiceoverUrl();
+      let voiceBufferDuration = 0;
+      if (exportAudioCtx && dest && voiceUrlForExport) {
+        try {
+          if (exportAudioCtx.state === 'suspended') {
+            await exportAudioCtx.resume();
+          }
+          const voiceRes = await fetch(voiceUrlForExport);
+          const voiceBuf = await voiceRes.arrayBuffer();
+          const decodedVoice = await exportAudioCtx.decodeAudioData(voiceBuf);
+          voiceBufferDuration = decodedVoice.duration;
+          exportSourceNode = exportAudioCtx.createBufferSource();
+          exportSourceNode.buffer = decodedVoice;
+          const voiceGain = exportAudioCtx.createGain();
+          voiceGain.gain.value = 1;
+          exportSourceNode.connect(voiceGain);
+          voiceGain.connect(dest);
+          const voiceKeepalive = exportAudioCtx.createGain();
+          voiceKeepalive.gain.value = 0;
+          voiceGain.connect(voiceKeepalive);
+          voiceKeepalive.connect(exportAudioCtx.destination);
+          audioAttached = true;
+        } catch (voiceErr) {
+          console.warn('Could not decode caption voice for export:', voiceErr);
         }
+      }
 
-        if (audioUrlForExport) {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          if (AudioCtx) {
-            exportAudioCtx = new AudioCtx();
-            if (exportAudioCtx.state === 'suspended') {
-              await exportAudioCtx.resume();
+      // Attach offscreen <video> invisibly to DOM so browsers decode every frame smoothly during capture
+      let exportVideoReady = false;
+      let clipMaxDuration = duration;
+      let startAt = 0;
+      if (reel.localVideoUrl) {
+        exportVideoEl = document.createElement('video');
+        exportVideoEl.src = reel.localVideoUrl;
+        exportVideoEl.playsInline = true;
+        exportVideoEl.setAttribute('playsinline', 'true');
+        exportVideoEl.preload = 'auto';
+        exportVideoEl.muted = false;
+        exportVideoEl.volume = 1;
+        // Never set crossOrigin on blob:/data: URLs (can break decoding in some browsers)
+        if (/^https?:\/\//i.test(reel.localVideoUrl)) {
+          exportVideoEl.crossOrigin = 'anonymous';
+        }
+        exportVideoEl.style.position = 'fixed';
+        exportVideoEl.style.left = '-9999px';
+        exportVideoEl.style.top = '0';
+        exportVideoEl.style.width = '2px';
+        exportVideoEl.style.height = '2px';
+        exportVideoEl.style.opacity = '0.001';
+        exportVideoEl.style.pointerEvents = 'none';
+        document.body.appendChild(exportVideoEl);
+
+        await new Promise<void>((resolve) => {
+          if (!exportVideoEl) return resolve();
+          const timer = window.setTimeout(resolve, 6000);
+          const done = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          exportVideoEl.addEventListener('loadeddata', done, { once: true });
+          exportVideoEl.addEventListener('canplay', done, { once: true });
+          exportVideoEl.addEventListener('error', done, { once: true });
+          exportVideoEl.load();
+        });
+
+        if (exportVideoEl.readyState >= 1) {
+          const mediaDur = Number.isFinite(exportVideoEl.duration) ? exportVideoEl.duration : duration;
+          startAt = Math.max(0, Math.min(reel.startSec || 0, Math.max(0, mediaDur - 0.5)));
+          clipMaxDuration = Math.max(2, Math.min(duration, Math.max(2, mediaDur - startAt)));
+
+          if (Math.abs(exportVideoEl.currentTime - startAt) > 0.15) {
+            await new Promise<void>((resolve) => {
+              if (!exportVideoEl) return resolve();
+              const timer = window.setTimeout(resolve, 2500);
+              const done = () => {
+                window.clearTimeout(timer);
+                resolve();
+              };
+              exportVideoEl.addEventListener('seeked', done, { once: true });
+              exportVideoEl.addEventListener('error', done, { once: true });
+              exportVideoEl.currentTime = startAt;
+            });
+          }
+
+          exportVideoReady =
+            exportVideoEl.videoWidth > 0 &&
+            exportVideoEl.videoHeight > 0 &&
+            exportVideoEl.readyState >= 2;
+
+          // Route live uploaded video audio (music, SFX, real voice) directly into MediaStreamDestination
+          if (exportVideoReady && exportAudioCtx && dest) {
+            try {
+              if (exportAudioCtx.state === 'suspended') {
+                await exportAudioCtx.resume();
+              }
+              const mediaSource = exportAudioCtx.createMediaElementSource(exportVideoEl);
+              const cfg =
+                AUDIO_PRESET_OPTIONS.find((p) => p.id === audioPreset) ?? AUDIO_PRESET_OPTIONS[0];
+              let lastNode: AudioNode = mediaSource;
+
+              if (cfg.id !== 'off') {
+                const hp = exportAudioCtx.createBiquadFilter();
+                hp.type = 'highpass';
+                hp.frequency.value = cfg.highpassHz;
+                const warmth = exportAudioCtx.createBiquadFilter();
+                warmth.type = 'peaking';
+                warmth.frequency.value = 240;
+                warmth.Q.value = 1;
+                warmth.gain.value = cfg.warmthDb;
+                const presence = exportAudioCtx.createBiquadFilter();
+                presence.type = 'peaking';
+                presence.frequency.value = 3200;
+                presence.Q.value = 1.1;
+                presence.gain.value = cfg.presenceDb;
+                const comp = exportAudioCtx.createDynamicsCompressor();
+                comp.threshold.value = cfg.thresholdDb;
+                comp.ratio.value = cfg.id === 'noisy_room' ? 6 : 4;
+                comp.knee.value = 18;
+                comp.attack.value = 0.008;
+                comp.release.value = 0.16;
+                lastNode.connect(hp);
+                hp.connect(warmth);
+                warmth.connect(presence);
+                presence.connect(comp);
+                lastNode = comp;
+              }
+
+              const sourceGain = exportAudioCtx.createGain();
+              // Duck original video music smoothly when caption voice is layered on top
+              sourceGain.gain.value = (exportSourceNode ? 0.28 : 1.0) * (cfg.id === 'off' ? 1 : cfg.gainBoost);
+              lastNode.connect(sourceGain);
+              sourceGain.connect(dest);
+              // Silent keepalive keeps Chrome's Web Audio pull graph ticking reliably during MediaRecorder capture
+              const silentKeepalive = exportAudioCtx.createGain();
+              silentKeepalive.gain.value = 0;
+              sourceGain.connect(silentKeepalive);
+              silentKeepalive.connect(exportAudioCtx.destination);
+              audioAttached = true;
+            } catch (videoAudioErr) {
+              console.warn('Could not route live video audio into export:', videoAudioErr);
             }
-            const res = await fetch(audioUrlForExport);
-            const buf = await res.arrayBuffer();
-            const decoded = await exportAudioCtx.decodeAudioData(buf);
-            exportAudioDuration = Math.max(0, decoded.duration - audioOffsetSec);
-            const dest = exportAudioCtx.createMediaStreamDestination();
-            exportSourceNode = exportAudioCtx.createBufferSource();
-            exportSourceNode.buffer = decoded;
-            exportSourceNode.connect(dest);
-            exportTracks.push(...dest.stream.getAudioTracks());
           }
         }
-      } catch (audioErr) {
-        console.warn('Could not attach audio track to export:', audioErr);
+      }
+
+      if (dest && audioAttached) {
+        exportTracks.push(...dest.stream.getAudioTracks());
       }
 
       const combinedStream = new MediaStream(exportTracks);
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-        ? 'video/webm;codecs=vp9,opus'
-        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-          ? 'video/webm;codecs=vp8,opus'
-          : 'video/webm';
-      const recorder = new MediaRecorder(combinedStream, { mimeType });
+      const mimeCandidates = audioAttached
+        ? [
+            'video/webm;codecs=vp8,opus',
+            'video/webm;codecs=vp9,opus',
+            'video/webm',
+          ]
+        : [
+            'video/webm;codecs=vp8',
+            'video/webm;codecs=vp9',
+            'video/webm',
+          ];
+      const preferredMime =
+        mimeCandidates.find((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) ||
+        'video/webm';
+
+      const recorder = new MediaRecorder(combinedStream, {
+        mimeType: preferredMime,
+        videoBitsPerSecond: 3_500_000,
+        audioBitsPerSecond: audioAttached ? 128_000 : undefined,
+      });
+
       const chunks: BlobPart[] = [];
       recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
 
-      const renderSeconds =
-        exportAudioDuration > 0 ? Math.min(Math.max(4, exportAudioDuration), 30) : Math.min(8, duration);
-      setExportStatus(`Rendering ${aspectMeta.id}...`);
-      const startPerf = performance.now();
-      recorder.start();
-      if (exportSourceNode?.buffer) {
-        const offset = reel.localVideoUrl && !effectiveVoiceUrl ? reel.startSec || 0 : 0;
-        exportSourceNode.start(0, Math.min(offset, Math.max(0, exportSourceNode.buffer.duration - 0.1)));
+      // Match the exact reel duration (never truncate to 4-8 seconds)
+      const renderSeconds = exportVideoReady
+        ? Math.min(clipMaxDuration, 60)
+        : Math.min(Math.max(duration, voiceBufferDuration), 60);
+
+      // Start playback & wait for first advancing frame before recording
+      if (exportAudioCtx && exportAudioCtx.state === 'suspended') {
+        await exportAudioCtx.resume().catch(() => {
+          // ignore
+        });
+      }
+      if (exportVideoEl && exportVideoReady) {
+        try {
+          await exportVideoEl.play();
+        } catch {
+          // Retry muted only if browser policy blocked unmuted playback
+          exportVideoEl.muted = true;
+          await exportVideoEl.play().catch((err) => {
+            console.warn('Export video element play warning:', err);
+          });
+        }
+        // Give decoder a brief beat to present the live frame
+        await new Promise((r) => window.setTimeout(r, 80));
       }
 
-      await new Promise<void>((resolve) => {
-        const drawFrame = () => {
-          const elapsed = (performance.now() - startPerf) / 1000;
-          ctx.fillStyle = '#0F172A';
-          ctx.fillRect(0, 0, width, height);
+      // Paint initial frame so frame 0 is guaranteed populated
+      const drawMedia = (src: CanvasImageSource, sw: number, sh: number, elapsedSec: number) => {
+        if (sw <= 0 || sh <= 0) return false;
+        if (fitMode === 'contain_blur') {
+          const bgScale = Math.max(width / sw, height / sh);
+          ctx.save();
+          ctx.filter = 'blur(24px) brightness(0.55)';
+          ctx.drawImage(src, (width - sw * bgScale) / 2, (height - sh * bgScale) / 2, sw * bgScale, sh * bgScale);
+          ctx.restore();
+          const fgScale = Math.min(width / sw, height / sh);
+          ctx.drawImage(src, (width - sw * fgScale) / 2, (height - sh * fgScale) / 2, sw * fgScale, sh * fgScale);
+        } else {
+          const scale = Math.max(width / sw, height / sh);
+          const dw = sw * scale;
+          const dh = sh * scale;
+          const dx = (width - dw) * (focalX / 100);
+          const dy = (height - dh) * (focalY / 100);
+          ctx.drawImage(src, dx, dy, dw, dh);
+        }
+        return true;
+      };
 
-          const drawMedia = (src: CanvasImageSource, sw: number, sh: number) => {
-            if (fitMode === 'contain_blur') {
-              const bgScale = Math.max(width / sw, height / sh);
-              ctx.save();
-              ctx.filter = 'blur(24px) brightness(0.6)';
-              ctx.drawImage(src, (width - sw * bgScale) / 2, (height - sh * bgScale) / 2, sw * bgScale, sh * bgScale);
-              ctx.restore();
-              const fgScale = Math.min(width / sw, height / sh);
-              ctx.drawImage(src, (width - sw * fgScale) / 2, (height - sh * fgScale) / 2, sw * fgScale, sh * fgScale);
-            } else {
-              const zoom = 1 + (elapsed / renderSeconds) * 0.04;
-              const scale = Math.max(width / sw, height / sh) * zoom;
-              const dw = sw * scale;
-              const dh = sh * scale;
-              const dx = (width - dw) * (focalX / 100);
-              const dy = (height - dh) * (focalY / 100);
-              ctx.drawImage(src, dx, dy, dw, dh);
-            }
-          };
+      // Match Studio preview font scale proportionally to export canvas width (preview base ~330px)
+      const previewBaseW = aspectMeta.id === '16:9' ? 560 : aspectMeta.id === '1:1' ? 360 : 330;
+      const baseSizeScale =
+        aspectMeta.id === '16:9' ? 0.64 : aspectMeta.id === '1:1' ? 0.78 : aspectMeta.id === '4:5' ? 0.88 : 1;
+      const exportFontPx = Math.round(style.fontSize * baseSizeScale * (width / previewBaseW));
+      const padX = Math.round(width * 0.08);
+      const maxTextW = width - padX * 2;
+      let videoFramesDrawn = 0;
 
-          if (reel.localVideoUrl && videoRef.current && videoRef.current.readyState >= 2) {
-            drawMedia(videoRef.current, videoRef.current.videoWidth, videoRef.current.videoHeight);
-          } else if (imgEl && imgEl.naturalWidth > 0) {
-            drawMedia(imgEl, imgEl.naturalWidth, imgEl.naturalHeight);
-          }
+      const paintFrame = (elapsedSec: number) => {
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, width, height);
 
-          // Contrast scrim
-          const grad = ctx.createLinearGradient(0, height * 0.55, 0, height);
-          grad.addColorStop(0, 'rgba(0,0,0,0)');
-          grad.addColorStop(1, 'rgba(0,0,0,0.72)');
-          ctx.fillStyle = grad;
-          ctx.fillRect(0, 0, width, height);
+        if (exportVideoEl && exportVideoReady && exportVideoEl.readyState >= 2 && exportVideoEl.videoWidth > 0) {
+          const ok = drawMedia(exportVideoEl, exportVideoEl.videoWidth, exportVideoEl.videoHeight, elapsedSec);
+          if (ok) videoFramesDrawn += 1;
+        } else if (imgEl && imgEl.naturalWidth > 0) {
+          drawMedia(imgEl, imgEl.naturalWidth, imgEl.naturalHeight, elapsedSec);
+        }
 
-          if (style.brandWatermark) {
-            ctx.font = '600 18px "Plus Jakarta Sans", sans-serif';
-            ctx.fillStyle = 'rgba(255,255,255,0.82)';
-            ctx.textAlign = 'left';
-            ctx.fillText(style.brandWatermark, 28, 42);
-          }
+        // Contrast scrim
+        const grad = ctx.createLinearGradient(0, height * 0.52, 0, height);
+        grad.addColorStop(0, 'rgba(0,0,0,0)');
+        grad.addColorStop(1, 'rgba(0,0,0,0.72)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
 
+        if (style.brandWatermark) {
+          ctx.font = `600 ${Math.max(16, Math.round(width * 0.03))}px "Plus Jakarta Sans", sans-serif`;
+          ctx.fillStyle = 'rgba(255,255,255,0.88)';
+          ctx.textAlign = 'left';
+          ctx.fillText(style.brandWatermark, Math.round(width * 0.05), Math.round(height * 0.05));
+        }
+
+        // Strictly skip drawing captions whenever captions are disabled
+        if (shouldBurnCaptions && reel.captions.length > 0) {
+          const captionTime = (elapsedSec / Math.max(0.1, renderSeconds)) * duration;
           const seg =
-            reel.captions.find((c) => elapsed >= c.startSec && elapsed <= c.endSec) ??
+            reel.captions.find((c) => captionTime >= c.startSec && captionTime <= c.endSec) ??
             reel.captions[0];
-          if (seg) {
-            const fontScale = aspectMeta.id === '16:9' ? 1.1 : aspectMeta.id === '1:1' ? 1.25 : 1.4;
-            const fontPx = Math.round(style.fontSize * fontScale);
+          if (seg && seg.text.trim()) {
             const yPos = (style.verticalOffset / 100) * height;
-            ctx.font = `700 ${fontPx}px ${style.fontFamily}`;
+            ctx.font = `700 ${exportFontPx}px ${style.fontFamily}`;
             ctx.textAlign = style.alignment;
             ctx.textBaseline = 'middle';
 
@@ -695,7 +1049,7 @@ export function ReelCanvasPreview({
             let line = '';
             for (const w of words) {
               const test = line ? `${line} ${w}` : w;
-              if (ctx.measureText(test).width > width - 80 && line) {
+              if (ctx.measureText(test).width > maxTextW && line) {
                 lines.push(line);
                 line = w;
               } else {
@@ -704,29 +1058,30 @@ export function ReelCanvasPreview({
             }
             if (line) lines.push(line);
 
-            const lineH = fontPx * 1.24;
+            const lineH = exportFontPx * 1.24;
             const xPos =
               style.alignment === 'left'
-                ? 40
+                ? padX
                 : style.alignment === 'right'
-                  ? width - 40
+                  ? width - padX
                   : width / 2;
 
             lines.forEach((txt, i) => {
               const ly = yPos + (i - (lines.length - 1) / 2) * lineH;
               if (style.preset === 'clean_box') {
                 const tw = ctx.measureText(txt).width;
+                const boxPad = Math.round(exportFontPx * 0.36);
                 const bx =
                   style.alignment === 'left'
-                    ? xPos - 14
+                    ? xPos - boxPad
                     : style.alignment === 'right'
-                      ? xPos - tw - 14
-                      : xPos - tw / 2 - 14;
+                      ? xPos - tw - boxPad
+                      : xPos - tw / 2 - boxPad;
                 ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
-                ctx.fillRect(bx, ly - lineH * 0.48, tw + 28, lineH * 0.96);
+                ctx.fillRect(bx, ly - lineH * 0.48, tw + boxPad * 2, lineH * 0.96);
               }
               if (style.preset === 'bold_outline') {
-                ctx.lineWidth = 5;
+                ctx.lineWidth = Math.max(4, Math.round(exportFontPx * 0.14));
                 ctx.strokeStyle = '#020617';
                 ctx.strokeText(txt, xPos, ly);
               }
@@ -734,20 +1089,123 @@ export function ReelCanvasPreview({
               ctx.fillText(txt, xPos, ly);
             });
           }
+        }
+      };
 
-          if (elapsed < renderSeconds) {
-            requestAnimationFrame(drawFrame);
+      setExportStatus(
+        exportVideoReady
+          ? `Rendering video ${aspectMeta.id} · ${width}×${height}...`
+          : `Rendering ${aspectMeta.id} · ${width}×${height}...`
+      );
+      paintFrame(0);
+
+      const blobPromise = new Promise<Blob>((resolve, reject) => {
+        recorder.onerror = () => reject(new Error('Recording failed.'));
+        recorder.onstop = () => {
+          const finalBlob = new Blob(chunks, { type: recorder.mimeType || preferredMime });
+          if (finalBlob.size === 0) {
+            reject(new Error('Recorded video was empty.'));
           } else {
-            recorder.stop();
-            resolve();
+            resolve(finalBlob);
           }
         };
-        drawFrame();
       });
 
-      const blob = await new Promise<Blob>((resolve) => {
-        recorder.onstop = () => resolve(new Blob(chunks, { type: 'video/webm' }));
+      const startPerf = performance.now();
+      recorder.start(100);
+      if (exportSourceNode?.buffer) {
+        exportSourceNode.start(0);
+      }
+
+      await new Promise<void>((resolve) => {
+        const tick = () => {
+          if (stopLoop) return;
+          const wallElapsed = (performance.now() - startPerf) / 1000;
+          const videoElapsed =
+            exportVideoEl && exportVideoReady && Number.isFinite(exportVideoEl.currentTime)
+              ? Math.max(0, exportVideoEl.currentTime - startAt)
+              : 0;
+          const elapsed = Math.max(wallElapsed, videoElapsed);
+
+          paintFrame(elapsed);
+
+          const reachedEnd =
+            elapsed >= renderSeconds || Boolean(exportVideoEl && exportVideoReady && exportVideoEl.ended);
+          if (reachedEnd) {
+            stopLoop = true;
+            window.clearTimeout(pumpTimer);
+            window.cancelAnimationFrame(rafId);
+            if (recorder.state !== 'inactive') {
+              recorder.stop();
+            }
+            resolve();
+            return;
+          }
+
+          rafId = window.requestAnimationFrame(tick);
+          window.clearTimeout(pumpTimer);
+          pumpTimer = window.setTimeout(tick, 40);
+        };
+        tick();
       });
+
+      const rawBlob = await blobPromise;
+      let finalBlob = rawBlob;
+      let finalMime = recorder.mimeType || preferredMime;
+
+      let finalDurationSec = Math.max(1, Math.round(renderSeconds));
+
+      // Convert raw MediaRecorder WebM into universally playable H.264 + AAC faststart MP4 with guaranteed audio & full duration
+      if (rawBlob.size > 0 && rawBlob.size <= 38 * 1024 * 1024) {
+        setExportStatus('Finalizing MP4 video & audio...');
+        try {
+          const params = new URLSearchParams({
+            targetDuration: String(Math.max(1, Math.round(renderSeconds))),
+            addMusicIfSilent: '1',
+          });
+          const remuxRes = await fetch(`/api/video/remux?${params.toString()}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: rawBlob,
+          });
+          if (remuxRes.ok) {
+            const mp4Blob = await remuxRes.blob();
+            if (mp4Blob.size > 0) {
+              finalBlob = new Blob([mp4Blob], { type: 'video/mp4' });
+              finalMime = 'video/mp4';
+              const remuxDur = Number(remuxRes.headers.get('X-Render-Duration'));
+              if (Number.isFinite(remuxDur) && remuxDur > 0) {
+                finalDurationSec = Math.max(1, Math.round(remuxDur));
+              }
+              if (remuxRes.headers.get('X-Render-Has-Audio') === 'true') {
+                audioAttached = true;
+              }
+            }
+          }
+        } catch (remuxErr) {
+          console.warn('MP4 remux fallback to WebM:', remuxErr);
+        }
+      }
+
+      return {
+        blob: finalBlob,
+        width,
+        height,
+        durationSec: finalDurationSec,
+        audioAttached,
+        hasMovingVideo: exportVideoReady && videoFramesDrawn > 1,
+        captionsBurned: shouldBurnCaptions,
+        mimeType: finalMime,
+      };
+    } finally {
+      stopLoop = true;
+      window.clearTimeout(pumpTimer);
+      window.cancelAnimationFrame(rafId);
+      if (exportVideoEl) {
+        exportVideoEl.pause();
+        exportVideoEl.src = '';
+        exportVideoEl.remove();
+      }
       try {
         exportSourceNode?.stop();
       } catch {
@@ -756,21 +1214,97 @@ export function ReelCanvasPreview({
       if (exportAudioCtx) {
         void exportAudioCtx.close();
       }
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
+    }
+  };
+
+  const handleExportWebM = async () => {
+    if (isExporting || isSavingVideo) return;
+    setIsExporting(true);
+    setJustSavedVideo(false);
+    try {
+      const rendered = await renderFinalVideoBlob();
+      const ext = getVideoExtension(rendered.mimeType);
       const ratioSlug = aspectMeta.id.replace(':', 'x');
-      a.download = `${reel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'reel'}-${ratioSlug}.webm`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setExportStatus(`Exported ${aspectMeta.id}`);
-      window.setTimeout(() => setExportStatus(''), 2500);
+      const filename = `${reel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'reel'}-${ratioSlug}.${ext}`;
+      setExportStatus('Preparing download...');
+      await stageAndDownloadBlob(rendered.blob, filename);
+
+      setExportStatus(
+        rendered.audioAttached
+          ? `Ready: ${aspectMeta.id} ${getVideoExtension(rendered.mimeType).toUpperCase()} · ${formatTimecode(rendered.durationSec)} with audio`
+          : `Ready: ${aspectMeta.id} ${getVideoExtension(rendered.mimeType).toUpperCase()} · ${formatTimecode(rendered.durationSec)}`
+      );
+      window.setTimeout(() => setExportStatus(''), 4000);
     } catch (error) {
-      console.error('WebM export failed:', error);
-      setExportStatus('Export unavailable');
-      window.setTimeout(() => setExportStatus(''), 2500);
+      console.error('Export failed:', error);
+      const msg = error instanceof Error ? error.message : 'Export unavailable';
+      setExportStatus(msg.slice(0, 80));
+      window.setTimeout(() => setExportStatus(''), 4000);
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  const handleSaveFinalVideo = async () => {
+    if (!onSaveVideo || isExporting || isSavingVideo) return;
+    setIsSavingVideo(true);
+    setJustSavedVideo(false);
+    try {
+      const rendered = await renderFinalVideoBlob();
+      const now = new Date().toISOString();
+      const record: SavedVideoRecord = {
+        id: `saved_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        ownerId,
+        reelId: reel.id,
+        title: reel.title,
+        aspectRatio: aspectMeta.id,
+        width: rendered.width,
+        height: rendered.height,
+        durationSec: rendered.durationSec,
+        fileSizeBytes: rendered.blob.size,
+        mimeType: rendered.mimeType,
+        thumbnailUrl: reel.thumbnailUrl || '',
+        captionsEnabled: rendered.captionsBurned,
+        captionVoiceEnabled,
+        hasAudio: rendered.audioAttached,
+        hasMovingVideo: rendered.hasMovingVideo,
+        youtubeVideoId: hasYouTubeVideo ? youtubeVideoId : null,
+        startSec: reel.startSec || 0,
+        focalX,
+        focalY,
+        fitMode,
+        audioPreset,
+        captionStyle: {
+          fontSize: style.fontSize,
+          textColor: style.textColor,
+          accentColor: style.accentColor,
+          preset: style.preset,
+          alignment: style.alignment,
+          verticalOffset: style.verticalOffset,
+          brandWatermark: style.brandWatermark,
+        },
+        captions: reel.captions,
+        kept: false,
+        sourceType: rendered.hasMovingVideo ? 'uploaded' : hasYouTubeVideo ? 'youtube' : 'thumbnail',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await onSaveVideo(record, rendered.blob);
+      setJustSavedVideo(true);
+      setExportStatus(
+        `Saved ${aspectMeta.id} ${getVideoExtension(rendered.mimeType).toUpperCase()} · ${formatTimecode(rendered.durationSec)}`
+      );
+      window.setTimeout(() => {
+        setExportStatus('');
+        setJustSavedVideo(false);
+      }, 6000);
+    } catch (error) {
+      console.error('Save final video failed:', error);
+      const msg = error instanceof Error ? error.message : 'Could not save video';
+      setExportStatus(msg.slice(0, 80));
+      window.setTimeout(() => setExportStatus(''), 4000);
+    } finally {
+      setIsSavingVideo(false);
     }
   };
 
@@ -854,7 +1388,65 @@ export function ReelCanvasPreview({
         ? 'max-w-[360px]'
         : 'max-w-[330px]';
 
-  const objectPosition = `${focalX}% ${focalY}%`;
+  const objectPosition = `${effectiveFocalX}% ${effectiveFocalY}%`;
+
+  const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!canDragFrame) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      baseX: effectiveFocalX,
+      baseY: effectiveFocalY,
+      moved: false,
+      lastX: effectiveFocalX,
+      lastY: effectiveFocalY,
+    };
+  };
+
+  const handleSurfacePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId || !frameRef.current) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) <= 4) return;
+    drag.moved = true;
+    setIsDraggingFrame(true);
+    const rect = frameRef.current.getBoundingClientRect();
+    const nextX = Math.max(0, Math.min(100, drag.baseX - (dx / Math.max(1, rect.width)) * 100));
+    const nextY = Math.max(0, Math.min(100, drag.baseY - (dy / Math.max(1, rect.height)) * 100));
+    drag.lastX = nextX;
+    drag.lastY = nextY;
+    setDragFocal({ x: nextX, y: nextY });
+  };
+
+  const handleSurfacePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore release errors
+    }
+    dragRef.current = null;
+    setIsDraggingFrame(false);
+    if (drag.moved) {
+      const rx = Math.round(drag.lastX);
+      const ry = Math.round(drag.lastY);
+      if (rx === Math.round(focalX) && ry === Math.round(focalY)) {
+        setDragFocal(null);
+      } else {
+        setDragFocal({ x: rx, y: ry });
+        onReposition?.(rx, ry);
+      }
+    } else if (e.type === 'pointerup') {
+      void togglePlay();
+    }
+  };
 
   const progressPct = Math.max(0, Math.min(100, (currentTime / duration) * 100));
   const isDark = variant === 'dark';
@@ -877,6 +1469,7 @@ export function ReelCanvasPreview({
       />
 
       <div
+        ref={frameRef}
         className={`relative w-full overflow-hidden bg-slate-950 select-none transition-all duration-200 ${frameMaxWidth} ${
           compact ? 'rounded-xl shadow-md ring-1 ring-slate-900/10' : 'rounded-2xl shadow-[0_24px_50px_-12px_rgba(0,0,0,0.65)] ring-1 ring-white/15'
         }`}
@@ -922,7 +1515,12 @@ export function ReelCanvasPreview({
                 sendYouTubeCommand('setVolume', [Math.round(Math.max(0, Math.min(1, volume)) * (effectiveVoiceUrl ? 0.28 : 1) * 100)]);
                 sendYouTubeCommand(isMuted ? 'mute' : 'unMute');
               }}
-              className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 border-0 pointer-events-none ${
+              style={{
+                left: `${effectiveFocalX}%`,
+                top: `${effectiveFocalY}%`,
+                transform: `translate(-${effectiveFocalX}%, -${effectiveFocalY}%)`,
+              }}
+              className={`absolute border-0 pointer-events-none ${
                 fitMode === 'contain_blur'
                   ? 'w-full aspect-video'
                   : aspectMeta.id === '9:16'
@@ -981,7 +1579,7 @@ export function ReelCanvasPreview({
         )}
 
         {/* Live Animated Caption Overlay */}
-        {activeCaption && (
+        {captionsVisible && activeCaption && (
           <div
             className="absolute left-4 right-4 pointer-events-none transition-[top] duration-150"
             style={{ top: `${style.verticalOffset}%`, transform: 'translateY(-50%)' }}
@@ -998,27 +1596,77 @@ export function ReelCanvasPreview({
           </div>
         )}
 
-        {/* Center Play Tap Overlay */}
-        <button
-          type="button"
-          onClick={togglePlay}
-          aria-label={isPlaying ? 'Pause reel preview' : 'Play reel preview'}
-          className="absolute inset-0 flex items-center justify-center group cursor-pointer bg-transparent"
-        >
-          <span
-            className={`w-13 h-13 rounded-full bg-black/55 backdrop-blur-sm ring-1 ring-white/25 text-white flex items-center justify-center transition-all duration-150 group-hover:scale-105 group-hover:bg-blue-600/90 ${
-              isPlaying ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'
+        {/* Drag-to-reposition & Center Play Overlay */}
+        {canDragFrame ? (
+          <div
+            role="button"
+            tabIndex={0}
+            aria-label={isPlaying ? 'Pause reel preview or drag to position video' : 'Play reel preview or drag to position video'}
+            onPointerDown={handleSurfacePointerDown}
+            onPointerMove={handleSurfacePointerMove}
+            onPointerUp={handleSurfacePointerEnd}
+            onPointerCancel={handleSurfacePointerEnd}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                void togglePlay();
+              }
+            }}
+            className={`absolute inset-0 flex items-center justify-center group bg-transparent touch-none outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400 ${
+              isDraggingFrame ? 'cursor-grabbing' : 'cursor-grab'
             }`}
           >
-            {isLoadingVoice ? (
-              <Loader2 className="w-5 h-5 animate-spin" />
-            ) : isPlaying ? (
-              <Pause className="w-5 h-5" />
+            <span
+              className={`pointer-events-none w-13 h-13 rounded-full bg-black/55 backdrop-blur-sm ring-1 ring-white/25 text-white flex items-center justify-center transition-all duration-150 group-hover:scale-105 group-hover:bg-blue-600/90 ${
+                isDraggingFrame
+                  ? 'opacity-0 scale-90'
+                  : isPlaying
+                    ? 'opacity-0 group-hover:opacity-100'
+                    : 'opacity-100'
+              }`}
+            >
+              {isLoadingVoice ? (
+                <Loader2 className="w-5 h-5 animate-spin" />
+              ) : isPlaying ? (
+                <Pause className="w-5 h-5" />
+              ) : (
+                <Play className="w-5 h-5 ml-0.5" />
+              )}
+            </span>
+
+            {isDraggingFrame ? (
+              <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-md bg-black/75 backdrop-blur-sm ring-1 ring-white/20 text-[11px] font-mono tabular-nums text-white whitespace-nowrap">
+                X {Math.round(effectiveFocalX)}% · Y {Math.round(effectiveFocalY)}%
+              </div>
             ) : (
-              <Play className="w-5 h-5 ml-0.5" />
+              <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/55 backdrop-blur-xs text-[10px] font-medium text-white/85 opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">
+                <Move className="w-3 h-3" />
+                Drag to frame
+              </div>
             )}
-          </span>
-        </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={togglePlay}
+            aria-label={isPlaying ? 'Pause reel preview' : 'Play reel preview'}
+            className="absolute inset-0 flex items-center justify-center group cursor-pointer bg-transparent"
+          >
+            <span
+              className={`w-13 h-13 rounded-full bg-black/55 backdrop-blur-sm ring-1 ring-white/25 text-white flex items-center justify-center transition-all duration-150 group-hover:scale-105 group-hover:bg-blue-600/90 ${
+                isPlaying ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'
+              }`}
+            >
+              {isLoadingVoice ? (
+                <Loader2 className="w-5 h-5 animate-spin" />
+              ) : isPlaying ? (
+                <Pause className="w-5 h-5" />
+              ) : (
+                <Play className="w-5 h-5 ml-0.5" />
+              )}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* Transport & Export Controls */}
@@ -1155,57 +1803,125 @@ export function ReelCanvasPreview({
             </span>
           </div>
 
-          {/* Caption Voice Enable / Disable Toggle */}
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <button
-              type="button"
-              onClick={() => void handleToggleCaptionVoice()}
-              aria-pressed={captionVoiceEnabled}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                captionVoiceEnabled
-                  ? isDark
-                    ? 'bg-blue-600/25 text-blue-200 ring-1 ring-blue-400/40 hover:bg-blue-600/35'
-                    : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
-                  : isDark
-                    ? 'bg-white/8 text-slate-300 ring-1 ring-white/12 hover:bg-white/14'
-                    : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              {captionVoiceEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-              {captionVoiceEnabled ? 'Caption voice: On' : 'Caption voice: Off'}
-            </button>
+          {/* Captions & Caption Voice Toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleToggleCaptions}
+                aria-pressed={captionsVisible}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  captionsVisible
+                    ? isDark
+                      ? 'bg-blue-600/25 text-blue-200 ring-1 ring-blue-400/40 hover:bg-blue-600/35'
+                      : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
+                    : isDark
+                      ? 'bg-white/8 text-slate-300 ring-1 ring-white/12 hover:bg-white/14'
+                      : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {captionsVisible ? <Captions className="w-3.5 h-3.5" /> : <CaptionsOff className="w-3.5 h-3.5" />}
+                {captionsVisible ? 'Captions: On' : 'Captions: Off'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleCaptionVoice()}
+                aria-pressed={captionVoiceEnabled}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  captionVoiceEnabled
+                    ? isDark
+                      ? 'bg-blue-600/25 text-blue-200 ring-1 ring-blue-400/40 hover:bg-blue-600/35'
+                      : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
+                    : isDark
+                      ? 'bg-white/8 text-slate-300 ring-1 ring-white/12 hover:bg-white/14'
+                      : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {captionVoiceEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                {captionVoiceEnabled ? 'Caption voice: On' : 'Caption voice: Off'}
+              </button>
+            </div>
             <span className={`text-[11px] truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              {hasSourceAudio
-                ? captionVoiceEnabled
-                  ? 'Original music ducked'
-                  : 'Using original sound'
-                : captionVoiceEnabled
-                  ? 'Reads captions aloud'
-                  : 'Muted narration'}
+              {!captionsVisible
+                ? 'Captions hidden'
+                : hasSourceAudio
+                  ? captionVoiceEnabled
+                    ? 'Original music ducked'
+                    : 'Using original sound'
+                  : captionVoiceEnabled
+                    ? 'Reads captions aloud'
+                    : 'Muted narration'}
             </span>
           </div>
 
           {enableExport && (
-            <div className="flex items-center justify-between pt-1 gap-2">
-              <span className={`text-xs truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                {exportStatus ||
-                  (reel.dubbedLanguage
-                    ? `${aspectMeta.id} · Dubbed (${reel.dubbedLanguage})`
-                    : `${aspectMeta.id} · ${fitMode === 'cover' ? 'Smart crop' : 'Fit + blur'}`)}
-              </span>
-              <button
-                type="button"
-                disabled={isExporting}
-                onClick={handleExportWebM}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isDark
-                    ? 'bg-white/12 text-white hover:bg-white/20 ring-1 ring-white/12'
-                    : 'text-slate-700 bg-white border border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                <Download className="w-3.5 h-3.5" />
-                {isExporting ? 'Exporting...' : `Export ${aspectMeta.id}`}
-              </button>
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={`text-xs truncate ${
+                    justSavedVideo
+                      ? isDark
+                        ? 'text-emerald-300'
+                        : 'text-emerald-700'
+                      : isDark
+                        ? 'text-slate-400'
+                        : 'text-slate-500'
+                  }`}
+                >
+                  {exportStatus ||
+                    (reel.dubbedLanguage
+                      ? `${aspectMeta.id} · Dubbed (${reel.dubbedLanguage})`
+                      : `${aspectMeta.id} · ${fitMode === 'cover' ? 'Smart crop' : 'Fit + blur'}`)}
+                </span>
+                {justSavedVideo && onOpenSavedVideos && (
+                  <button
+                    type="button"
+                    onClick={onOpenSavedVideos}
+                    className={`text-xs font-semibold underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer ${
+                      isDark ? 'text-blue-300 hover:text-blue-200' : 'text-blue-600 hover:text-blue-700'
+                    }`}
+                  >
+                    View saved
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {onSaveVideo && (
+                  <button
+                    type="button"
+                    disabled={isExporting || isSavingVideo}
+                    onClick={() => void handleSaveFinalVideo()}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {isSavingVideo ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : justSavedVideo ? (
+                      <BookmarkCheck className="w-3.5 h-3.5" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    {isSavingVideo ? 'Saving...' : justSavedVideo ? 'Saved' : 'Save video'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isExporting || isSavingVideo}
+                  onClick={() => void handleExportWebM()}
+                  className={`${onSaveVideo ? '' : 'w-full '}inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isDark
+                      ? 'bg-white/12 text-white hover:bg-white/20 ring-1 ring-white/12'
+                      : 'text-slate-700 bg-white border border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {isExporting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  {isExporting ? 'Exporting...' : `Export ${aspectMeta.id}`}
+                </button>
+              </div>
             </div>
           )}
         </div>

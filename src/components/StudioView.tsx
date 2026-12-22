@@ -1,10 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignLeft,
   AlignRight,
   AudioLines,
   BookmarkPlus,
+  Captions,
+  CaptionsOff,
   Check,
   Copy,
   Download,
@@ -13,9 +15,11 @@ import {
   Film,
   Languages,
   Link2,
+  Loader2,
   Maximize2,
   Mic,
   Plus,
+  RotateCcw,
   Scissors,
   Send,
   Sparkles,
@@ -54,6 +58,9 @@ import { renderEnhancedWav } from '../lib/audioMaster';
 import { ReelCanvasPreview } from './ReelCanvasPreview';
 import { ColorPanel } from './ColorPanel';
 import { STUDIO_MEDIA } from '../data/seedData';
+import { readHiddenCaptionIds, setReelCaptionsVisible } from '../lib/captionPrefs';
+import { saveSourceVideoBlob, type SavedVideoRecord } from '../lib/savedVideosStore';
+import { stageAndDownloadBlob } from '../lib/download';
 
 interface StudioViewProps {
   projects: LongVideoProject[];
@@ -73,6 +80,9 @@ interface StudioViewProps {
   ownerId: string;
   onOpenCalendar: () => void;
   onOpenThumbnails: () => void;
+  onSaveVideo?: (record: SavedVideoRecord, blob: Blob) => Promise<void> | void;
+  onOpenSavedVideos?: () => void;
+  onAttachSourceVideo?: (reelId: string, file: File) => Promise<void> | void;
 }
 
 const PRESET_OPTIONS: Array<{ id: CaptionPreset; label: string }> = [
@@ -116,6 +126,9 @@ export function StudioView({
   ownerId,
   onOpenCalendar,
   onOpenThumbnails,
+  onSaveVideo,
+  onOpenSavedVideos,
+  onAttachSourceVideo,
 }: StudioViewProps) {
   const activeReel = useMemo(
     () => reels.find((r) => r.id === activeReelId) ?? reels[0] ?? null,
@@ -126,6 +139,13 @@ export function StudioView({
   const [showSafeZones, setShowSafeZones] = useState(false);
   const [seekSec, setSeekSec] = useState<number | null>(null);
   const [currentPlaySec, setCurrentPlaySec] = useState(0);
+  const [hiddenCaptionIds, setHiddenCaptionIds] = useState<Set<string>>(() => readHiddenCaptionIds());
+  const showActiveCaptions = activeReel ? !hiddenCaptionIds.has(activeReel.id) : true;
+  const handleToggleReelCaptions = (reelId: string, next: boolean) => {
+    const updated = setReelCaptionsVisible(reelId, next);
+    setHiddenCaptionIds(new Set(updated));
+  };
+  const uploadedSourceFileRef = useRef<File | null>(null);
 
   // Source long-video importer state
   const [sourceOpen, setSourceOpen] = useState(reels.length === 0);
@@ -182,6 +202,44 @@ export function StudioView({
   const [aiEditError, setAiEditError] = useState('');
   const [undoSnapshot, setUndoSnapshot] = useState<ReelRecord | null>(null);
 
+  // High-retention AI hook generator state
+  const [hookStyle, setHookStyle] = useState<'mix' | 'curiosity' | 'contrarian' | 'story' | 'value'>('mix');
+  const [hookOptions, setHookOptions] = useState<
+    Array<{ text: string; angle: string; emphasisWord: string; reason: string }>
+  >([]);
+  const [isGeneratingHooks, setIsGeneratingHooks] = useState(false);
+  const [hookError, setHookError] = useState('');
+
+  // AI social post copy & hashtags state
+  const [copyTone, setCopyTone] = useState<'punchy' | 'educational' | 'story' | 'bold'>('punchy');
+  const [socialCopyResult, setSocialCopyResult] = useState<{
+    postCaption: string;
+    hashtags: string[];
+    titleOptions: string[];
+    bestTimeTip: string;
+  } | null>(null);
+  const [isGeneratingCopy, setIsGeneratingCopy] = useState(false);
+  const [socialCopyError, setSocialCopyError] = useState('');
+
+  // AI retention review state
+  const [reelReview, setReelReview] = useState<{
+    overallScore: number;
+    hookScore: number;
+    pacingScore: number;
+    clarityScore: number;
+    ctaScore: number;
+    summary: string;
+    strengths: string[];
+    improvements: Array<{
+      issue: string;
+      fix: string;
+      applyField: '' | 'hook' | 'title' | 'description';
+      suggestedText: string;
+    }>;
+  } | null>(null);
+  const [isReviewingReel, setIsReviewingReel] = useState(false);
+  const [reviewError, setReviewError] = useState('');
+
   // Brand Template creation state
   const [newTemplateName, setNewTemplateName] = useState('');
   const [newTemplateHandle, setNewTemplateHandle] = useState('@cadencestudio');
@@ -203,6 +261,199 @@ export function StudioView({
   const notify = (msg: string) => {
     setSaveMessage(msg);
     window.setTimeout(() => setSaveMessage(''), 2600);
+  };
+
+  useEffect(() => {
+    setHookOptions([]);
+    setHookError('');
+    setSocialCopyResult(null);
+    setSocialCopyError('');
+    setReelReview(null);
+    setReviewError('');
+  }, [activeReel?.id]);
+
+  const handleGenerateSocialCopy = async () => {
+    if (!activeReel || isGeneratingCopy) return;
+    setIsGeneratingCopy(true);
+    setSocialCopyError('');
+    try {
+      const captionsExcerpt = activeReel.captions
+        .map((c) => c.text)
+        .filter(Boolean)
+        .join(' ');
+      const res = await fetch('/api/ai/social-copy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: activeReel.title,
+          hook: activeReel.hook,
+          description: activeReel.description,
+          transcript: captionsExcerpt,
+          platforms: activeReel.platforms,
+          tone: copyTone,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        postCaption?: string;
+        hashtags?: string[];
+        titleOptions?: string[];
+        bestTimeTip?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not generate social copy.');
+      }
+      setSocialCopyResult({
+        postCaption: data.postCaption || '',
+        hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
+        titleOptions: Array.isArray(data.titleOptions) ? data.titleOptions : [],
+        bestTimeTip: data.bestTimeTip || '',
+      });
+    } catch (error) {
+      setSocialCopyError(error instanceof Error ? error.message : 'Could not generate social copy.');
+    } finally {
+      setIsGeneratingCopy(false);
+    }
+  };
+
+  const handleAppendHashtag = (tag: string) => {
+    if (!activeReel) return;
+    const current = activeReel.description || '';
+    if (current.toLowerCase().includes(tag.toLowerCase())) return;
+    const next = current.trim() ? `${current.trim()} ${tag}` : tag;
+    void onUpdateReel({ ...activeReel, description: next.slice(0, 1200) });
+    notify(`Added ${tag}`);
+  };
+
+  const handleReviewReel = async () => {
+    if (!activeReel || isReviewingReel) return;
+    setIsReviewingReel(true);
+    setReviewError('');
+    try {
+      const res = await fetch('/api/ai/review-reel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: activeReel.title,
+          hook: activeReel.hook,
+          description: activeReel.description,
+          durationSec: activeReel.durationSec,
+          platforms: activeReel.platforms,
+          captions: activeReel.captions.map((c) => ({
+            text: c.text,
+            startSec: c.startSec,
+            endSec: c.endSec,
+          })),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        overallScore?: number;
+        hookScore?: number;
+        pacingScore?: number;
+        clarityScore?: number;
+        ctaScore?: number;
+        summary?: string;
+        strengths?: string[];
+        improvements?: Array<{
+          issue: string;
+          fix: string;
+          applyField: '' | 'hook' | 'title' | 'description';
+          suggestedText: string;
+        }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not review this reel.');
+      }
+      setReelReview({
+        overallScore: Number(data.overallScore || 0),
+        hookScore: Number(data.hookScore || 0),
+        pacingScore: Number(data.pacingScore || 0),
+        clarityScore: Number(data.clarityScore || 0),
+        ctaScore: Number(data.ctaScore || 0),
+        summary: data.summary || '',
+        strengths: Array.isArray(data.strengths) ? data.strengths : [],
+        improvements: Array.isArray(data.improvements) ? data.improvements : [],
+      });
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : 'Could not review this reel.');
+    } finally {
+      setIsReviewingReel(false);
+    }
+  };
+
+  const handleGenerateHooks = async () => {
+    if (!activeReel || isGeneratingHooks) return;
+    setIsGeneratingHooks(true);
+    setHookError('');
+    try {
+      const captionsExcerpt = activeReel.captions
+        .map((c) => c.text)
+        .filter(Boolean)
+        .join(' ');
+      const res = await fetch('/api/ai/generate-hooks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: activeReel.title,
+          currentHook: activeReel.hook,
+          description: activeReel.description,
+          transcript: captionsExcerpt,
+          platforms: activeReel.platforms,
+          style: hookStyle,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        hooks?: Array<{ text: string; angle: string; emphasisWord: string; reason: string }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not generate hook options.');
+      }
+      setHookOptions(Array.isArray(data.hooks) ? data.hooks : []);
+    } catch (error) {
+      setHookError(error instanceof Error ? error.message : 'Could not generate hook options.');
+    } finally {
+      setIsGeneratingHooks(false);
+    }
+  };
+
+  const handleApplyHook = (
+    option: { text: string; emphasisWord: string },
+    applyToOpeningCaption: boolean
+  ) => {
+    if (!activeReel) return;
+    const nextHook = option.text.trim().slice(0, 240);
+    let nextCaptions = activeReel.captions;
+    if (applyToOpeningCaption) {
+      if (activeReel.captions.length > 0) {
+        nextCaptions = activeReel.captions.map((seg, idx) =>
+          idx === 0
+            ? {
+                ...seg,
+                text: nextHook,
+                emphasisWord: option.emphasisWord || seg.emphasisWord,
+              }
+            : seg
+        );
+      } else {
+        nextCaptions = [
+          {
+            startSec: 0,
+            endSec: Math.min(4, activeReel.durationSec || 4),
+            text: nextHook,
+            emphasisWord: option.emphasisWord || '',
+          },
+        ];
+      }
+      setSeekSec(0.05);
+    }
+    void onUpdateReel({
+      ...activeReel,
+      hook: nextHook,
+      captions: nextCaptions,
+    });
+    notify(applyToOpeningCaption ? 'Applied hook to reel & opening caption' : 'Updated opening hook');
   };
 
   const toggleSelectReel = (id: string) => {
@@ -378,7 +629,7 @@ export function StudioView({
                 accentColor: '#3B82F6',
                 animation: 'pop',
                 aspectRatio: '9:16',
-                fitMode: 'cover',
+                fitMode: 'contain_blur',
                 focalX: 50,
                 focalY: 45,
                 brandWatermark: '',
@@ -398,6 +649,14 @@ export function StudioView({
       });
 
       setEngagementInsights((prev) => ({ ...prev, ...newInsights }));
+      if (effectiveVideoUrl && uploadedSourceFileRef.current) {
+        void saveSourceVideoBlob(
+          projectId,
+          ownerId,
+          uploadedSourceFileRef.current.name,
+          uploadedSourceFileRef.current
+        ).catch((err) => console.warn('Could not persist uploaded source video:', err));
+      }
       await onCreateGeneratedBatch(project, generatedReels);
       setSourceOpen(false);
       notify(
@@ -418,6 +677,7 @@ export function StudioView({
   const handleVideoUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    uploadedSourceFileRef.current = file;
     setStudioError('');
     setStudioNotice('');
     setYoutubeMeta(null);
@@ -744,7 +1004,7 @@ export function StudioView({
               alignment: 'center' as CaptionAlignment,
               textColor: '#FFFFFF',
               accentColor: '#2563EB',
-              fitMode: 'cover' as VideoFitMode,
+              fitMode: 'contain_blur' as VideoFitMode,
               focalX: 50,
               focalY: 45,
               brandWatermark: '',
@@ -1016,13 +1276,9 @@ export function StudioView({
         activeReel.localVideoUrl,
         activeReel.captionStyle.audioPreset || 'studio_voice'
       );
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${activeReel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'audio'}-mastered.wav`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setAudioStatus('Downloaded studio-mastered WAV.');
+      const filename = `${activeReel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'audio'}-mastered.wav`;
+      await stageAndDownloadBlob(blob, filename);
+      setAudioStatus('Mastered WAV ready to save.');
     } catch (error) {
       setAudioStatus(error instanceof Error ? error.message : 'Audio export failed.');
     } finally {
@@ -1030,16 +1286,12 @@ export function StudioView({
     }
   };
 
-  const handleDownloadSrt = () => {
+  const handleDownloadSrt = async () => {
     if (!activeReel) return;
     const blob = new Blob([buildSrtContent(activeReel)], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeReel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'captions'}.srt`;
-    a.click();
-    URL.revokeObjectURL(url);
-    notify('Downloaded .srt captions');
+    const filename = `${activeReel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'captions'}.srt`;
+    await stageAndDownloadBlob(blob, filename);
+    notify('Captions .srt ready to save');
   };
 
   const togglePlatform = (platform: SocialPlatform) => {
@@ -1856,6 +2108,13 @@ export function StudioView({
               onTimeUpdate={setCurrentPlaySec}
               externalSeekSec={seekSec}
               enableExport
+              showCaptions={showActiveCaptions}
+              onToggleCaptions={(next) => handleToggleReelCaptions(activeReel.id, next)}
+              onReposition={(focalX, focalY) => handleStyleChange({ focalX, focalY })}
+              ownerId={ownerId}
+              onSaveVideo={onSaveVideo}
+              onOpenSavedVideos={onOpenSavedVideos}
+              onAttachSourceVideo={onAttachSourceVideo}
             />
 
             {engagementInsights[activeReel.id] && (
@@ -2184,7 +2443,7 @@ export function StudioView({
                           type="button"
                           onClick={() => handleStyleChange({ fitMode: m.id })}
                           className={`py-2 text-xs font-medium rounded-md cursor-pointer ${
-                            (activeReel.captionStyle.fitMode || 'cover') === m.id
+                            (activeReel.captionStyle.fitMode || 'contain_blur') === m.id
                               ? 'bg-white text-slate-900 shadow-xs'
                               : 'text-slate-600'
                           }`}
@@ -2223,6 +2482,23 @@ export function StudioView({
                           className="w-full accent-blue-600"
                         />
                       </label>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-slate-500">
+                        Drag directly on the preview to position the video.
+                      </span>
+                      {((activeReel.captionStyle.focalX ?? 50) !== 50 ||
+                        (activeReel.captionStyle.focalY ?? 45) !== 45) && (
+                        <button
+                          type="button"
+                          onClick={() => handleStyleChange({ focalX: 50, focalY: 45 })}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap cursor-pointer shrink-0"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Center frame
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -2326,19 +2602,285 @@ export function StudioView({
 
               {/* TAB 3: Transcript / Caption Lines */}
               {rightTab === 'captions' && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
+                <div className="space-y-4">
+                  {/* AI High-Retention Hook Generator */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="block text-xs font-semibold text-slate-900">
+                          Opening hook ideas
+                        </span>
+                        <span className="block text-[11px] text-slate-500">
+                          Stop-scroll lines for the first 3 seconds
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isGeneratingHooks}
+                        onClick={() => void handleGenerateHooks()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      >
+                        {isGeneratingHooks ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        {isGeneratingHooks ? 'Generating...' : hookOptions.length > 0 ? 'Regenerate' : 'Generate hooks'}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'mix', label: 'Mix' },
+                          { id: 'curiosity', label: 'Curiosity' },
+                          { id: 'contrarian', label: 'Contrarian' },
+                          { id: 'story', label: 'Story' },
+                          { id: 'value', label: 'Direct value' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setHookStyle(opt.id)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                            hookStyle === opt.id
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-white border border-slate-200 text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <label className="block">
+                      <span className="text-[11px] font-medium text-slate-600">Active opening hook</span>
+                      <input
+                        type="text"
+                        value={activeReel.hook}
+                        onChange={(e) =>
+                          void onUpdateReel({ ...activeReel, hook: e.target.value.slice(0, 240) })
+                        }
+                        placeholder="First line viewers read or hear..."
+                        className="mt-1 w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900"
+                      />
+                    </label>
+
+                    {hookError && (
+                      <p className="text-xs font-medium text-red-600">{hookError}</p>
+                    )}
+
+                    {hookOptions.length > 0 && (
+                      <div className="space-y-2 pt-1">
+                        {hookOptions.map((opt, idx) => {
+                          const isCurrent =
+                            activeReel.hook.trim().toLowerCase() === opt.text.trim().toLowerCase();
+                          return (
+                            <div
+                              key={`${opt.angle}-${idx}`}
+                              className={`rounded-lg border p-2.5 space-y-1.5 transition-colors ${
+                                isCurrent
+                                  ? 'border-blue-400 bg-blue-50/40'
+                                  : 'border-slate-200 bg-white'
+                              }`}
+                            >
+                              <p className="text-xs font-semibold text-slate-900 leading-snug">
+                                {opt.text}
+                              </p>
+                              <p className="text-[11px] text-slate-500 leading-snug">
+                                <span className="font-semibold text-slate-700">{opt.angle}</span>
+                                {opt.reason ? ` · ${opt.reason}` : ''}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleApplyHook(opt, false)}
+                                  className="px-2.5 py-1 text-[11px] font-semibold rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer transition-colors"
+                                >
+                                  {isCurrent ? 'Selected hook' : 'Use hook'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleApplyHook(opt, true)}
+                                  className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 cursor-pointer transition-colors"
+                                >
+                                  Apply to 1st caption
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* AI Retention Review Scorecard */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                          AI retention review
+                        </h3>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Score hook strength, pacing, clarity, and CTA with one-click fixes.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isReviewingReel}
+                        onClick={() => void handleReviewReel()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 shrink-0"
+                      >
+                        {isReviewingReel ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        {isReviewingReel ? 'Scoring...' : reelReview ? 'Re-score' : 'Score reel'}
+                      </button>
+                    </div>
+
+                    {reviewError && (
+                      <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                        {reviewError}
+                      </p>
+                    )}
+
+                    {reelReview && (
+                      <div className="space-y-3 pt-2 border-t border-slate-200/80">
+                        <div className="flex items-center gap-3">
+                          <div className="w-12 h-12 rounded-xl bg-white border border-slate-200 flex flex-col items-center justify-center shrink-0">
+                            <span
+                              className={`text-base font-bold font-mono tabular-nums leading-none ${
+                                reelReview.overallScore >= 80
+                                  ? 'text-emerald-600'
+                                  : reelReview.overallScore >= 60
+                                    ? 'text-blue-600'
+                                    : 'text-amber-600'
+                              }`}
+                            >
+                              {reelReview.overallScore}
+                            </span>
+                            <span className="text-[9px] font-semibold text-slate-400 uppercase mt-0.5">
+                              Score
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-700 leading-snug">{reelReview.summary}</p>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          {(
+                            [
+                              ['Hook', reelReview.hookScore],
+                              ['Pacing', reelReview.pacingScore],
+                              ['Clarity', reelReview.clarityScore],
+                              ['CTA', reelReview.ctaScore],
+                            ] as const
+                          ).map(([label, val]) => (
+                            <div key={label} className="bg-white border border-slate-200/80 rounded-lg px-2.5 py-1.5">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-slate-500 font-medium">{label}</span>
+                                <span className="font-mono tabular-nums font-semibold text-slate-800">{val}</span>
+                              </div>
+                              <div className="h-1 bg-slate-100 rounded-full mt-1 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    val >= 80 ? 'bg-emerald-500' : val >= 60 ? 'bg-blue-500' : 'bg-amber-500'
+                                  }`}
+                                  style={{ width: `${val}%` }}
+                                />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {reelReview.strengths.length > 0 && (
+                          <div className="space-y-1">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
+                              Strengths
+                            </span>
+                            {reelReview.strengths.map((s, idx) => (
+                              <p key={idx} className="text-[11px] text-slate-600 leading-snug">
+                                • {s}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+
+                        {reelReview.improvements.length > 0 && (
+                          <div className="space-y-2">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                              Suggested fixes
+                            </span>
+                            {reelReview.improvements.map((imp, idx) => (
+                              <div
+                                key={idx}
+                                className="rounded-lg bg-white border border-slate-200 p-2.5 space-y-1.5"
+                              >
+                                <p className="text-[11px] font-semibold text-slate-900">{imp.issue}</p>
+                                <p className="text-[11px] text-slate-600 leading-snug">{imp.fix}</p>
+                                {imp.applyField && imp.suggestedText && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (!activeReel) return;
+                                      if (imp.applyField === 'hook') {
+                                        void onUpdateReel({ ...activeReel, hook: imp.suggestedText.slice(0, 240) });
+                                        notify('Applied AI hook fix');
+                                      } else if (imp.applyField === 'title') {
+                                        void onUpdateReel({ ...activeReel, title: imp.suggestedText.slice(0, 140) });
+                                        notify('Applied AI title fix');
+                                      } else if (imp.applyField === 'description') {
+                                        void onUpdateReel({ ...activeReel, description: imp.suggestedText.slice(0, 1200) });
+                                        notify('Applied AI caption fix');
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 cursor-pointer transition-colors"
+                                  >
+                                    Apply to {imp.applyField}
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-800">
                       Timed captions ({activeReel.captions.length})
                     </span>
-                    <button
-                      type="button"
-                      onClick={handleAddCaptionLine}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Add line
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleReelCaptions(activeReel.id, !showActiveCaptions)}
+                        aria-pressed={showActiveCaptions}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          showActiveCaptions
+                            ? 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
+                            : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {showActiveCaptions ? (
+                          <Captions className="w-3.5 h-3.5" />
+                        ) : (
+                          <CaptionsOff className="w-3.5 h-3.5" />
+                        )}
+                        {showActiveCaptions ? 'Captions: On' : 'Captions: Off'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAddCaptionLine}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Add line
+                      </button>
+                    </div>
                   </div>
 
                   <div className="space-y-2.5">
@@ -2562,14 +3104,25 @@ export function StudioView({
                     {activeReel.dubbedAudioUrl && (
                       <div className="pt-2 space-y-2">
                         <audio src={activeReel.dubbedAudioUrl} controls className="w-full h-9" />
-                        <a
-                          href={activeReel.dubbedAudioUrl}
-                          download={`${activeReel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}-dubbed.wav`}
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-700"
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!activeReel.dubbedAudioUrl) return;
+                            try {
+                              const res = await fetch(activeReel.dubbedAudioUrl);
+                              const wavBlob = await res.blob();
+                              const name = `${activeReel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}-dubbed.wav`;
+                              await stageAndDownloadBlob(wavBlob, name);
+                              notify('Dubbed WAV ready to save');
+                            } catch {
+                              notify('Could not prepare dubbed WAV for download.');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
                           Download dubbed WAV
-                        </a>
+                        </button>
                       </div>
                     )}
                   </div>
@@ -2590,6 +3143,172 @@ export function StudioView({
                       className="mt-1 w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900"
                     />
                   </label>
+
+                  <label className="block">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-600">Opening hook</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRightTab('captions');
+                          void handleGenerateHooks();
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        Generate AI hooks
+                      </button>
+                    </span>
+                    <input
+                      type="text"
+                      value={activeReel.hook}
+                      onChange={(e) =>
+                        void onUpdateReel({ ...activeReel, hook: e.target.value.slice(0, 240) })
+                      }
+                      className="mt-1 w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900"
+                    />
+                  </label>
+
+                  {/* AI Social Post Copy & Hashtags */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                          AI post copy &amp; hashtags
+                        </h3>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Generate platform-ready caption, title ideas, and niche hashtags.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isGeneratingCopy}
+                        onClick={() => void handleGenerateSocialCopy()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 shrink-0"
+                      >
+                        {isGeneratingCopy ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        {isGeneratingCopy ? 'Writing...' : socialCopyResult ? 'Rewrite' : 'Write copy'}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { id: 'punchy', label: 'Punchy' },
+                          { id: 'educational', label: 'Educational' },
+                          { id: 'story', label: 'Story' },
+                          { id: 'bold', label: 'Bold' },
+                        ] as const
+                      ).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setCopyTone(t.id)}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-colors ${
+                            copyTone === t.id
+                              ? 'border-blue-600 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-white text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {socialCopyError && (
+                      <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                        {socialCopyError}
+                      </p>
+                    )}
+
+                    {socialCopyResult && (
+                      <div className="space-y-2.5 pt-2 border-t border-slate-200/80">
+                        <div className="rounded-lg bg-white border border-slate-200 p-2.5 space-y-2">
+                          <p className="text-xs text-slate-800 leading-relaxed whitespace-pre-line">
+                            {socialCopyResult.postCaption}
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void onUpdateReel({
+                                  ...activeReel,
+                                  description: socialCopyResult.postCaption.slice(0, 1200),
+                                });
+                                notify('Applied AI post caption');
+                              }}
+                              className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 cursor-pointer"
+                            >
+                              Use caption
+                            </button>
+                            {socialCopyResult.hashtags.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const combined = `${socialCopyResult.postCaption}\n\n${socialCopyResult.hashtags.join(' ')}`;
+                                  void onUpdateReel({
+                                    ...activeReel,
+                                    description: combined.slice(0, 1200),
+                                  });
+                                  notify('Applied caption + hashtags');
+                                }}
+                                className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                Use with hashtags
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {socialCopyResult.hashtags.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {socialCopyResult.hashtags.map((tag) => (
+                              <button
+                                key={tag}
+                                type="button"
+                                onClick={() => handleAppendHashtag(tag)}
+                                className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-white border border-slate-200 text-slate-700 hover:border-blue-400 hover:text-blue-700 cursor-pointer"
+                              >
+                                + {tag}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {socialCopyResult.titleOptions.length > 0 && (
+                          <div className="space-y-1">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                              Title ideas
+                            </span>
+                            {socialCopyResult.titleOptions.map((opt) => (
+                              <button
+                                key={opt}
+                                type="button"
+                                onClick={() => {
+                                  void onUpdateReel({ ...activeReel, title: opt.slice(0, 140) });
+                                  notify('Updated reel title');
+                                }}
+                                className="w-full text-left px-2.5 py-1.5 text-[11px] font-medium rounded-md bg-white border border-slate-200 text-slate-800 hover:border-blue-400 hover:text-blue-700 cursor-pointer"
+                              >
+                                {opt}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {socialCopyResult.bestTimeTip && (
+                          <p className="text-[11px] text-slate-500 italic">
+                            {socialCopyResult.bestTimeTip}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   <label className="block">
                     <span className="text-xs font-medium text-slate-600">Social post caption</span>

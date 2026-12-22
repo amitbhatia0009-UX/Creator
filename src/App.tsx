@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  Bookmark,
   Calendar,
   CheckSquare,
   Film,
@@ -43,13 +44,29 @@ import type {
   ReelRecord,
   SocialPlatform,
 } from './types';
+import {
+  deleteSavedVideo,
+  listSavedVideos,
+  listSourceVideoBlobs,
+  saveSourceVideoBlob,
+  saveVideoToLibrary,
+  setSavedVideoKept,
+  type SavedVideoRecord,
+} from './lib/savedVideosStore';
+import {
+  clearYouTubeAccessToken,
+  connectYouTubeChannel,
+  type YouTubeChannelInfo,
+} from './lib/youtubeAuth';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { StudioView } from './components/StudioView';
+import { SavedVideosView } from './components/SavedVideosView';
 import { CalendarView } from './components/CalendarView';
 import { ApprovalsView } from './components/ApprovalsView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ThumbnailStudioView } from './components/ThumbnailStudioView';
 import { PlatformsView } from './components/PlatformsView';
+import { DownloadTray } from './components/DownloadTray';
 
 const NAV_ITEMS: Array<{
   id: AppView;
@@ -57,6 +74,7 @@ const NAV_ITEMS: Array<{
   Icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'studio', label: 'Studio', Icon: Film },
+  { id: 'saved', label: 'Saved videos', Icon: Bookmark },
   { id: 'calendar', label: 'Calendar', Icon: Calendar },
   { id: 'approvals', label: 'Approvals', Icon: CheckSquare },
   { id: 'thumbnails', label: 'Thumbnails', Icon: ImageIcon },
@@ -66,6 +84,7 @@ const NAV_ITEMS: Array<{
 
 const VIEW_TITLES: Record<AppView, string> = {
   studio: 'Studio',
+  saved: 'Saved videos',
   calendar: 'Calendar',
   approvals: 'Approvals',
   thumbnails: 'Thumbnails',
@@ -108,8 +127,14 @@ function WorkspaceApp() {
   const [brandTemplates, setBrandTemplates] = useState<BrandTemplate[]>([]);
   const [platforms, setPlatforms] = useState<PlatformConnection[]>(() => createDefaultPlatforms('preview'));
   const [activeReelId, setActiveReelId] = useState<string>('reel_clarity_review');
+  const [savedVideos, setSavedVideos] = useState<SavedVideoRecord[]>([]);
+  const [loadingSavedVideos, setLoadingSavedVideos] = useState(false);
+  const [youtubeChannel, setYoutubeChannel] = useState<YouTubeChannelInfo | null>(null);
+  const [youtubeConnecting, setYoutubeConnecting] = useState(false);
+  const [youtubeError, setYoutubeError] = useState('');
 
   const contentSaveTimers = useRef<Map<string, number>>(new Map());
+  const currentOwnerId = user?.uid || 'preview';
 
   const activeMonthKey = useMemo(() => {
     const y = activeMonthDate.getFullYear();
@@ -120,6 +145,10 @@ function WorkspaceApp() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
+      if (!nextUser) {
+        clearYouTubeAccessToken();
+        setYoutubeChannel(null);
+      }
       setAuthReady(true);
     });
     return unsubscribe;
@@ -142,13 +171,26 @@ function WorkspaceApp() {
     (async () => {
       try {
         await ensureUserProfile(user);
-        const [loaded, loadedTemplates] = await Promise.all([
+        const [loaded, loadedTemplates, sourceBlobs] = await Promise.all([
           loadUserWorkspace(user.uid),
           loadBrandTemplates(user.uid),
+          listSourceVideoBlobs(user.uid).catch(() => ({} as Record<string, { blob: Blob; fileName: string }>)),
         ]);
         if (cancelled) return;
-        setProjects(loaded.projects);
-        setReels(loaded.reels);
+        const sourceUrls: Record<string, string> = {};
+        for (const [projId, entry] of Object.entries(sourceBlobs)) {
+          sourceUrls[projId] = URL.createObjectURL(entry.blob);
+        }
+        setProjects(
+          loaded.projects.map((p) =>
+            sourceUrls[p.id] ? { ...p, localVideoUrl: sourceUrls[p.id] } : p
+          )
+        );
+        setReels(
+          loaded.reels.map((r) =>
+            sourceUrls[r.projectId] ? { ...r, localVideoUrl: sourceUrls[r.projectId] } : r
+          )
+        );
         setBrandTemplates(loadedTemplates);
         setPlatforms(
           loaded.platforms.length > 0 ? loaded.platforms : createDefaultPlatforms(user.uid)
@@ -170,6 +212,25 @@ function WorkspaceApp() {
   }, [authReady, user]);
 
   useEffect(() => {
+    let cancelled = false;
+    setLoadingSavedVideos(true);
+    void listSavedVideos(currentOwnerId)
+      .then((rows) => {
+        if (!cancelled) setSavedVideos(rows);
+      })
+      .catch((err) => {
+        console.warn('Could not load saved videos:', err);
+        if (!cancelled) setSavedVideos([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSavedVideos(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentOwnerId]);
+
+  useEffect(() => {
     const timers = contentSaveTimers.current;
     return () => {
       timers.forEach((id) => window.clearTimeout(id));
@@ -188,7 +249,59 @@ function WorkspaceApp() {
 
   const handleSignOut = async () => {
     setAuthError('');
+    clearYouTubeAccessToken();
+    setYoutubeChannel(null);
+    setYoutubeError('');
     await signOut(auth);
+  };
+
+  const handleConnectYouTube = async () => {
+    setYoutubeConnecting(true);
+    setYoutubeError('');
+    try {
+      const { user: connectedUser, channel } = await connectYouTubeChannel();
+      setYoutubeChannel(channel);
+      const ytHandle = channel.customUrl || channel.title;
+      setPlatforms((prev) =>
+        prev.map((p) =>
+          p.platform === 'youtube' ? { ...p, connected: true, handle: ytHandle } : p
+        )
+      );
+      const existingYt = platforms.find((p) => p.platform === 'youtube');
+      const nextYtConn: PlatformConnection = {
+        id: existingYt?.id || 'youtube',
+        ownerId: connectedUser.uid,
+        platform: 'youtube',
+        handle: ytHandle,
+        connected: true,
+        requireApproval: existingYt?.requireApproval ?? true,
+        defaultHashtags: existingYt?.defaultHashtags || '#Shorts #Reels',
+      };
+      await persistPlatformConnection(connectedUser.uid, nextYtConn).catch(() => {
+        // Channel stays connected in-session even if Firestore profile sync lags
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Could not connect YouTube channel.';
+      setYoutubeError(msg);
+    } finally {
+      setYoutubeConnecting(false);
+    }
+  };
+
+  const handleDisconnectYouTube = async () => {
+    clearYouTubeAccessToken();
+    setYoutubeChannel(null);
+    setYoutubeError('');
+    const existingYt = platforms.find((p) => p.platform === 'youtube');
+    if (existingYt) {
+      const nextYtConn: PlatformConnection = { ...existingYt, connected: false };
+      setPlatforms((prev) => prev.map((p) => (p.platform === 'youtube' ? nextYtConn : p)));
+      if (user) {
+        await persistPlatformConnection(user.uid, nextYtConn).catch(() => {
+          // ignore disconnect sync error
+        });
+      }
+    }
   };
 
   const handleLoadSampleToCloud = async () => {
@@ -418,10 +531,43 @@ function WorkspaceApp() {
     }
   };
 
+  const handleSaveFinalVideo = async (record: SavedVideoRecord, blob: Blob) => {
+    await saveVideoToLibrary(record, blob);
+    setSavedVideos((prev) => [record, ...prev.filter((v) => v.id !== record.id)]);
+  };
+
+  const handleToggleKeepSavedVideo = async (id: string, kept: boolean) => {
+    const updated = await setSavedVideoKept(id, kept);
+    if (updated) {
+      setSavedVideos((prev) => prev.map((v) => (v.id === id ? updated : v)));
+    }
+  };
+
+  const handleDeleteSavedVideo = async (id: string) => {
+    await deleteSavedVideo(id);
+    setSavedVideos((prev) => prev.filter((v) => v.id !== id));
+  };
+
+  const handleAttachSourceVideo = async (reelId: string, file: File) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target) return;
+    const objectUrl = URL.createObjectURL(file);
+    await saveSourceVideoBlob(target.projectId, currentOwnerId, file.name, file).catch((err) => {
+      console.warn('Could not persist attached source video:', err);
+    });
+    setProjects((prev) =>
+      prev.map((p) => (p.id === target.projectId ? { ...p, localVideoUrl: objectUrl } : p))
+    );
+    setReels((prev) =>
+      prev.map((r) => (r.projectId === target.projectId || r.id === reelId ? { ...r, localVideoUrl: objectUrl } : r))
+    );
+  };
+
   const pendingCount = useMemo(
     () => reels.filter((r) => r.status === 'pending_approval').length,
     [reels]
   );
+  const savedCount = savedVideos.length;
 
   const renderSidebarContent = (collapsed: boolean) => (
     <div className="flex flex-col h-full bg-[#0D111A] text-slate-300">
@@ -512,9 +658,23 @@ function WorkspaceApp() {
                   {pendingCount}
                 </span>
               )}
+              {!collapsed && id === 'saved' && savedCount > 0 && (
+                <span
+                  className={`text-xs font-mono tabular-nums ${
+                    active ? 'text-blue-300 font-semibold' : 'text-slate-400 font-medium'
+                  }`}
+                >
+                  {savedCount}
+                </span>
+              )}
               {collapsed && id === 'approvals' && pendingCount > 0 && (
                 <span className="absolute top-1.5 right-2 text-[9px] font-mono font-bold text-amber-400 leading-none">
                   {pendingCount}
+                </span>
+              )}
+              {collapsed && id === 'saved' && savedCount > 0 && (
+                <span className="absolute top-1.5 right-2 text-[9px] font-mono font-bold text-blue-300 leading-none">
+                  {savedCount}
                 </span>
               )}
             </button>
@@ -745,6 +905,22 @@ function WorkspaceApp() {
                   onDeleteReels={handleDeleteReels}
                   onOpenCalendar={() => setActiveView('calendar')}
                   onOpenThumbnails={() => setActiveView('thumbnails')}
+                  onSaveVideo={handleSaveFinalVideo}
+                  onOpenSavedVideos={() => setActiveView('saved')}
+                  onAttachSourceVideo={handleAttachSourceVideo}
+                />
+              ) : activeView === 'saved' ? (
+                <SavedVideosView
+                  videos={savedVideos}
+                  reels={reels}
+                  isLoading={loadingSavedVideos}
+                  youtubeChannel={youtubeChannel}
+                  youtubeConnecting={youtubeConnecting}
+                  onConnectYouTube={handleConnectYouTube}
+                  onOpenPlatforms={() => setActiveView('platforms')}
+                  onToggleKeep={handleToggleKeepSavedVideo}
+                  onDelete={handleDeleteSavedVideo}
+                  onOpenStudio={() => setActiveView('studio')}
                 />
               ) : activeView === 'calendar' ? (
                 <CalendarView
@@ -789,12 +965,18 @@ function WorkspaceApp() {
                 <PlatformsView
                   platforms={platforms}
                   onUpdatePlatform={handleUpdatePlatform}
+                  youtubeChannel={youtubeChannel}
+                  youtubeConnecting={youtubeConnecting}
+                  youtubeError={youtubeError}
+                  onConnectYouTube={handleConnectYouTube}
+                  onDisconnectYouTube={handleDisconnectYouTube}
                 />
               )}
             </div>
           )}
         </main>
       </div>
+      <DownloadTray />
     </div>
   );
 }

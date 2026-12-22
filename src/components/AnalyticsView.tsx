@@ -12,7 +12,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowUpDown } from 'lucide-react';
+import { AlertCircle, ArrowUpDown, Lightbulb, Loader2, Sparkles, TrendingUp } from 'lucide-react';
 import {
   PLATFORM_META,
   type ReelRecord,
@@ -27,9 +27,24 @@ interface AnalyticsViewProps {
 
 type SortKey = 'views' | 'likes' | 'shares' | 'watchRate';
 
+interface AnalyticsInsights {
+  headline: string;
+  topPatterns: string[];
+  dropOffDiagnosis: string;
+  nextReelIdeas: Array<{
+    title: string;
+    hook: string;
+    format: string;
+    whyItFits: string;
+  }>;
+}
+
 export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
   const [platformFilter, setPlatformFilter] = useState<'all' | SocialPlatform>('all');
   const [sortKey, setSortKey] = useState<SortKey>('views');
+  const [insights, setInsights] = useState<AnalyticsInsights | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [insightsError, setInsightsError] = useState('');
 
   const publishedReels = useMemo(() => {
     return reels.filter((r) => {
@@ -99,6 +114,46 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
   const sortedTable = useMemo(() => {
     return [...publishedReels].sort((a, b) => b[sortKey] - a[sortKey]);
   }, [publishedReels, sortKey]);
+
+  const handleAnalyzePerformance = async () => {
+    if (publishedReels.length === 0 || isAnalyzing) return;
+    setIsAnalyzing(true);
+    setInsightsError('');
+    try {
+      const res = await fetch('/api/ai/analytics-insights', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platformFilter,
+          reels: publishedReels.map((r) => ({
+            title: r.title,
+            hook: r.hook,
+            durationSec: r.durationSec,
+            platforms: r.platforms,
+            views: r.views,
+            likes: r.likes,
+            comments: r.comments,
+            shares: r.shares,
+            watchRate: r.watchRate,
+          })),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<AnalyticsInsights> & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not analyze reel performance.');
+      }
+      setInsights({
+        headline: data.headline || '',
+        topPatterns: Array.isArray(data.topPatterns) ? data.topPatterns : [],
+        dropOffDiagnosis: data.dropOffDiagnosis || '',
+        nextReelIdeas: Array.isArray(data.nextReelIdeas) ? data.nextReelIdeas : [],
+      });
+    } catch (error) {
+      setInsightsError(error instanceof Error ? error.message : 'Could not analyze reel performance.');
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -175,6 +230,105 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
         </div>
       ) : (
         <>
+          {/* AI Performance Insights Card */}
+          <section className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-blue-600" />
+                  AI performance insights
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Get data-backed patterns, retention advice, and next reel ideas from your published metrics.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={() => void handleAnalyzePerformance()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+              >
+                {isAnalyzing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                {isAnalyzing ? 'Analyzing...' : insights ? 'Refresh insights' : 'Analyze performance'}
+              </button>
+            </div>
+
+            {insightsError && (
+              <div className="flex items-start gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{insightsError}</span>
+              </div>
+            )}
+
+            {insights && (
+              <div className="space-y-4 pt-2 border-t border-slate-100">
+                {insights.headline && (
+                  <p className="text-sm font-semibold text-slate-900 leading-snug">
+                    {insights.headline}
+                  </p>
+                )}
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4 space-y-2">
+                    <h3 className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                      <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
+                      What&apos;s working
+                    </h3>
+                    <ul className="space-y-1.5">
+                      {insights.topPatterns.map((pattern, idx) => (
+                        <li key={idx} className="text-xs text-slate-600 leading-relaxed flex gap-2">
+                          <span className="text-emerald-600 font-bold shrink-0">•</span>
+                          <span>{pattern}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div className="rounded-xl bg-blue-50/50 border border-blue-100 p-4 space-y-2">
+                    <h3 className="text-xs font-semibold text-blue-900">Retention takeaway</h3>
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      {insights.dropOffDiagnosis}
+                    </p>
+                  </div>
+                </div>
+
+                {insights.nextReelIdeas.length > 0 && (
+                  <div className="space-y-2.5">
+                    <h3 className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                      <Lightbulb className="w-3.5 h-3.5 text-amber-500" />
+                      Next reel ideas
+                    </h3>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      {insights.nextReelIdeas.map((idea, idx) => (
+                        <div
+                          key={idx}
+                          className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-xs font-semibold text-slate-900 leading-snug">
+                              {idea.title}
+                            </p>
+                            {idea.format && (
+                              <span className="text-[10px] font-semibold uppercase tracking-wide text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded shrink-0">
+                                {idea.format}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-700 italic">&ldquo;{idea.hook}&rdquo;</p>
+                          <p className="text-[11px] text-slate-500 leading-snug">{idea.whyItFits}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
           {/* Charts Row */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
             <section className="xl:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
