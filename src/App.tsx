@@ -1,0 +1,680 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  Calendar,
+  CheckSquare,
+  Film,
+  Image as ImageIcon,
+  LogIn,
+  LogOut,
+  Menu,
+  Share2,
+  X,
+} from 'lucide-react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { auth, googleProvider } from './lib/firebase';
+import {
+  ensureUserProfile,
+  loadBrandTemplates,
+  loadUserWorkspace,
+  persistPlatformConnection,
+  persistReelContent,
+  persistReelSchedule,
+  persistReelStatusAction,
+  removeBrandTemplate,
+  removeReel,
+  removeReelsBatch,
+  saveBrandTemplate,
+  saveGeneratedBatch,
+  seedSampleWorkspaceInFirestore,
+} from './lib/workspaceStore';
+import {
+  createDefaultPlatforms,
+  createSampleProjects,
+  createSampleReels,
+} from './data/seedData';
+import type {
+  AppView,
+  BrandTemplate,
+  LongVideoProject,
+  PlatformConnection,
+  ReelRecord,
+  SocialPlatform,
+} from './types';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { StudioView } from './components/StudioView';
+import { CalendarView } from './components/CalendarView';
+import { ApprovalsView } from './components/ApprovalsView';
+import { AnalyticsView } from './components/AnalyticsView';
+import { ThumbnailStudioView } from './components/ThumbnailStudioView';
+import { PlatformsView } from './components/PlatformsView';
+
+const NAV_ITEMS: Array<{
+  id: AppView;
+  label: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'studio', label: 'Studio', Icon: Film },
+  { id: 'calendar', label: 'Calendar', Icon: Calendar },
+  { id: 'approvals', label: 'Approvals', Icon: CheckSquare },
+  { id: 'thumbnails', label: 'Thumbnails', Icon: ImageIcon },
+  { id: 'analytics', label: 'Analytics', Icon: BarChart3 },
+  { id: 'platforms', label: 'Platforms', Icon: Share2 },
+];
+
+const VIEW_TITLES: Record<AppView, string> = {
+  studio: 'Studio',
+  calendar: 'Calendar',
+  approvals: 'Approvals',
+  thumbnails: 'Thumbnails',
+  analytics: 'Analytics',
+  platforms: 'Platforms',
+};
+
+function WorkspaceApp() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [loadingData, setLoadingData] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  const [activeView, setActiveView] = useState<AppView>('studio');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [activeMonthDate, setActiveMonthDate] = useState(() => new Date());
+  const [focusApprovalId, setFocusApprovalId] = useState<string | null>(null);
+
+  const [projects, setProjects] = useState<LongVideoProject[]>(() => createSampleProjects('preview'));
+  const [reels, setReels] = useState<ReelRecord[]>(() => createSampleReels('preview'));
+  const [brandTemplates, setBrandTemplates] = useState<BrandTemplate[]>([]);
+  const [platforms, setPlatforms] = useState<PlatformConnection[]>(() => createDefaultPlatforms('preview'));
+  const [activeReelId, setActiveReelId] = useState<string>('reel_clarity_review');
+
+  const contentSaveTimers = useRef<Map<string, number>>(new Map());
+
+  const activeMonthKey = useMemo(() => {
+    const y = activeMonthDate.getFullYear();
+    const m = String(activeMonthDate.getMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+  }, [activeMonthDate]);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      // Unauthenticated preview workspace (zero Firestore calls)
+      setProjects(createSampleProjects('preview'));
+      const sample = createSampleReels('preview');
+      setReels(sample);
+      setPlatforms(createDefaultPlatforms('preview'));
+      setActiveReelId(sample[0]?.id || '');
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingData(true);
+    (async () => {
+      try {
+        await ensureUserProfile(user);
+        const [loaded, loadedTemplates] = await Promise.all([
+          loadUserWorkspace(user.uid),
+          loadBrandTemplates(user.uid),
+        ]);
+        if (cancelled) return;
+        setProjects(loaded.projects);
+        setReels(loaded.reels);
+        setBrandTemplates(loadedTemplates);
+        setPlatforms(
+          loaded.platforms.length > 0 ? loaded.platforms : createDefaultPlatforms(user.uid)
+        );
+        setActiveReelId(loaded.reels[0]?.id || '');
+      } catch (error) {
+        if (!cancelled) {
+          console.error('Failed loading workspace:', error);
+          setAuthError('Could not load saved workspace data.');
+        }
+      } finally {
+        if (!cancelled) setLoadingData(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user]);
+
+  useEffect(() => {
+    const timers = contentSaveTimers.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
+
+  const handleSignIn = async () => {
+    setAuthError('');
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Sign-in was cancelled.');
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError('');
+    await signOut(auth);
+  };
+
+  const handleLoadSampleToCloud = async () => {
+    if (!user) return;
+    setLoadingData(true);
+    try {
+      const seeded = await seedSampleWorkspaceInFirestore(user.uid);
+      setProjects(seeded.projects);
+      setReels(seeded.reels);
+      setPlatforms(seeded.platforms);
+      setActiveReelId(seeded.reels[0]?.id || '');
+    } finally {
+      setLoadingData(false);
+    }
+  };
+
+  const handleUpdateReel = async (updated: ReelRecord) => {
+    const prevReel = reels.find((r) => r.id === updated.id);
+    setReels((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+
+    if (!user || updated.status === 'published') return;
+
+    // Schedule vs content split to match Firestore action-based update rules
+    const scheduleChanged =
+      prevReel &&
+      (prevReel.scheduledDate !== updated.scheduledDate ||
+        prevReel.scheduledTime !== updated.scheduledTime ||
+        prevReel.platforms.join(',') !== updated.platforms.join(','));
+
+    if (scheduleChanged) {
+      await persistReelSchedule(
+        user.uid,
+        updated.id,
+        updated.scheduledDate,
+        updated.scheduledTime,
+        updated.platforms
+      );
+      return;
+    }
+
+    const existingTimer = contentSaveTimers.current.get(updated.id);
+    if (existingTimer) window.clearTimeout(existingTimer);
+    const timerId = window.setTimeout(() => {
+      void persistReelContent(user.uid, updated);
+      contentSaveTimers.current.delete(updated.id);
+    }, 550);
+    contentSaveTimers.current.set(updated.id, timerId);
+  };
+
+  const handleCreateGeneratedBatch = async (
+    project: LongVideoProject,
+    newReels: ReelRecord[]
+  ) => {
+    setProjects((prev) => [project, ...prev]);
+    setReels((prev) => [...newReels, ...prev]);
+    if (newReels[0]) setActiveReelId(newReels[0].id);
+    if (user) {
+      await saveGeneratedBatch(user.uid, project, newReels);
+    }
+  };
+
+  const handleSubmitForApproval = async (reelId: string) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target || target.status === 'published') return;
+    const updated: ReelRecord = {
+      ...target,
+      status: 'pending_approval',
+      approvalGranted: false,
+    };
+    setReels((prev) => prev.map((r) => (r.id === reelId ? updated : r)));
+    if (user) await persistReelStatusAction(user.uid, updated);
+  };
+
+  const handleApproveReel = async (
+    reelId: string,
+    selectedPlatforms: SocialPlatform[],
+    reviewNote: string,
+    publishNow: boolean
+  ) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target || target.status === 'published') return;
+
+    const updated: ReelRecord = {
+      ...target,
+      platforms: selectedPlatforms,
+      reviewNote,
+      approvalGranted: true,
+      status: publishNow ? 'published' : 'approved',
+      views: publishNow && target.views === 0 ? 1240 : target.views,
+      likes: publishNow && target.likes === 0 ? 94 : target.likes,
+      comments: publishNow && target.comments === 0 ? 11 : target.comments,
+      shares: publishNow && target.shares === 0 ? 18 : target.shares,
+      watchRate: publishNow && target.watchRate === 0 ? 64 : target.watchRate,
+    };
+
+    setReels((prev) => prev.map((r) => (r.id === reelId ? updated : r)));
+    if (user) await persistReelStatusAction(user.uid, updated);
+  };
+
+  const handleReturnToDraft = async (reelId: string, reviewNote: string) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target || target.status === 'published') return;
+    const updated: ReelRecord = {
+      ...target,
+      status: 'draft',
+      approvalGranted: false,
+      reviewNote,
+    };
+    setReels((prev) => prev.map((r) => (r.id === reelId ? updated : r)));
+    if (user) await persistReelStatusAction(user.uid, updated);
+  };
+
+  const handleDeleteReel = async (reelId: string) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target) return;
+    const remaining = reels.filter((r) => r.id !== reelId);
+    setReels(remaining);
+    if (activeReelId === reelId) setActiveReelId(remaining[0]?.id || '');
+    const timer = contentSaveTimers.current.get(reelId);
+    if (timer) {
+      window.clearTimeout(timer);
+      contentSaveTimers.current.delete(reelId);
+    }
+    if (user) await removeReel(user.uid, reelId);
+  };
+
+  const handleDeleteReels = async (reelIds: string[]) => {
+    if (reelIds.length === 0) return;
+    const idSet = new Set(reelIds);
+    const remaining = reels.filter((r) => !idSet.has(r.id));
+    setReels(remaining);
+    if (idSet.has(activeReelId)) setActiveReelId(remaining[0]?.id || '');
+    for (const id of reelIds) {
+      const timer = contentSaveTimers.current.get(id);
+      if (timer) {
+        window.clearTimeout(timer);
+        contentSaveTimers.current.delete(id);
+      }
+    }
+    if (user) await removeReelsBatch(user.uid, reelIds);
+  };
+
+  const handleRescheduleReel = async (reelId: string, date: string, time: string) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target || target.status === 'published') return;
+    const updated: ReelRecord = { ...target, scheduledDate: date, scheduledTime: time };
+    setReels((prev) => prev.map((r) => (r.id === reelId ? updated : r)));
+    if (user) {
+      await persistReelSchedule(user.uid, reelId, date, time, updated.platforms);
+    }
+  };
+
+  const handleApplySchedulePlan = async (
+    updates: Array<{ id: string; scheduledDate: string; scheduledTime: string }>
+  ) => {
+    const updateMap = new Map(updates.map((u) => [u.id, u]));
+    const nextList = reels.map((r) => {
+      const hit = updateMap.get(r.id);
+      if (!hit || r.status === 'published') return r;
+      return {
+        ...r,
+        scheduledDate: hit.scheduledDate,
+        scheduledTime: hit.scheduledTime,
+      };
+    });
+    setReels(nextList);
+
+    if (user) {
+      for (const hit of updates) {
+        const match = nextList.find((r) => r.id === hit.id);
+        if (match && match.status !== 'published') {
+          await persistReelSchedule(
+            user.uid,
+            match.id,
+            match.scheduledDate,
+            match.scheduledTime,
+            match.platforms
+          );
+        }
+      }
+    }
+  };
+
+  const handleUpdatePlatform = async (nextConn: PlatformConnection) => {
+    setPlatforms((prev) => prev.map((p) => (p.platform === nextConn.platform ? nextConn : p)));
+    if (user) {
+      await persistPlatformConnection(user.uid, nextConn);
+    }
+  };
+
+  const handleSaveBrandTemplate = async (
+    name: string,
+    handle: string,
+    style: ReelRecord['captionStyle']
+  ) => {
+    const tpl: BrandTemplate = {
+      id: `tpl_${Date.now()}`,
+      ownerId: user?.uid || 'preview',
+      name,
+      handle,
+      captionStyle: { ...style },
+    };
+    setBrandTemplates((prev) => [tpl, ...prev]);
+    if (user) await saveBrandTemplate(user.uid, tpl);
+  };
+
+  const handleDeleteBrandTemplate = async (templateId: string) => {
+    setBrandTemplates((prev) => prev.filter((t) => t.id !== templateId));
+    if (user) await removeBrandTemplate(user.uid, templateId);
+  };
+
+  const handleApplyTemplateToAll = async (tpl: BrandTemplate) => {
+    const updated = reels.map((r) => ({
+      ...r,
+      captionStyle: {
+        ...tpl.captionStyle,
+        brandWatermark: tpl.handle || tpl.captionStyle.brandWatermark || '',
+      },
+    }));
+    setReels(updated);
+    if (user) {
+      for (const r of updated) {
+        if (r.status !== 'published') {
+          await persistReelContent(user.uid, r);
+        }
+      }
+    }
+  };
+
+  const pendingCount = useMemo(
+    () => reels.filter((r) => r.status === 'pending_approval').length,
+    [reels]
+  );
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full">
+      <div className="h-16 px-6 flex items-center justify-between border-b border-slate-200">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveView('studio');
+            setMobileMenuOpen(false);
+          }}
+          className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+          style={{ fontFamily: 'var(--font-display)' }}
+        >
+          Cadence Cut
+        </button>
+        <button
+          type="button"
+          aria-label="Close navigation"
+          onClick={() => setMobileMenuOpen(false)}
+          className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900"
+        >
+          <X className="w-5 h-5" />
+        </button>
+      </div>
+
+      <nav className="flex-1 p-3 space-y-1">
+        {NAV_ITEMS.map(({ id, label, Icon }) => {
+          const active = activeView === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setActiveView(id);
+                setMobileMenuOpen(false);
+                if (id !== 'approvals') setFocusApprovalId(null);
+              }}
+              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                active
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Icon className="w-4 h-4 shrink-0" />
+                {label}
+              </span>
+              {id === 'approvals' && pendingCount > 0 && (
+                <span
+                  className={`text-xs font-mono tabular-nums ${
+                    active ? 'text-slate-300' : 'text-amber-700'
+                  }`}
+                >
+                  {pendingCount}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="p-4 border-t border-slate-200 space-y-3">
+        {user ? (
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {user.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || 'Account'}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover shrink-0 bg-slate-200"
+                />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-slate-900 text-white flex items-center justify-center text-xs font-semibold shrink-0">
+                  {(user.displayName || user.email || 'C')[0].toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-900 truncate">
+                  {user.displayName || 'Creator'}
+                </p>
+                <p className="text-[11px] text-slate-500 truncate">{user.email}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              aria-label="Sign out"
+              className="p-1.5 text-slate-400 hover:text-slate-800 cursor-pointer shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <p className="text-xs text-slate-500 leading-snug">
+              Preview mode active. Sign in to save reels and schedules to your account.
+            </p>
+            <button
+              type="button"
+              onClick={handleSignIn}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors cursor-pointer"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              Sign in with Google
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#F6F7F9] text-slate-900 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-[248px] shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/40 lg:hidden flex"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <aside
+            className="w-[260px] max-w-[82vw] bg-white h-full border-r border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Top Bar Contract: Breadcrumb left, 1 primary action right */}
+        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Open navigation"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 text-sm text-slate-500 whitespace-nowrap truncate">
+              <span className="hidden sm:inline">Workspace</span>
+              <span className="hidden sm:inline" aria-hidden="true">/</span>
+              <span className="font-medium text-slate-900">{VIEW_TITLES[activeView]}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {authError && (
+              <span className="hidden md:inline text-xs text-red-600 max-w-[240px] truncate">
+                {authError}
+              </span>
+            )}
+            {user && reels.length === 0 && !loadingData ? (
+              <button
+                type="button"
+                onClick={handleLoadSampleToCloud}
+                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Load sample workspace
+              </button>
+            ) : !user ? (
+              <button
+                type="button"
+                onClick={handleSignIn}
+                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Sign in with Google
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setActiveView('approvals')}
+                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Review queue ({pendingCount})
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Main Workspace Content */}
+        <main className="flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto">
+          {loadingData ? (
+            <div className="space-y-4 animate-pulse">
+              <div className="h-10 bg-slate-200/70 rounded-lg w-56" />
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="h-[460px] bg-slate-200/60 rounded-xl" />
+                <div className="h-[460px] bg-slate-200/60 rounded-xl" />
+                <div className="h-[460px] bg-slate-200/60 rounded-xl" />
+              </div>
+            </div>
+          ) : activeView === 'studio' ? (
+            <StudioView
+              projects={projects}
+              reels={reels}
+              brandTemplates={brandTemplates}
+              activeReelId={activeReelId}
+              activeMonthKey={activeMonthKey}
+              ownerId={user?.uid || 'preview'}
+              onSelectReel={setActiveReelId}
+              onUpdateReel={handleUpdateReel}
+              onApplyTemplateToAll={handleApplyTemplateToAll}
+              onSaveBrandTemplate={handleSaveBrandTemplate}
+              onDeleteBrandTemplate={handleDeleteBrandTemplate}
+              onCreateGeneratedBatch={handleCreateGeneratedBatch}
+              onSubmitForApproval={handleSubmitForApproval}
+              onDeleteReel={handleDeleteReel}
+              onDeleteReels={handleDeleteReels}
+              onOpenCalendar={() => setActiveView('calendar')}
+              onOpenThumbnails={() => setActiveView('thumbnails')}
+            />
+          ) : activeView === 'calendar' ? (
+            <CalendarView
+              reels={reels}
+              activeMonthDate={activeMonthDate}
+              onChangeMonth={setActiveMonthDate}
+              onEditInStudio={(id) => {
+                setActiveReelId(id);
+                setActiveView('studio');
+              }}
+              onOpenApprovals={(id) => {
+                setFocusApprovalId(id);
+                setActiveView('approvals');
+              }}
+              onRescheduleReel={handleRescheduleReel}
+              onApplySchedulePlan={handleApplySchedulePlan}
+              onDeleteReel={handleDeleteReel}
+            />
+          ) : activeView === 'approvals' ? (
+            <ApprovalsView
+              reels={reels}
+              initialFocusId={focusApprovalId}
+              onApproveReel={handleApproveReel}
+              onReturnToDraft={handleReturnToDraft}
+              onDeleteReel={handleDeleteReel}
+              onEditInStudio={(id) => {
+                setActiveReelId(id);
+                setActiveView('studio');
+              }}
+            />
+          ) : activeView === 'thumbnails' ? (
+            <ThumbnailStudioView reels={reels} activeReelId={activeReelId} />
+          ) : activeView === 'analytics' ? (
+            <AnalyticsView
+              reels={reels}
+              onOpenStudio={(id) => {
+                setActiveReelId(id);
+                setActiveView('studio');
+              }}
+            />
+          ) : (
+            <PlatformsView
+              platforms={platforms}
+              onUpdatePlatform={handleUpdatePlatform}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <WorkspaceApp />
+    </ErrorBoundary>
+  );
+}

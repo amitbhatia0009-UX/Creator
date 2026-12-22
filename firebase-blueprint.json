@@ -1,0 +1,125 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated creator profile stored per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "PlatformConnection": {
+      "title": "PlatformConnection",
+      "description": "Social media publishing destination and user authorization settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "platform": { "type": "string", "enum": ["instagram", "youtube", "tiktok", "linkedin"] },
+        "handle": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "connected": { "type": "boolean" },
+        "requireApproval": { "type": "boolean" },
+        "defaultHashtags": { "type": "string", "maxLength": 280 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "platform", "handle", "connected", "requireApproval", "defaultHashtags", "updatedAt"]
+    },
+    "BrandTemplate": {
+      "title": "BrandTemplate",
+      "description": "Reusable one-click visual, caption animation, aspect ratio, watermark, and audio preset.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "handle": { "type": "string", "maxLength": 60 },
+        "captionStyle": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "handle", "captionStyle", "createdAt", "updatedAt"]
+    },
+    "LongVideoProject": {
+      "title": "LongVideoProject",
+      "description": "Source long-form video imported into the studio.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sourceType": { "type": "string", "enum": ["upload", "sample", "transcript"] },
+        "durationSec": { "type": "number" },
+        "transcript": { "type": "string", "maxLength": 15000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "reelCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "sourceType", "durationSec", "transcript", "thumbnailUrl", "reelCount", "createdAt", "updatedAt"]
+    },
+    "Reel": {
+      "title": "Reel",
+      "description": "Short-form reel with animated captions, platform aspect ratio, audio preset, calendar schedule, approvals, and metrics.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "hook": { "type": "string", "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 1200 },
+        "startSec": { "type": "number" },
+        "endSec": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["draft", "pending_approval", "approved", "published"] },
+        "scheduledDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "scheduledTime": { "type": "string", "maxLength": 8, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "platforms": { "type": "array", "description": "Target platforms (max 4)." },
+        "approvalGranted": { "type": "boolean" },
+        "reviewNote": { "type": "string", "maxLength": 400 },
+        "captionStyle": { "type": "object", "description": "Font style, size, placement, animation, aspectRatio, fitMode, audioPreset, watermark." },
+        "captions": { "type": "array", "description": "Timed caption segments (max 40)." },
+        "views": { "type": "number" },
+        "likes": { "type": "number" },
+        "comments": { "type": "number" },
+        "shares": { "type": "number" },
+        "watchRate": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "projectId", "title", "hook", "description",
+        "startSec", "endSec", "durationSec", "thumbnailUrl",
+        "status", "scheduledDate", "scheduledTime", "platforms",
+        "approvalGranted", "reviewNote", "captionStyle", "captions",
+        "views", "likes", "comments", "shares", "watchRate",
+        "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only creator profile containing PII."
+    },
+    "/users/{userId}/platforms/{platformId}": {
+      "schema": { "$ref": "#/entities/PlatformConnection" },
+      "description": "Owner-only connected social platform publishing settings."
+    },
+    "/users/{userId}/brandTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/BrandTemplate" },
+      "description": "Owner-only one-click brand template presets."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/LongVideoProject" },
+      "description": "Owner-only source long video projects."
+    },
+    "/users/{userId}/reels/{reelId}": {
+      "schema": { "$ref": "#/entities/Reel" },
+      "description": "Owner-only generated short-form reels, captions, schedules, approvals, and metrics."
+    }
+  }
+}

@@ -1,0 +1,376 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatform(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.platform is string
+        && data.platform in ['instagram', 'youtube', 'tiktok', 'linkedin']
+        && data.handle is string
+        && data.handle.size() >= 1
+        && data.handle.size() <= 80
+        && data.connected is bool
+        && data.requireApproval is bool
+        && data.defaultHashtags is string
+        && data.defaultHashtags.size() <= 280
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.sourceType is string
+        && data.sourceType in ['upload', 'sample', 'transcript']
+        && data.durationSec is number
+        && data.durationSec >= 0
+        && data.durationSec <= 86400
+        && data.transcript is string
+        && data.transcript.size() <= 15000
+        && data.thumbnailUrl is string
+        && data.thumbnailUrl.size() <= 500
+        && data.reelCount is number
+        && data.reelCount >= 0
+        && data.reelCount <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCaptionStyle(style) {
+      return style is map
+        && style.keys().hasAll([
+          'fontFamily',
+          'fontSize',
+          'placement',
+          'verticalOffset',
+          'alignment',
+          'preset',
+          'textColor',
+          'accentColor'
+        ])
+        && style.keys().hasOnly([
+          'fontFamily',
+          'fontSize',
+          'placement',
+          'verticalOffset',
+          'alignment',
+          'preset',
+          'textColor',
+          'accentColor',
+          'animation',
+          'aspectRatio',
+          'fitMode',
+          'focalX',
+          'focalY',
+          'brandWatermark',
+          'audioPreset'
+        ])
+        && style.fontFamily is string
+        && style.fontFamily.size() >= 1
+        && style.fontFamily.size() <= 60
+        && style.fontSize is number
+        && style.fontSize >= 14
+        && style.fontSize <= 56
+        && style.placement is string
+        && style.placement in ['top', 'center', 'bottom']
+        && style.verticalOffset is number
+        && style.verticalOffset >= 5
+        && style.verticalOffset <= 95
+        && style.alignment is string
+        && style.alignment in ['left', 'center', 'right']
+        && style.preset is string
+        && style.preset in ['clean_box', 'bold_outline', 'highlight_active', 'minimal_shadow']
+        && style.textColor is string
+        && style.textColor.matches('^#[0-9a-fA-F]{6}$')
+        && style.accentColor is string
+        && style.accentColor.matches('^#[0-9a-fA-F]{6}$')
+        && (!('animation' in style) || (style.animation is string && style.animation in ['none', 'pop', 'slide_up', 'bounce', 'typewriter', 'karaoke', 'fade']))
+        && (!('aspectRatio' in style) || (style.aspectRatio is string && style.aspectRatio in ['9:16', '16:9', '1:1', '4:5']))
+        && (!('fitMode' in style) || (style.fitMode is string && style.fitMode in ['cover', 'contain_blur']))
+        && (!('focalX' in style) || (style.focalX is number && style.focalX >= 0 && style.focalX <= 100))
+        && (!('focalY' in style) || (style.focalY is number && style.focalY >= 0 && style.focalY <= 100))
+        && (!('brandWatermark' in style) || (style.brandWatermark is string && style.brandWatermark.size() <= 60))
+        && (!('audioPreset' in style) || (style.audioPreset is string && style.audioPreset in ['off', 'studio_voice', 'podcast_warm', 'crisp_broadcast', 'noisy_room']));
+    }
+
+    function isValidBrandTemplate(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.handle is string
+        && data.handle.size() <= 60
+        && isValidCaptionStyle(data.captionStyle)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReel(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.projectId is string
+        && isValidId(data.projectId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.hook is string
+        && data.hook.size() <= 240
+        && data.description is string
+        && data.description.size() <= 1200
+        && data.startSec is number
+        && data.startSec >= 0
+        && data.startSec <= 86400
+        && data.endSec is number
+        && data.endSec > data.startSec
+        && data.endSec <= 86400
+        && data.durationSec is number
+        && data.durationSec > 0
+        && data.durationSec <= 600
+        && data.thumbnailUrl is string
+        && data.thumbnailUrl.size() <= 500
+        && data.status is string
+        && data.status in ['draft', 'pending_approval', 'approved', 'published']
+        && data.scheduledDate is string
+        && data.scheduledDate.size() == 10
+        && data.scheduledDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.scheduledTime is string
+        && data.scheduledTime.size() == 5
+        && data.scheduledTime.matches('^[0-9]{2}:[0-9]{2}$')
+        && data.platforms is list
+        && data.platforms.size() <= 4
+        && data.platforms.hasOnly(['instagram', 'youtube', 'tiktok', 'linkedin'])
+        && data.approvalGranted is bool
+        && (data.status in ['draft', 'pending_approval'] || data.approvalGranted == true)
+        && data.reviewNote is string
+        && data.reviewNote.size() <= 400
+        && isValidCaptionStyle(data.captionStyle)
+        && data.captions is list
+        && data.captions.size() <= 40
+        && (data.captions.size() == 0 || (data.captions[0] is map && data.captions[0].text is string && data.captions[0].text.size() <= 240))
+        && data.views is number
+        && data.views >= 0
+        && data.likes is number
+        && data.likes >= 0
+        && data.comments is number
+        && data.comments >= 0
+        && data.shares is number
+        && data.shares >= 0
+        && data.watchRate is number
+        && data.watchRate >= 0
+        && data.watchRate <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Owner-isolated PII profile
+    match /users/{userId}/profile/{docId} {
+      allow get: if isValidId(userId) && isValidId(docId) && isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(docId)
+        && isVerified()
+        && isOwner(userId)
+        && incoming().keys().hasAll(['ownerId', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(docId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Connected social platform permissions
+    match /users/{userId}/platforms/{platformId} {
+      allow get: if isValidId(userId) && isValidId(platformId) && isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(platformId)
+        && isVerified()
+        && isOwner(userId)
+        && incoming().keys().hasAll(['ownerId', 'platform', 'handle', 'connected', 'requireApproval', 'defaultHashtags', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'platform', 'handle', 'connected', 'requireApproval', 'defaultHashtags', 'updatedAt'])
+        && isValidPlatform(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(platformId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidPlatform(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().platform == existing().platform
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['handle', 'connected', 'requireApproval', 'defaultHashtags', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // One-click reusable brand templates
+    match /users/{userId}/brandTemplates/{templateId} {
+      allow get: if isValidId(userId) && isValidId(templateId) && isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(templateId)
+        && isVerified()
+        && isOwner(userId)
+        && incoming().keys().hasAll(['ownerId', 'name', 'handle', 'captionStyle', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'name', 'handle', 'captionStyle', 'createdAt', 'updatedAt'])
+        && isValidBrandTemplate(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(templateId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidBrandTemplate(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'handle', 'captionStyle', 'updatedAt']);
+      allow delete: if isValidId(userId) && isValidId(templateId) && isVerified() && isOwner(userId);
+    }
+
+    // Source long video projects
+    match /users/{userId}/projects/{projectId} {
+      allow get: if isValidId(userId) && isValidId(projectId) && isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(projectId)
+        && isVerified()
+        && isOwner(userId)
+        && incoming().keys().hasAll(['ownerId', 'title', 'sourceType', 'durationSec', 'transcript', 'thumbnailUrl', 'reelCount', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'title', 'sourceType', 'durationSec', 'transcript', 'thumbnailUrl', 'reelCount', 'createdAt', 'updatedAt'])
+        && isValidProject(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(projectId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidProject(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'transcript', 'reelCount', 'updatedAt']);
+      allow delete: if isValidId(userId) && isValidId(projectId) && isVerified() && isOwner(userId);
+    }
+
+    // Generated short-form reels with approval gate and owner delete
+    match /users/{userId}/reels/{reelId} {
+      allow get: if isValidId(userId) && isValidId(reelId) && isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(reelId)
+        && isVerified()
+        && isOwner(userId)
+        && incoming().keys().hasAll([
+          'ownerId', 'projectId', 'title', 'hook', 'description',
+          'startSec', 'endSec', 'durationSec', 'thumbnailUrl',
+          'status', 'scheduledDate', 'scheduledTime', 'platforms',
+          'approvalGranted', 'reviewNote', 'captionStyle', 'captions',
+          'views', 'likes', 'comments', 'shares', 'watchRate',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'projectId', 'title', 'hook', 'description',
+          'startSec', 'endSec', 'durationSec', 'thumbnailUrl',
+          'status', 'scheduledDate', 'scheduledTime', 'platforms',
+          'approvalGranted', 'reviewNote', 'captionStyle', 'captions',
+          'views', 'likes', 'comments', 'shares', 'watchRate',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidReel(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(reelId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidReel(incoming(), userId)
+        && existing().status != 'published'
+        && incoming().ownerId == existing().ownerId
+        && incoming().projectId == existing().projectId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'hook', 'description', 'startSec', 'endSec', 'durationSec',
+            'captionStyle', 'captions', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'scheduledDate', 'scheduledTime', 'platforms', 'updatedAt'
+          ]) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'approvalGranted', 'reviewNote', 'platforms',
+              'scheduledDate', 'scheduledTime', 'views', 'likes',
+              'comments', 'shares', 'watchRate', 'updatedAt'
+            ])
+            && (incoming().status in ['draft', 'pending_approval'] || incoming().approvalGranted == true)
+          )
+        );
+      allow delete: if isValidId(userId)
+        && isValidId(reelId)
+        && isVerified()
+        && isOwner(userId);
+    }
+  }
+}

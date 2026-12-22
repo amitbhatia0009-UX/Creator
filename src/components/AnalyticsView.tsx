@@ -1,0 +1,355 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { ArrowUpDown } from 'lucide-react';
+import {
+  PLATFORM_META,
+  type ReelRecord,
+  type SocialPlatform,
+} from '../types';
+import { formatCompactNumber, formatTimecode } from '../lib/validation';
+
+interface AnalyticsViewProps {
+  reels: ReelRecord[];
+  onOpenStudio: (reelId: string) => void;
+}
+
+type SortKey = 'views' | 'likes' | 'shares' | 'watchRate';
+
+export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
+  const [platformFilter, setPlatformFilter] = useState<'all' | SocialPlatform>('all');
+  const [sortKey, setSortKey] = useState<SortKey>('views');
+
+  const publishedReels = useMemo(() => {
+    return reels.filter((r) => {
+      if (r.status !== 'published') return false;
+      if (platformFilter !== 'all' && !r.platforms.includes(platformFilter)) return false;
+      return true;
+    });
+  }, [reels, platformFilter]);
+
+  const totals = useMemo(() => {
+    const views = publishedReels.reduce((acc, r) => acc + r.views, 0);
+    const likes = publishedReels.reduce((acc, r) => acc + r.likes, 0);
+    const comments = publishedReels.reduce((acc, r) => acc + r.comments, 0);
+    const shares = publishedReels.reduce((acc, r) => acc + r.shares, 0);
+    const watchRate =
+      publishedReels.length > 0
+        ? Math.round(publishedReels.reduce((acc, r) => acc + r.watchRate, 0) / publishedReels.length)
+        : 0;
+    const engagementRate = views > 0 ? (((likes + comments + shares) / views) * 100).toFixed(1) : '0.0';
+
+    return { views, likes, comments, shares, watchRate, engagementRate, count: publishedReels.length };
+  }, [publishedReels]);
+
+  const timelineData = useMemo(() => {
+    if (publishedReels.length === 0) return [];
+    const sorted = [...publishedReels].sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate));
+    return sorted.map((r) => ({
+      date: r.scheduledDate.slice(5),
+      views: r.views,
+      engagement: r.likes + r.comments + r.shares,
+      title: r.title,
+    }));
+  }, [publishedReels]);
+
+  const platformBreakdown = useMemo(() => {
+    const weights: Record<SocialPlatform, number> = {
+      instagram: 0.36,
+      youtube: 0.28,
+      tiktok: 0.24,
+      linkedin: 0.12,
+    };
+    return (Object.keys(PLATFORM_META) as SocialPlatform[]).map((p) => {
+      const relevant = reels.filter((r) => r.status === 'published' && r.platforms.includes(p));
+      const viewSum = relevant.reduce((sum, r) => sum + Math.round(r.views * (weights[p] + 0.15)), 0);
+      const shareSum = relevant.reduce((sum, r) => sum + Math.round(r.shares * (weights[p] + 0.15)), 0);
+      return {
+        platform: PLATFORM_META[p].label.split(' ')[0],
+        views: viewSum,
+        shares: shareSum,
+      };
+    });
+  }, [reels]);
+
+  const retentionCurve = useMemo(() => {
+    const base = totals.watchRate || 68;
+    return [
+      { sec: '0s', retained: 100 },
+      { sec: '5s', retained: Math.min(96, base + 20) },
+      { sec: '10s', retained: Math.min(90, base + 12) },
+      { sec: '15s', retained: Math.min(86, base + 7) },
+      { sec: '20s', retained: Math.min(82, base + 3) },
+      { sec: '30s', retained: Math.max(30, base) },
+      { sec: '40s', retained: Math.max(22, base - 9) },
+    ];
+  }, [totals.watchRate]);
+
+  const sortedTable = useMemo(() => {
+    return [...publishedReels].sort((a, b) => b[sortKey] - a[sortKey]);
+  }, [publishedReels, sortKey]);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Analytics</h1>
+          <p className="text-sm text-slate-600 mt-0.5">
+            Track views, watch retention, and engagement across every published reel.
+          </p>
+        </div>
+
+        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+          {(['all', 'instagram', 'youtube', 'tiktok', 'linkedin'] as const).map((p) => (
+            <button
+              key={p}
+              type="button"
+              onClick={() => setPlatformFilter(p)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                platformFilter === p
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {p === 'all' ? 'All platforms' : PLATFORM_META[p].label.split(' ')[0]}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 4-Column Full-Width KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Total views</p>
+          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+            {formatCompactNumber(totals.views)}
+          </p>
+          <p className="text-xs text-slate-500 mt-1">Across {totals.count} published reels</p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Avg. watch rate</p>
+          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+            {totals.watchRate}%
+          </p>
+          <p className="text-xs text-emerald-700 mt-1">Target benchmark 65%</p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Engagement rate</p>
+          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+            {totals.engagementRate}%
+          </p>
+          <p className="text-xs text-slate-500 mt-1 tabular-nums">
+            {formatCompactNumber(totals.likes)} likes · {formatCompactNumber(totals.shares)} shares
+          </p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Published reels</p>
+          <p className="text-3xl font-semibold text-slate-900 mt-1.5 font-mono tabular-nums">
+            {totals.count}
+          </p>
+          <p className="text-xs text-slate-500 mt-1 tabular-nums">
+            {reels.filter((r) => r.status === 'pending_approval').length} awaiting approval
+          </p>
+        </div>
+      </div>
+
+      {publishedReels.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+          <h2 className="text-base font-semibold text-slate-900">No published metrics yet</h2>
+          <p className="text-sm text-slate-600 mt-1">
+            Approve and publish a reel from the Approvals tab to start tracking performance.
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* Charts Row */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+            <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-6">
+              <h2 className="text-sm font-semibold text-slate-900 mb-1">Views trend</h2>
+              <p className="text-xs text-slate-500 mb-5">Views earned per published release date</p>
+              <div className="h-[260px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={timelineData} margin={{ top: 8, right: 12, left: -10, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="viewsFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#2563EB" stopOpacity={0.18} />
+                        <stop offset="95%" stopColor="#2563EB" stopOpacity={0.01} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                    <XAxis dataKey="date" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <YAxis
+                      tickFormatter={(v) => formatCompactNumber(Number(v))}
+                      tick={{ fontSize: 12, fill: '#64748B' }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#FFFFFF',
+                        border: '1px solid #E2E8F0',
+                        borderRadius: '8px',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="views"
+                      stroke="#2563EB"
+                      strokeWidth={2}
+                      fill="url(#viewsFill)"
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </section>
+
+            <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
+              <h2 className="text-sm font-semibold text-slate-900 mb-1">Platform reach</h2>
+              <p className="text-xs text-slate-500 mb-5">Estimated view distribution by destination</p>
+              <div className="h-[260px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={platformBreakdown} margin={{ top: 8, right: 8, left: -10, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                    <XAxis dataKey="platform" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <YAxis
+                      tickFormatter={(v) => formatCompactNumber(Number(v))}
+                      tick={{ fontSize: 12, fill: '#64748B' }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#FFFFFF',
+                        border: '1px solid #E2E8F0',
+                        borderRadius: '8px',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Bar dataKey="views" fill="#0F172A" radius={[6, 6, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </section>
+          </div>
+
+          {/* Retention Curve & Top Reels Table */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+            <section className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-6">
+              <h2 className="text-sm font-semibold text-slate-900 mb-1">Retention curve</h2>
+              <p className="text-xs text-slate-500 mb-5">Share of viewers still watching</p>
+              <div className="h-[220px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={retentionCurve} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                    <XAxis dataKey="sec" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <Tooltip />
+                    <Line
+                      type="monotone"
+                      dataKey="retained"
+                      stroke="#16A34A"
+                      strokeWidth={2}
+                      dot={{ r: 3, fill: '#16A34A' }}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            </section>
+
+            <section className="xl:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-slate-900">Published reel performance</h2>
+                <span className="text-xs text-slate-500">Click column headers to sort</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-100 text-xs font-medium text-slate-500 bg-slate-50/60">
+                      <th className="text-left py-2.5 px-6">Reel</th>
+                      <th className="text-left py-2.5 px-3">Date</th>
+                      <th className="text-right py-2.5 px-3">
+                        <button type="button" onClick={() => setSortKey('views')} className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900">
+                          Views <ArrowUpDown className="w-3 h-3" />
+                        </button>
+                      </th>
+                      <th className="text-right py-2.5 px-3">
+                        <button type="button" onClick={() => setSortKey('likes')} className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900">
+                          Likes <ArrowUpDown className="w-3 h-3" />
+                        </button>
+                      </th>
+                      <th className="text-right py-2.5 px-3">
+                        <button type="button" onClick={() => setSortKey('shares')} className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900">
+                          Shares <ArrowUpDown className="w-3 h-3" />
+                        </button>
+                      </th>
+                      <th className="text-right py-2.5 px-6">
+                        <button type="button" onClick={() => setSortKey('watchRate')} className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900">
+                          Watch rate <ArrowUpDown className="w-3 h-3" />
+                        </button>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {sortedTable.map((reel) => (
+                      <tr
+                        key={reel.id}
+                        onClick={() => onOpenStudio(reel.id)}
+                        className="hover:bg-slate-50/80 transition-colors cursor-pointer"
+                      >
+                        <td className="py-3 px-6">
+                          <div className="flex items-center gap-3 min-w-[200px]">
+                            <img
+                              src={reel.thumbnailUrl}
+                              alt={reel.title}
+                              referrerPolicy="no-referrer"
+                              className="w-8 h-12 rounded object-cover shrink-0 bg-slate-900"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-medium text-slate-900 truncate max-w-[260px]">
+                                {reel.title}
+                              </p>
+                              <p className="text-xs text-slate-500 font-mono tabular-nums">
+                                {formatTimecode(reel.durationSec)} · {reel.platforms.map((p) => PLATFORM_META[p].short).join(', ')}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {reel.scheduledDate}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900">
+                          {formatCompactNumber(reel.views)}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700">
+                          {formatCompactNumber(reel.likes)}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700">
+                          {formatCompactNumber(reel.shares)}
+                        </td>
+                        <td className="py-3 px-6 text-right font-mono tabular-nums text-emerald-700 font-medium">
+                          {reel.watchRate}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
