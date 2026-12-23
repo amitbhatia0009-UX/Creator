@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Download, FileDown, X } from 'lucide-react';
+import { Download, ExternalLink, FileDown, X } from 'lucide-react';
 import {
   dismissReadyDownload,
   subscribeReadyDownloads,
   type ReadyDownloadItem,
 } from '../lib/download';
 import { formatFileSize } from '../lib/savedVideosStore';
+import { formatTimecode } from '../lib/validation';
 
 function formatExtLabel(filename: string, contentType: string): string {
   const match = filename.match(/\.([a-z0-9]{2,5})$/i);
@@ -41,8 +42,10 @@ export function DownloadTray() {
               <p className="text-xs font-semibold text-white truncate" title={item.filename}>
                 {item.filename}
               </p>
-              <p className="text-[11px] text-slate-300 mt-0.5">
-                {formatExtLabel(item.filename, item.contentType)} · {formatFileSize(item.sizeBytes)} · Ready to save
+              <p className="text-[11px] text-slate-300 mt-0.5 tabular-nums">
+                {formatExtLabel(item.filename, item.contentType)} · {formatFileSize(item.sizeBytes)}
+                {item.durationSec && item.durationSec > 0 ? ` · ${formatTimecode(item.durationSec)}` : ''}
+                {item.hasAudio ? ' · Audio' : ''}
               </p>
             </div>
             <button
@@ -59,15 +62,27 @@ export function DownloadTray() {
             <span className="text-[11px] text-slate-400 leading-tight">
               Didn&apos;t start automatically?
             </span>
-            <a
-              href={item.url}
-              download={item.filename}
-              rel="noopener"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Save to PC
-            </a>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <a
+                href={item.url}
+                download={item.filename}
+                rel="noopener"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Save to PC
+              </a>
+              <a
+                href={item.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open download in new tab"
+                aria-label={`Open ${item.filename} in new tab`}
+                className="p-1.5 text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
           </div>
         </div>
       ))}

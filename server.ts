@@ -5,7 +5,7 @@ import os from 'os';
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
@@ -2043,8 +2043,165 @@ function buildAmbientMusicSpec(durationSec: number): { lavfiInput: string; audio
   };
 }
 
+// --- Staged HTTP Downloads (reliable Content-Disposition: attachment saves across browsers & iframes) ---
+const STAGED_DOWNLOADS_DIR = path.join(os.tmpdir(), 'cadence-downloads');
+const STAGED_DOWNLOAD_TTL_MS = 10 * 60 * 1000;
+const MAX_STAGED_DOWNLOADS = 40;
+const UUID_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ALLOWED_DOWNLOAD_MIMES = new Map<string, string>([
+  ['video/mp4', '.mp4'],
+  ['video/webm', '.webm'],
+  ['audio/wav', '.wav'],
+  ['audio/x-wav', '.wav'],
+  ['audio/mpeg', '.mp3'],
+  ['image/png', '.png'],
+  ['image/jpeg', '.jpg'],
+  ['text/plain', '.txt'],
+  ['text/plain; charset=utf-8', '.srt'],
+  ['application/octet-stream', '.bin'],
+]);
+
+interface StagedDownloadEntry {
+  token: string;
+  filePath: string;
+  filename: string;
+  contentType: string;
+  size: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const stagedDownloads = new Map<string, StagedDownloadEntry>();
+
+function normalizeDownloadMime(raw: unknown): string {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  const base = cleaned.split(';')[0].trim();
+  if (cleaned === 'text/plain; charset=utf-8') return 'text/plain; charset=utf-8';
+  if (ALLOWED_DOWNLOAD_MIMES.has(base)) return base;
+  return 'application/octet-stream';
+}
+
+function sanitizeDownloadFilename(raw: unknown, contentType: string): string {
+  const baseFallbackExt = ALLOWED_DOWNLOAD_MIMES.get(contentType) || '.mp4';
+  const stripped = String(raw || '')
+    .replace(/[\r\n\t/\\:*?"<>|]+/g, '-')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 96);
+
+  if (!stripped) return `cadence-cut-download${baseFallbackExt}`;
+  if (/\.[a-z0-9]{2,5}$/i.test(stripped)) return stripped;
+  return `${stripped}${baseFallbackExt}`;
+}
+
+async function removeStagedDownload(token: string): Promise<void> {
+  const entry = stagedDownloads.get(token);
+  if (!entry) return;
+  stagedDownloads.delete(token);
+  await fs.rm(entry.filePath, { force: true }).catch(() => {
+    // Ignore cleanup errors
+  });
+}
+
+async function sweepExpiredDownloads(): Promise<void> {
+  const now = Date.now();
+  const expiredTokens: string[] = [];
+  for (const [token, entry] of stagedDownloads.entries()) {
+    if (entry.expiresAt <= now) {
+      expiredTokens.push(token);
+    }
+  }
+  await Promise.all(expiredTokens.map((token) => removeStagedDownload(token)));
+}
+
+const downloadSweepTimer = setInterval(() => {
+  void sweepExpiredDownloads();
+}, 120_000);
+downloadSweepTimer.unref();
+
+async function ensureDownloadCapacity(): Promise<void> {
+  await sweepExpiredDownloads();
+  await fs.mkdir(STAGED_DOWNLOADS_DIR, { recursive: true });
+  if (stagedDownloads.size >= MAX_STAGED_DOWNLOADS) {
+    const oldest = Array.from(stagedDownloads.values()).sort((a, b) => a.createdAt - b.createdAt)[0];
+    if (oldest) {
+      await removeStagedDownload(oldest.token);
+    }
+  }
+}
+
+async function stageExistingFileForDownload(
+  sourceFilePath: string,
+  rawFilename: unknown,
+  rawContentType: unknown
+): Promise<StagedDownloadEntry> {
+  await ensureDownloadCapacity();
+  const contentType = normalizeDownloadMime(rawContentType);
+  const filename = sanitizeDownloadFilename(rawFilename, contentType);
+  const token = crypto.randomUUID();
+  const destPath = path.join(STAGED_DOWNLOADS_DIR, token);
+  const now = Date.now();
+
+  try {
+    await fs.rename(sourceFilePath, destPath);
+  } catch {
+    await fs.copyFile(sourceFilePath, destPath);
+  }
+  const stat = await fs.stat(destPath);
+  const entry: StagedDownloadEntry = {
+    token,
+    filePath: destPath,
+    filename,
+    contentType,
+    size: stat.size,
+    createdAt: now,
+    expiresAt: now + STAGED_DOWNLOAD_TTL_MS,
+  };
+  stagedDownloads.set(token, entry);
+  return entry;
+}
+
 // Transcode MediaRecorder WebM into universally playable H.264 + AAC faststart MP4 for browsers & social media.
 // Always guarantees targetDuration (even for headerless Chrome WebMs) and adds stereo ambient music when silent.
+function runFfmpeg(args: string[], timeoutMs: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderrTail = '';
+    let finished = false;
+
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      child.kill('SIGKILL');
+      reject(new Error(`FFmpeg timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000);
+    });
+
+    child.on('error', (err) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(stderrTail.trim().slice(-500) || `FFmpeg exited with code ${code}.`));
+      }
+    });
+  });
+}
+
 app.post(
   '/api/video/remux',
   express.raw({
@@ -2064,6 +2221,7 @@ app.post(
 
     const requestedDur = clampVal(req.query.targetDuration, 0, 120, 0);
     const addMusicIfSilent = req.query.addMusicIfSilent === '1' || req.query.addMusicIfSilent === 'true';
+    const shouldStage = req.query.stage === '1' || req.query.stage === 'true';
 
     try {
       await fs.mkdir(workDir, { recursive: true });
@@ -2084,7 +2242,7 @@ app.post(
       let hasAudibleAudio = inInfo.hasAudio;
       if (inInfo.hasAudio && addMusicIfSilent) {
         const meanDb = await detectMeanVolumeDb(inputPath);
-        if (meanDb !== null && meanDb < -62) {
+        if (meanDb !== null && meanDb < -48) {
           hasAudibleAudio = false;
         }
       }
@@ -2093,7 +2251,7 @@ app.post(
       const musicDur = Math.max(1, Math.min(120, finalDur > 0 ? finalDur : 30));
       const musicSpec = buildAmbientMusicSpec(musicDur);
 
-      const args: string[] = ['-y'];
+      const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
       if (shouldExtend) {
         args.push('-stream_loop', '-1');
       }
@@ -2107,12 +2265,20 @@ app.post(
         args.push('-t', musicDur.toFixed(2));
       }
 
-      args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+      // Regenerate monotonic timestamps so looped/headerless WebM streams never jump backwards in DTS
+      args.push('-vf', 'setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2', '-vsync', 'cfr');
 
       if (needsSyntheticMusic) {
-        args.push('-map', '0:v:0', '-map', '1:a:0', '-af', musicSpec.audioFilter);
+        args.push('-map', '0:v:0', '-map', '1:a:0', '-af', `${musicSpec.audioFilter},asetpts=N/SR/TB`);
       } else if (inInfo.hasAudio) {
-        args.push('-map', '0:v:0', '-map', '0:a:0');
+        args.push(
+          '-map',
+          '0:v:0',
+          '-map',
+          '0:a:0',
+          '-af',
+          'aresample=async=1000:first_pts=0,asetpts=N/SR/TB'
+        );
       } else {
         args.push('-map', '0:v:0');
       }
@@ -2132,28 +2298,39 @@ app.post(
         args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2');
       }
 
-      args.push('-movflags', '+faststart', outputPath);
+      args.push('-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', outputPath);
 
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          'ffmpeg',
-          args,
-          { timeout: 90000, maxBuffer: 6 * 1024 * 1024 },
-          (err, _stdout, stderr) => {
-            if (err) reject(new Error(stderr?.slice(-400) || err.message));
-            else resolve();
-          }
-        );
-      });
+      await runFfmpeg(args, 90000);
 
       const outInfo = await probeMedia(outputPath);
       const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
-      const mp4Buffer = await fs.readFile(outputPath);
-      if (mp4Buffer.length === 0) {
+      const outStat = await fs.stat(outputPath);
+      if (outStat.size === 0) {
         res.status(500).json({ error: 'MP4 conversion produced an empty file.' });
         return;
       }
 
+      if (shouldStage) {
+        const staged = await stageExistingFileForDownload(
+          outputPath,
+          req.query.filename || 'cadence-reel.mp4',
+          'video/mp4'
+        );
+        res.status(200).json({
+          token: staged.token,
+          downloadUrl: `/api/downloads/${staged.token}`,
+          filename: staged.filename,
+          contentType: staged.contentType,
+          size: staged.size,
+          expiresAt: staged.expiresAt,
+          durationSec: outInfo.durationSec > 0 ? outInfo.durationSec : finalDur,
+          hasAudio: outInfo.hasAudio,
+          audioMeanDb: outMeanDb,
+        });
+        return;
+      }
+
+      const mp4Buffer = await fs.readFile(outputPath);
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('Content-Length', String(mp4Buffer.length));
       if (outInfo.durationSec > 0) {
@@ -2556,7 +2733,7 @@ app.post(
       const needsAmbientMusic = !sourceHasAudibleAudio;
       const musicSpec = buildAmbientMusicSpec(safeDurationSec);
 
-      const ffmpegArgs: string[] = ['-y'];
+      const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
       if (shouldLoopSource) {
         ffmpegArgs.push('-stream_loop', '-1');
       }
@@ -2579,12 +2756,14 @@ app.post(
 
       if (sourceHasAudibleAudio && hasVoice) {
         filterParts.push(
-          `[0:a]${presetFilter}volume=0.28[srca]`,
+          `[0:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=0.28[srca]`,
           `[${voiceInputIdx}:a]volume=1.0,apad[voa]`,
           `[srca][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
         );
       } else if (sourceHasAudibleAudio) {
-        filterParts.push(`[0:a]${presetFilter}anull[aout]`);
+        filterParts.push(
+          `[0:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}anull[aout]`
+        );
       } else if (hasVoice && musicInputIdx >= 0) {
         filterParts.push(
           `[${musicInputIdx}:a]${musicSpec.audioFilter},volume=0.32[bgmusic]`,
@@ -2604,6 +2783,8 @@ app.post(
         '[vout]',
         '-map',
         '[aout]',
+        '-vsync',
+        'cfr',
         '-c:a',
         'aac',
         '-b:a',
@@ -2620,22 +2801,14 @@ app.post(
         '22',
         '-pix_fmt',
         'yuv420p',
+        '-avoid_negative_ts',
+        'make_zero',
         '-movflags',
         '+faststart',
         outputPath
       );
 
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          'ffmpeg',
-          ffmpegArgs,
-          { timeout: 120000, maxBuffer: 8 * 1024 * 1024 },
-          (err, _stdout, stderr) => {
-            if (err) reject(new Error(stderr?.slice(-500) || err.message));
-            else resolve();
-          }
-        );
-      });
+      await runFfmpeg(ffmpegArgs, 120000);
 
       const outInfo = await probeMedia(outputPath);
       const mp4Buffer = await fs.readFile(outputPath);
@@ -2804,8 +2977,9 @@ app.post(
         filterParts.push(`[vbase]format=yuv420p[vout]`);
       }
 
+      const shouldStage = req.query.stage === '1' || req.query.stage === 'true';
       const musicSpec = buildAmbientMusicSpec(safeDurationSec);
-      const ffmpegArgs: string[] = ['-y'];
+      const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
       if (hasImage) {
         ffmpegArgs.push('-loop', '1', '-i', imagePath);
       } else {
@@ -2818,13 +2992,13 @@ app.post(
         musicIdx = 2;
         ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
         filterParts.push(
-          `[${musicIdx}:a]${musicSpec.audioFilter},volume=0.34[bgmusic]`,
-          `[1:a]volume=1.0,apad[voa]`,
+          `[${musicIdx}:a]${musicSpec.audioFilter},volume=0.34,asetpts=N/SR/TB[bgmusic]`,
+          `[1:a]aresample=async=1000:first_pts=0,volume=1.0,apad,asetpts=N/SR/TB[voa]`,
           `[bgmusic][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
         );
       } else {
         ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
-        filterParts.push(`[${musicIdx}:a]${musicSpec.audioFilter}[aout]`);
+        filterParts.push(`[${musicIdx}:a]${musicSpec.audioFilter},asetpts=N/SR/TB[aout]`);
       }
 
       ffmpegArgs.push(
@@ -2836,6 +3010,8 @@ app.post(
         '[vout]',
         '-map',
         '[aout]',
+        '-vsync',
+        'cfr',
         '-c:v',
         'libx264',
         '-preset',
@@ -2854,31 +3030,45 @@ app.post(
         '48000',
         '-ac',
         '2',
+        '-avoid_negative_ts',
+        'make_zero',
         '-movflags',
         '+faststart',
         outputPath
       );
 
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          'ffmpeg',
-          ffmpegArgs,
-          { timeout: 90000, maxBuffer: 6 * 1024 * 1024 },
-          (err, _stdout, stderr) => {
-            if (err) reject(new Error(stderr?.slice(-500) || err.message));
-            else resolve();
-          }
-        );
-      });
+      await runFfmpeg(ffmpegArgs, 90000);
 
       const outInfo = await probeMedia(outputPath);
-      const mp4Buffer = await fs.readFile(outputPath);
-      if (mp4Buffer.length === 0) {
+      const outStat = await fs.stat(outputPath);
+      if (outStat.size === 0) {
         res.status(500).json({ error: 'Card render produced an empty file.' });
         return;
       }
 
       const finalDur = outInfo.durationSec > 0 ? outInfo.durationSec : safeDurationSec;
+      if (shouldStage) {
+        const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
+        const staged = await stageExistingFileForDownload(
+          outputPath,
+          req.query.filename || 'cadence-reel.mp4',
+          'video/mp4'
+        );
+        res.status(200).json({
+          token: staged.token,
+          downloadUrl: `/api/downloads/${staged.token}`,
+          filename: staged.filename,
+          contentType: staged.contentType,
+          size: staged.size,
+          expiresAt: staged.expiresAt,
+          durationSec: finalDur,
+          hasAudio: outInfo.hasAudio,
+          audioMeanDb: outMeanDb,
+        });
+        return;
+      }
+
+      const mp4Buffer = await fs.readFile(outputPath);
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('Content-Length', String(mp4Buffer.length));
       res.setHeader('X-Render-Duration', finalDur.toFixed(2));
@@ -2897,84 +3087,7 @@ app.post(
   }
 );
 
-// --- Staged HTTP Downloads (reliable Content-Disposition: attachment saves across browsers & iframes) ---
-const STAGED_DOWNLOADS_DIR = path.join(os.tmpdir(), 'cadence-downloads');
-const STAGED_DOWNLOAD_TTL_MS = 10 * 60 * 1000;
-const MAX_STAGED_DOWNLOADS = 40;
-const UUID_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const ALLOWED_DOWNLOAD_MIMES = new Map<string, string>([
-  ['video/mp4', '.mp4'],
-  ['video/webm', '.webm'],
-  ['audio/wav', '.wav'],
-  ['audio/x-wav', '.wav'],
-  ['audio/mpeg', '.mp3'],
-  ['image/png', '.png'],
-  ['image/jpeg', '.jpg'],
-  ['text/plain', '.txt'],
-  ['text/plain; charset=utf-8', '.srt'],
-  ['application/octet-stream', '.bin'],
-]);
-
-interface StagedDownloadEntry {
-  token: string;
-  filePath: string;
-  filename: string;
-  contentType: string;
-  size: number;
-  createdAt: number;
-  expiresAt: number;
-}
-
-const stagedDownloads = new Map<string, StagedDownloadEntry>();
-
-function normalizeDownloadMime(raw: unknown): string {
-  const cleaned = String(raw || '').trim().toLowerCase();
-  const base = cleaned.split(';')[0].trim();
-  if (cleaned === 'text/plain; charset=utf-8') return 'text/plain; charset=utf-8';
-  if (ALLOWED_DOWNLOAD_MIMES.has(base)) return base;
-  return 'application/octet-stream';
-}
-
-function sanitizeDownloadFilename(raw: unknown, contentType: string): string {
-  const baseFallbackExt = ALLOWED_DOWNLOAD_MIMES.get(contentType) || '.mp4';
-  const stripped = String(raw || '')
-    .replace(/[\r\n\t/\\:*?"<>|]+/g, '-')
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^[.-]+|[.-]+$/g, '')
-    .slice(0, 96);
-
-  if (!stripped) return `cadence-cut-download${baseFallbackExt}`;
-  if (/\.[a-z0-9]{2,5}$/i.test(stripped)) return stripped;
-  return `${stripped}${baseFallbackExt}`;
-}
-
-async function removeStagedDownload(token: string): Promise<void> {
-  const entry = stagedDownloads.get(token);
-  if (!entry) return;
-  stagedDownloads.delete(token);
-  await fs.rm(entry.filePath, { force: true }).catch(() => {
-    // Ignore cleanup errors
-  });
-}
-
-async function sweepExpiredDownloads(): Promise<void> {
-  const now = Date.now();
-  const expiredTokens: string[] = [];
-  for (const [token, entry] of stagedDownloads.entries()) {
-    if (entry.expiresAt <= now) {
-      expiredTokens.push(token);
-    }
-  }
-  await Promise.all(expiredTokens.map((token) => removeStagedDownload(token)));
-}
-
-const downloadSweepTimer = setInterval(() => {
-  void sweepExpiredDownloads();
-}, 120_000);
-downloadSweepTimer.unref();
-
+// Staged HTTP Download routes (helpers defined above /api/video/remux)
 app.post(
   '/api/downloads/stage',
   express.raw({
@@ -2989,15 +3102,7 @@ app.post(
     }
 
     try {
-      await sweepExpiredDownloads();
-      await fs.mkdir(STAGED_DOWNLOADS_DIR, { recursive: true });
-
-      if (stagedDownloads.size >= MAX_STAGED_DOWNLOADS) {
-        const oldest = Array.from(stagedDownloads.values()).sort((a, b) => a.createdAt - b.createdAt)[0];
-        if (oldest) {
-          await removeStagedDownload(oldest.token);
-        }
-      }
+      await ensureDownloadCapacity();
 
       const contentType = normalizeDownloadMime(req.query.mime);
       const filename = sanitizeDownloadFilename(req.query.filename, contentType);

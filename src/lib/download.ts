@@ -17,6 +17,8 @@ export interface ReadyDownloadItem {
   sizeBytes: number;
   contentType: string;
   isServerUrl: boolean;
+  durationSec?: number;
+  hasAudio?: boolean;
   createdAt: number;
   expiresAt: number;
 }
@@ -159,6 +161,33 @@ export async function stageAndDownloadBlob(blob: Blob, filename: string): Promis
   }, BLOB_REVOKE_DELAY_MS);
   blobCleanupTimers.set(id, timer);
 
+  registerReadyDownload(item);
+  triggerAnchorDownload(item.url, item.filename);
+  return item;
+}
+
+export function registerStagedDownload(input: {
+  id: string;
+  filename: string;
+  url: string;
+  sizeBytes: number;
+  contentType?: string;
+  durationSec?: number;
+  hasAudio?: boolean;
+  expiresAt?: number;
+}): ReadyDownloadItem {
+  const item: ReadyDownloadItem = {
+    id: input.id,
+    filename: input.filename.trim() || 'download.mp4',
+    url: input.url,
+    sizeBytes: input.sizeBytes,
+    contentType: input.contentType || 'video/mp4',
+    isServerUrl: true,
+    durationSec: input.durationSec,
+    hasAudio: input.hasAudio,
+    createdAt: Date.now(),
+    expiresAt: input.expiresAt || Date.now() + 10 * 60 * 1000,
+  };
   registerReadyDownload(item);
   triggerAnchorDownload(item.url, item.filename);
   return item;
