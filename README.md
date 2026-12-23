@@ -216,6 +216,9 @@ Contributions, feature suggestions, and improvements are welcome.
 
 Feel free to fork the repository, create a feature branch, and submit a pull request.
 
+Features still in progress:
+1. link social media platforms with application.
+
 ---
 
 ## 📄 License
