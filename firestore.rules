@@ -111,6 +111,7 @@ service cloud.firestore {
           'fitMode',
           'focalX',
           'focalY',
+          'videoScale',
           'brandWatermark',
           'audioPreset'
         ])
@@ -138,6 +139,7 @@ service cloud.firestore {
         && (!('fitMode' in style) || (style.fitMode is string && style.fitMode in ['cover', 'contain_blur']))
         && (!('focalX' in style) || (style.focalX is number && style.focalX >= 0 && style.focalX <= 100))
         && (!('focalY' in style) || (style.focalY is number && style.focalY >= 0 && style.focalY <= 100))
+        && (!('videoScale' in style) || (style.videoScale is number && style.videoScale >= 50 && style.videoScale <= 300))
         && (!('brandWatermark' in style) || (style.brandWatermark is string && style.brandWatermark.size() <= 60))
         && (!('audioPreset' in style) || (style.audioPreset is string && style.audioPreset in ['off', 'studio_voice', 'podcast_warm', 'crisp_broadcast', 'noisy_room']));
     }

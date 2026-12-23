@@ -20,6 +20,7 @@ export interface SavedVideoRecord {
   startSec?: number;
   focalX?: number;
   focalY?: number;
+  videoScale?: number;
   fitMode?: 'cover' | 'contain_blur';
   audioPreset?: AudioPreset;
   captionStyle?: Pick<
@@ -46,10 +47,36 @@ interface StoredSourceVideoEntry {
   updatedAt: string;
 }
 
+export interface DownloadedVideoRecord {
+  id: string;
+  ownerId: string;
+  title: string;
+  sourceType: 'upload' | 'youtube';
+  fileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  thumbnailUrl: string;
+  youtubeUrl?: string | null;
+  youtubeVideoId?: string | null;
+  channelName?: string | null;
+  transcript?: string;
+  hasOriginalMedia: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface StoredDownloadedVideoEntry extends DownloadedVideoRecord {
+  blob: Blob;
+}
+
 const DB_NAME = 'cadence_cut_saved_videos_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'videos';
 const SOURCE_STORE_NAME = 'sourceVideos';
+const SOURCE_LIBRARY_STORE = 'sourceLibrary';
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -68,6 +95,11 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(SOURCE_STORE_NAME)) {
         const sourceStore = db.createObjectStore(SOURCE_STORE_NAME, { keyPath: 'projectId' });
         sourceStore.createIndex('ownerId', 'ownerId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(SOURCE_LIBRARY_STORE)) {
+        const libStore = db.createObjectStore(SOURCE_LIBRARY_STORE, { keyPath: 'id' });
+        libStore.createIndex('ownerId', 'ownerId', { unique: false });
+        libStore.createIndex('createdAt', 'createdAt', { unique: false });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -232,8 +264,189 @@ export async function listSourceVideoBlobs(
   });
 }
 
-export function getVideoExtension(mimeType: string): 'mp4' | 'webm' {
-  return mimeType && mimeType.toLowerCase().includes('mp4') ? 'mp4' : 'webm';
+function stripDownloadedBlob(entry: StoredDownloadedVideoEntry): DownloadedVideoRecord {
+  const { blob: _blob, ...meta } = entry;
+  return meta;
+}
+
+export async function listDownloadedVideos(ownerId: string): Promise<DownloadedVideoRecord[]> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SOURCE_LIBRARY_STORE, 'readonly');
+    const store = tx.objectStore(SOURCE_LIBRARY_STORE);
+    const index = store.index('ownerId');
+    const req = index.getAll(ownerId);
+    req.onsuccess = () => {
+      const rows = (req.result as StoredDownloadedVideoEntry[]) || [];
+      const metas = rows
+        .map(stripDownloadedBlob)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      resolve(metas);
+    };
+    req.onerror = () => reject(req.error ?? new Error('Could not load downloaded videos.'));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+export async function saveDownloadedVideo(
+  record: DownloadedVideoRecord,
+  blob: Blob
+): Promise<DownloadedVideoRecord> {
+  if (!blob || blob.size === 0) {
+    throw new Error('Video file was empty. Please try again.');
+  }
+  const db = await openDatabase();
+  const entry: StoredDownloadedVideoEntry = { ...record, blob };
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SOURCE_LIBRARY_STORE, 'readwrite');
+    const store = tx.objectStore(SOURCE_LIBRARY_STORE);
+    const req = store.put(entry);
+    req.onsuccess = () => resolve(record);
+    req.onerror = () => reject(req.error ?? new Error('Could not save downloaded video.'));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+export async function getDownloadedVideoBlob(id: string): Promise<Blob | null> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SOURCE_LIBRARY_STORE, 'readonly');
+    const store = tx.objectStore(SOURCE_LIBRARY_STORE);
+    const req = store.get(id);
+    req.onsuccess = () => {
+      const row = req.result as StoredDownloadedVideoEntry | undefined;
+      resolve(row?.blob ?? null);
+    };
+    req.onerror = () => reject(req.error ?? new Error('Could not read downloaded video file.'));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+export async function deleteDownloadedVideo(id: string): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SOURCE_LIBRARY_STORE, 'readwrite');
+    const store = tx.objectStore(SOURCE_LIBRARY_STORE);
+    const req = store.delete(id);
+    req.onerror = () => reject(req.error ?? new Error('Could not delete downloaded video.'));
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error('Could not delete downloaded video.'));
+    };
+  });
+}
+
+export interface CapturedVideoMeta {
+  durationSec: number;
+  width: number;
+  height: number;
+  thumbnailUrl: string;
+}
+
+/**
+ * Safely probes video duration, resolution, and a JPEG thumbnail frame from a local File/Blob.
+ * Always resolves even if the browser cannot decode a frame or codec.
+ */
+export async function captureVideoMetadataAndThumbnail(
+  fileOrBlob: Blob
+): Promise<CapturedVideoMeta> {
+  const fallback: CapturedVideoMeta = {
+    durationSec: 0,
+    width: 1280,
+    height: 720,
+    thumbnailUrl: '',
+  };
+  if (typeof document === 'undefined' || !fileOrBlob || fileOrBlob.size === 0) {
+    return fallback;
+  }
+
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(fileOrBlob);
+    const video = document.createElement('video');
+    let settled = false;
+
+    const cleanup = (result: CapturedVideoMeta) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(objectUrl);
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => {
+      cleanup({
+        durationSec: Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : 0,
+        width: video.videoWidth || 1280,
+        height: video.videoHeight || 720,
+        thumbnailUrl: '',
+      });
+    }, 4500);
+
+    const captureFrame = () => {
+      const width = video.videoWidth || 1280;
+      const height = video.videoHeight || 720;
+      const durationSec =
+        Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : 0;
+      let thumbnailUrl = '';
+      try {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          const maxW = 480;
+          const scale = Math.min(1, maxW / video.videoWidth);
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(160, Math.round(video.videoWidth * scale));
+          canvas.height = Math.max(90, Math.round(video.videoHeight * scale));
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            thumbnailUrl = canvas.toDataURL('image/jpeg', 0.8);
+          }
+        }
+      } catch {
+        thumbnailUrl = '';
+      }
+      cleanup({ durationSec, width, height, thumbnailUrl });
+    };
+
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+
+    video.onloadedmetadata = () => {
+      const targetTime =
+        Number.isFinite(video.duration) && video.duration > 1.5
+          ? Math.min(1, video.duration * 0.15)
+          : 0;
+      if (targetTime > 0) {
+        video.onseeked = captureFrame;
+        try {
+          video.currentTime = targetTime;
+        } catch {
+          captureFrame();
+        }
+      } else {
+        captureFrame();
+      }
+    };
+
+    video.onerror = () => cleanup(fallback);
+    video.src = objectUrl;
+  });
+}
+
+export function getVideoExtension(mimeType: string): 'mp4' | 'webm' | 'mov' | 'mkv' | 'avi' {
+  const lower = (mimeType || '').toLowerCase();
+  if (lower.includes('quicktime') || lower.includes('mov')) return 'mov';
+  if (lower.includes('matroska') || lower.includes('mkv')) return 'mkv';
+  if (lower.includes('msvideo') || lower.includes('avi')) return 'avi';
+  if (lower.includes('webm')) return 'webm';
+  return 'mp4';
 }
 
 export function formatFileSize(bytes: number): string {

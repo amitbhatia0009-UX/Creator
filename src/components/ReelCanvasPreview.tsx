@@ -11,8 +11,20 @@ import { formatTimecode } from '../lib/validation';
 import { getExistingAudioChain, getOrCreateAudioChain } from '../lib/audioMaster';
 import { isReelCaptionsVisible, setReelCaptionsVisible } from '../lib/captionPrefs';
 import { getVideoExtension, type SavedVideoRecord } from '../lib/savedVideosStore';
-import { renderCardViaServer, renderReelViaServer } from '../lib/videoRender';
-import { stageAndDownloadBlob } from '../lib/download';
+import {
+  getExportFormatMeta,
+  renderCardViaServer,
+  renderReelViaServer,
+  stageCardRenderViaServer,
+  stageReelViaServer,
+  type ExportVideoFormat,
+} from '../lib/videoRender';
+import { registerStagedDownload, stageAndDownloadBlob, type ReadyDownloadItem } from '../lib/download';
+import {
+  DownloadFormatModal,
+  resolveExportDimensions,
+  type ExportQuality,
+} from './DownloadFormatModal';
 
 // Module-level cache so generated voiceover WAV URLs stay instant across reel switches & replays
 const narrationCache = new Map<string, string>();
@@ -78,6 +90,7 @@ interface ReelCanvasPreviewProps {
   showCaptions?: boolean;
   onToggleCaptions?: (next: boolean) => void;
   onReposition?: (focalX: number, focalY: number) => void;
+  onResize?: (videoScale: number) => void;
   ownerId?: string;
   onSaveVideo?: (record: SavedVideoRecord, blob: Blob) => Promise<void> | void;
   onOpenSavedVideos?: () => void;
@@ -95,9 +108,11 @@ export function ReelCanvasPreview({
   showCaptions,
   onToggleCaptions,
   onReposition,
+  onResize,
   ownerId = 'preview',
   onSaveVideo,
   onOpenSavedVideos,
+  onAttachSourceVideo,
 }: ReelCanvasPreviewProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -106,8 +121,13 @@ export function ReelCanvasPreview({
   const [imgFailed, setImgFailed] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [isSavingVideo, setIsSavingVideo] = useState(false);
+  const [isAttachingVideo, setIsAttachingVideo] = useState(false);
   const [justSavedVideo, setJustSavedVideo] = useState(false);
+  const attachVideoInputRef = useRef<HTMLInputElement | null>(null);
   const [exportStatus, setExportStatus] = useState('');
+  const [exportError, setExportError] = useState('');
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [readyExport, setReadyExport] = useState<ReadyDownloadItem | null>(null);
   const [generatedVoiceUrl, setGeneratedVoiceUrl] = useState('');
   const [isLoadingVoice, setIsLoadingVoice] = useState(false);
   const [voiceError, setVoiceError] = useState('');
@@ -133,6 +153,8 @@ export function ReelCanvasPreview({
   const [ytReady, setYtReady] = useState(false);
   const [dragFocal, setDragFocal] = useState<{ x: number; y: number } | null>(null);
   const [isDraggingFrame, setIsDraggingFrame] = useState(false);
+  const [dragScale, setDragScale] = useState<number | null>(null);
+  const [isResizingFrame, setIsResizingFrame] = useState(false);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     pointerId: number;
@@ -143,6 +165,14 @@ export function ReelCanvasPreview({
     moved: boolean;
     lastX: number;
     lastY: number;
+  } | null>(null);
+  const resizeRef = useRef<{
+    pointerId: number;
+    centerX: number;
+    centerY: number;
+    startDist: number;
+    baseScale: number;
+    lastScale: number;
   } | null>(null);
 
   const captionsVisible = showCaptions ?? internalShowCaptions;
@@ -164,10 +194,14 @@ export function ReelCanvasPreview({
   const fitMode = style.fitMode || 'contain_blur';
   const focalX = style.focalX ?? 50;
   const focalY = style.focalY ?? 45;
+  const videoScale = Math.max(50, Math.min(300, style.videoScale ?? 100));
+  const effectiveScale = dragScale ?? videoScale;
+  const scaleFactor = effectiveScale / 100;
   const effectiveFocalX = dragFocal ? dragFocal.x : focalX;
   const effectiveFocalY = dragFocal ? dragFocal.y : focalY;
   const audioPreset = style.audioPreset || 'studio_voice';
   const canDragFrame = !compact && Boolean(onReposition);
+  const canResizeFrame = !compact && Boolean(onResize);
 
   const narrationScript = useMemo(() => buildNarrationScript(reel), [reel]);
   const cacheKey = `${reel.id}:${narrationScript}`;
@@ -205,10 +239,16 @@ export function ReelCanvasPreview({
     setCurrentTime(0);
     setIsPlaying(false);
     setVoiceError('');
+    setReadyExport(null);
+    setExportError('');
+    setIsExportModalOpen(false);
     setYtReady(false);
     setDragFocal(null);
     setIsDraggingFrame(false);
+    setDragScale(null);
+    setIsResizingFrame(false);
     dragRef.current = null;
+    resizeRef.current = null;
     setInternalShowCaptions(isReelCaptionsVisible(reel.id));
     setGeneratedVoiceUrl(narrationCache.get(cacheKey) || '');
     setCaptionVoiceEnabled(Boolean(reel.dubbedAudioUrl) || readVoicePref(hasSourceAudio));
@@ -224,6 +264,10 @@ export function ReelCanvasPreview({
   useEffect(() => {
     setDragFocal(null);
   }, [focalX, focalY]);
+
+  useEffect(() => {
+    setDragScale(null);
+  }, [videoScale]);
 
   // Listen for official YouTube player time/state updates to keep animated captions tightly synced
   useEffect(() => {
@@ -602,7 +646,10 @@ export function ReelCanvasPreview({
   };
 
   // Render exact HD platform aspect ratio video with real moving video, audio/music & optional burned-in captions
-  const renderFinalVideoBlob = async (): Promise<{
+  const renderFinalVideoBlob = async (
+    preferredFormat: ExportVideoFormat = 'mp4',
+    targetDims?: { width: number; height: number }
+  ): Promise<{
     blob: Blob;
     width: number;
     height: number;
@@ -613,10 +660,9 @@ export function ReelCanvasPreview({
     mimeType: string;
   }> => {
     const shouldBurnCaptions = showCaptions !== undefined ? showCaptions : isReelCaptionsVisible(reel.id);
-    setExportStatus(`Preparing ${aspectMeta.id} (${aspectMeta.width}×${aspectMeta.height})...`);
-
-    const width = aspectMeta.width;
-    const height = aspectMeta.height;
+    const width = targetDims?.width ?? aspectMeta.width;
+    const height = targetDims?.height ?? aspectMeta.height;
+    setExportStatus(`Preparing ${aspectMeta.id} (${width}×${height})...`);
 
     // Resolve optional caption voiceover (only when user enabled Caption voice or dubbed)
     let voiceUrlForExport = captionVoiceEnabled ? cachedOrDubbedVoice : '';
@@ -652,9 +698,11 @@ export function ReelCanvasPreview({
             durationSec: duration,
             focalX,
             focalY,
+            videoScale,
             fitMode,
             audioPreset,
             burnCaptions: shouldBurnCaptions,
+            format: preferredFormat,
             captionStyle: {
               fontSize: style.fontSize,
               textColor: style.textColor,
@@ -699,8 +747,10 @@ export function ReelCanvasPreview({
         durationSec: duration,
         focalX,
         focalY,
+        videoScale,
         fitMode,
         burnCaptions: shouldBurnCaptions,
+        format: preferredFormat,
         captionStyle: {
           fontSize: style.fontSize,
           textColor: style.textColor,
@@ -985,10 +1035,12 @@ export function ReelCanvasPreview({
           ctx.filter = 'blur(24px) brightness(0.55)';
           ctx.drawImage(src, (width - sw * bgScale) / 2, (height - sh * bgScale) / 2, sw * bgScale, sh * bgScale);
           ctx.restore();
-          const fgScale = Math.min(width / sw, height / sh);
-          ctx.drawImage(src, (width - sw * fgScale) / 2, (height - sh * fgScale) / 2, sw * fgScale, sh * fgScale);
+          const fgScale = Math.min(width / sw, height / sh) * scaleFactor;
+          const dw = sw * fgScale;
+          const dh = sh * fgScale;
+          ctx.drawImage(src, (width - dw) * (focalX / 100), (height - dh) * (focalY / 100), dw, dh);
         } else {
-          const scale = Math.max(width / sw, height / sh);
+          const scale = Math.max(width / sw, height / sh) * scaleFactor;
           const dw = sw * scale;
           const dh = sh * scale;
           const dx = (width - dw) * (focalX / 100);
@@ -1217,29 +1269,173 @@ export function ReelCanvasPreview({
     }
   };
 
-  const handleExportWebM = async () => {
+  const handleOpenExportModal = () => {
+    setExportError('');
+    setIsExportModalOpen(true);
+  };
+
+  const handleConfirmExport = async (
+    requestedFormat: ExportVideoFormat,
+    quality: ExportQuality
+  ) => {
     if (isExporting || isSavingVideo) return;
     setIsExporting(true);
     setJustSavedVideo(false);
-    try {
-      const rendered = await renderFinalVideoBlob();
-      const ext = getVideoExtension(rendered.mimeType);
-      const ratioSlug = aspectMeta.id.replace(':', 'x');
-      const filename = `${reel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'reel'}-${ratioSlug}.${ext}`;
-      setExportStatus('Preparing download...');
-      await stageAndDownloadBlob(rendered.blob, filename);
+    setExportError('');
+    setReadyExport(null);
 
+    try {
+      const targetDims = resolveExportDimensions(aspectMeta.width, aspectMeta.height, quality);
+      const fmtMeta = getExportFormatMeta(requestedFormat);
+      const ratioSlug = aspectMeta.id.replace(':', 'x');
+      const baseFilename = `${reel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'reel'}-${ratioSlug}`;
+      const shouldBurnCaptions = showCaptions !== undefined ? showCaptions : isReelCaptionsVisible(reel.id);
+
+      let voiceBlob: Blob | null = null;
+      if (captionVoiceEnabled) {
+        let voiceUrl = cachedOrDubbedVoice;
+        if (!voiceUrl) {
+          setExportStatus('Generating caption voice...');
+          voiceUrl = await ensureVoiceoverUrl();
+        }
+        if (voiceUrl) {
+          try {
+            const voiceRes = await fetch(voiceUrl);
+            if (voiceRes.ok) voiceBlob = await voiceRes.blob();
+          } catch {
+            voiceBlob = null;
+          }
+        }
+      }
+
+      // Direct staged path for YouTube/sample reels (zero browser re-upload, smooth zoompan motion + audio)
+      if (!reel.localVideoUrl) {
+        setExportStatus(
+          `Rendering ${fmtMeta.label} (${targetDims.width}×${targetDims.height}) · ${formatTimecode(duration)}...`
+        );
+        const staged = await stageCardRenderViaServer(
+          {
+            thumbnailUrl: reel.thumbnailUrl,
+            voiceBlob,
+            width: targetDims.width,
+            height: targetDims.height,
+            durationSec: duration,
+            focalX,
+            focalY,
+            videoScale,
+            fitMode,
+            burnCaptions: shouldBurnCaptions,
+            format: requestedFormat,
+            captionStyle: {
+              fontSize: style.fontSize,
+              textColor: style.textColor,
+              accentColor: style.accentColor,
+              preset: style.preset,
+              alignment: style.alignment,
+              verticalOffset: style.verticalOffset,
+              brandWatermark: style.brandWatermark,
+            },
+            captions: reel.captions,
+          },
+          `${baseFilename}.${requestedFormat}`
+        );
+        const readyItem = registerStagedDownload({
+          id: staged.token,
+          filename: staged.filename,
+          url: staged.downloadUrl,
+          sizeBytes: staged.size,
+          contentType: staged.contentType || fmtMeta.mimeType,
+          durationSec: Math.round(staged.durationSec || duration),
+          hasAudio: Boolean(staged.hasAudio),
+          expiresAt: staged.expiresAt,
+        });
+        setReadyExport(readyItem);
+        setExportStatus(
+          staged.hasAudio
+            ? `Ready: ${aspectMeta.id} ${fmtMeta.label} · ${formatTimecode(Math.round(staged.durationSec || duration))} with audio`
+            : `Ready: ${aspectMeta.id} ${fmtMeta.label} · ${formatTimecode(Math.round(staged.durationSec || duration))}`
+        );
+        return;
+      }
+
+      // Uploaded/attached video: stage directly via server ffmpeg when within limit
+      const sourceRes = await fetch(reel.localVideoUrl);
+      if (sourceRes.ok) {
+        const sourceBlob = await sourceRes.blob();
+        if (sourceBlob.size > 0 && sourceBlob.size <= 75 * 1024 * 1024) {
+          setExportStatus(
+            `Rendering ${fmtMeta.label} (${targetDims.width}×${targetDims.height}) · ${formatTimecode(duration)}...`
+          );
+          const staged = await stageReelViaServer(
+            {
+              sourceBlob,
+              voiceBlob,
+              width: targetDims.width,
+              height: targetDims.height,
+              startSec: reel.startSec || 0,
+              durationSec: duration,
+              focalX,
+              focalY,
+              videoScale,
+              fitMode,
+              audioPreset,
+              burnCaptions: shouldBurnCaptions,
+              format: requestedFormat,
+              captionStyle: {
+                fontSize: style.fontSize,
+                textColor: style.textColor,
+                accentColor: style.accentColor,
+                preset: style.preset,
+                alignment: style.alignment,
+                verticalOffset: style.verticalOffset,
+                brandWatermark: style.brandWatermark,
+              },
+              captions: reel.captions,
+            },
+            `${baseFilename}.${requestedFormat}`
+          );
+          const readyItem = registerStagedDownload({
+            id: staged.token,
+            filename: staged.filename,
+            url: staged.downloadUrl,
+            sizeBytes: staged.size,
+            contentType: staged.contentType || fmtMeta.mimeType,
+            durationSec: Math.round(staged.durationSec || duration),
+            hasAudio: Boolean(staged.hasAudio),
+            expiresAt: staged.expiresAt,
+          });
+          setReadyExport(readyItem);
+          setExportStatus(
+            staged.hasAudio
+              ? `Ready: ${aspectMeta.id} ${fmtMeta.label} · ${formatTimecode(Math.round(staged.durationSec || duration))} with audio`
+              : `Ready: ${aspectMeta.id} ${fmtMeta.label} · ${formatTimecode(Math.round(staged.durationSec || duration))}`
+          );
+          return;
+        }
+      }
+
+      // Fallback for oversized local video (>75MB)
+      const rendered = await renderFinalVideoBlob(requestedFormat, targetDims);
+      const ext = getVideoExtension(rendered.mimeType);
+      const filename = `${baseFilename}.${ext}`;
+      setExportStatus('Preparing download...');
+      const readyItem = await stageAndDownloadBlob(rendered.blob, filename);
+      setReadyExport({
+        ...readyItem,
+        durationSec: rendered.durationSec,
+        hasAudio: rendered.audioAttached,
+      });
       setExportStatus(
         rendered.audioAttached
-          ? `Ready: ${aspectMeta.id} ${getVideoExtension(rendered.mimeType).toUpperCase()} · ${formatTimecode(rendered.durationSec)} with audio`
-          : `Ready: ${aspectMeta.id} ${getVideoExtension(rendered.mimeType).toUpperCase()} · ${formatTimecode(rendered.durationSec)}`
+          ? `Ready: ${aspectMeta.id} ${ext.toUpperCase()} · ${formatTimecode(rendered.durationSec)} with audio`
+          : `Ready: ${aspectMeta.id} ${ext.toUpperCase()} · ${formatTimecode(rendered.durationSec)}`
       );
-      window.setTimeout(() => setExportStatus(''), 4000);
     } catch (error) {
       console.error('Export failed:', error);
       const msg = error instanceof Error ? error.message : 'Export unavailable';
-      setExportStatus(msg.slice(0, 80));
-      window.setTimeout(() => setExportStatus(''), 4000);
+      setExportError(msg);
+      setExportStatus(msg.slice(0, 100));
+      window.setTimeout(() => setExportStatus(''), 5000);
     } finally {
       setIsExporting(false);
     }
@@ -1249,6 +1445,7 @@ export function ReelCanvasPreview({
     if (!onSaveVideo || isExporting || isSavingVideo) return;
     setIsSavingVideo(true);
     setJustSavedVideo(false);
+    setReadyExport(null);
     try {
       const rendered = await renderFinalVideoBlob();
       const now = new Date().toISOString();
@@ -1272,6 +1469,7 @@ export function ReelCanvasPreview({
         startSec: reel.startSec || 0,
         focalX,
         focalY,
+        videoScale,
         fitMode,
         audioPreset,
         captionStyle: {
@@ -1285,7 +1483,7 @@ export function ReelCanvasPreview({
         },
         captions: reel.captions,
         kept: false,
-        sourceType: rendered.hasMovingVideo ? 'uploaded' : hasYouTubeVideo ? 'youtube' : 'thumbnail',
+        sourceType: hasUploadedVideo ? 'uploaded' : hasYouTubeVideo ? 'youtube' : 'thumbnail',
         createdAt: now,
         updatedAt: now,
       };
@@ -1448,6 +1646,59 @@ export function ReelCanvasPreview({
     }
   };
 
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!canResizeFrame || !frameRef.current) return;
+    const rect = frameRef.current.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const startDist = Math.max(24, Math.hypot(e.clientX - centerX, e.clientY - centerY));
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeRef.current = {
+      pointerId: e.pointerId,
+      centerX,
+      centerY,
+      startDist,
+      baseScale: effectiveScale,
+      lastScale: effectiveScale,
+    };
+    setIsResizingFrame(true);
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const r = resizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    const currentDist = Math.max(12, Math.hypot(e.clientX - r.centerX, e.clientY - r.centerY));
+    const ratio = currentDist / r.startDist;
+    const nextScale = Math.max(50, Math.min(300, r.baseScale * ratio));
+    r.lastScale = nextScale;
+    setDragScale(nextScale);
+  };
+
+  const handleResizePointerEnd = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const r = resizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore release errors
+    }
+    resizeRef.current = null;
+    setIsResizingFrame(false);
+    const rounded = Math.round(r.lastScale);
+    if (rounded === Math.round(videoScale)) {
+      setDragScale(null);
+    } else {
+      setDragScale(rounded);
+      onResize?.(rounded);
+    }
+  };
+
   const progressPct = Math.max(0, Math.min(100, (currentTime / duration) * 100));
   const isDark = variant === 'dark';
 
@@ -1494,7 +1745,11 @@ export function ReelCanvasPreview({
             muted={isMuted}
             playsInline
             onTimeUpdate={handleVideoTimeUpdate}
-            style={{ objectPosition }}
+            style={{
+              objectPosition,
+              transform: scaleFactor !== 1 ? `scale(${scaleFactor})` : undefined,
+              transformOrigin: `${effectiveFocalX}% ${effectiveFocalY}%`,
+            }}
             className={`relative w-full h-full ${fitMode === 'contain_blur' ? 'object-contain' : 'object-cover'}`}
           />
         ) : hasYouTubeVideo && !compact ? (
@@ -1518,7 +1773,8 @@ export function ReelCanvasPreview({
               style={{
                 left: `${effectiveFocalX}%`,
                 top: `${effectiveFocalY}%`,
-                transform: `translate(-${effectiveFocalX}%, -${effectiveFocalY}%)`,
+                transform: `translate(-${effectiveFocalX}%, -${effectiveFocalY}%) scale(${scaleFactor})`,
+                transformOrigin: 'center center',
               }}
               className={`absolute border-0 pointer-events-none ${
                 fitMode === 'contain_blur'
@@ -1539,7 +1795,11 @@ export function ReelCanvasPreview({
             alt={reel.title}
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            style={{ objectPosition }}
+            style={{
+              objectPosition,
+              transform: scaleFactor !== 1 ? `scale(${scaleFactor})` : undefined,
+              transformOrigin: `${effectiveFocalX}% ${effectiveFocalY}%`,
+            }}
             className={`relative w-full h-full ${
               fitMode === 'contain_blur' ? 'object-contain' : 'object-cover reel-ken-burns'
             } ${isPlaying ? '' : 'reel-ken-burns-paused'}`}
@@ -1634,14 +1894,18 @@ export function ReelCanvasPreview({
               )}
             </span>
 
-            {isDraggingFrame ? (
+            {isResizingFrame ? (
+              <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-md bg-blue-600/90 backdrop-blur-sm ring-1 ring-white/25 text-[11px] font-mono tabular-nums text-white whitespace-nowrap">
+                Size {Math.round(effectiveScale)}%
+              </div>
+            ) : isDraggingFrame ? (
               <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-md bg-black/75 backdrop-blur-sm ring-1 ring-white/20 text-[11px] font-mono tabular-nums text-white whitespace-nowrap">
                 X {Math.round(effectiveFocalX)}% · Y {Math.round(effectiveFocalY)}%
               </div>
             ) : (
               <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/55 backdrop-blur-xs text-[10px] font-medium text-white/85 opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">
                 <Move className="w-3 h-3" />
-                Drag to frame
+                {canResizeFrame ? 'Drag to move · Corners to resize' : 'Drag to frame'}
               </div>
             )}
           </div>
@@ -1666,6 +1930,34 @@ export function ReelCanvasPreview({
               )}
             </span>
           </button>
+        )}
+
+        {/* Corner Resize Handles */}
+        {canResizeFrame && (
+          <>
+            {(
+              [
+                { key: 'nw', pos: 'top-2 left-2', cursor: 'cursor-nwse-resize', label: 'Resize video from top-left corner' },
+                { key: 'ne', pos: 'top-2 right-2', cursor: 'cursor-nesw-resize', label: 'Resize video from top-right corner' },
+                { key: 'sw', pos: 'bottom-2 left-2', cursor: 'cursor-nesw-resize', label: 'Resize video from bottom-left corner' },
+                { key: 'se', pos: 'bottom-2 right-2', cursor: 'cursor-nwse-resize', label: 'Resize video from bottom-right corner' },
+              ] as const
+            ).map((h) => (
+              <button
+                key={h.key}
+                type="button"
+                aria-label={h.label}
+                title="Drag corner to resize video"
+                onPointerDown={handleResizePointerDown}
+                onPointerMove={handleResizePointerMove}
+                onPointerUp={handleResizePointerEnd}
+                onPointerCancel={handleResizePointerEnd}
+                className={`absolute ${h.pos} z-20 w-4 h-4 rounded-sm bg-white/90 border-2 border-blue-600 shadow-sm touch-none transition-transform hover:scale-125 ${h.cursor} ${
+                  isResizingFrame ? 'opacity-100 scale-110' : 'opacity-70 hover:opacity-100'
+                }`}
+              />
+            ))}
+          </>
         )}
       </div>
 
@@ -1907,7 +2199,7 @@ export function ReelCanvasPreview({
                 <button
                   type="button"
                   disabled={isExporting || isSavingVideo}
-                  onClick={() => void handleExportWebM()}
+                  onClick={handleOpenExportModal}
                   className={`${onSaveVideo ? '' : 'w-full '}inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     isDark
                       ? 'bg-white/12 text-white hover:bg-white/20 ring-1 ring-white/12'
@@ -1919,13 +2211,73 @@ export function ReelCanvasPreview({
                   ) : (
                     <Download className="w-3.5 h-3.5" />
                   )}
-                  {isExporting ? 'Exporting...' : `Export ${aspectMeta.id}`}
+                  {isExporting ? 'Exporting...' : `Download ${aspectMeta.id}`}
                 </button>
               </div>
+              {hasYouTubeVideo && (
+                <div className="space-y-2 pt-0.5">
+                  <p className={`text-[10px] leading-snug ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    YouTube links cannot download raw video/audio streams. Exported files contain the framed thumbnail with smooth motion, captions, and synth music.
+                  </p>
+                  {onAttachSourceVideo && (
+                    <>
+                      <input
+                        ref={attachVideoInputRef}
+                        type="file"
+                        accept="video/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setIsAttachingVideo(true);
+                          void Promise.resolve(onAttachSourceVideo(reel.id, file))
+                            .catch((err) => {
+                              setExportError(err instanceof Error ? err.message : 'Could not attach video file.');
+                            })
+                            .finally(() => setIsAttachingVideo(false));
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={isAttachingVideo || isExporting || isSavingVideo}
+                        onClick={() => attachVideoInputRef.current?.click()}
+                        className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                          isDark
+                            ? 'bg-blue-500/15 text-blue-200 ring-1 ring-blue-400/30 hover:bg-blue-500/25'
+                            : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
+                        }`}
+                      >
+                        {isAttachingVideo && <Loader2 className="w-3 h-3 animate-spin" />}
+                        {isAttachingVideo ? 'Attaching video...' : 'Attach original video file for real audio & footage'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
       )}
+
+      <DownloadFormatModal
+        open={isExportModalOpen}
+        title={reel.title}
+        aspectRatioLabel={aspectMeta.id}
+        durationSec={duration}
+        baseWidth={aspectMeta.width}
+        baseHeight={aspectMeta.height}
+        defaultFormat="mp4"
+        isProcessing={isExporting}
+        statusText={exportStatus}
+        errorText={exportError}
+        readyItem={readyExport}
+        onClearReady={() => setReadyExport(null)}
+        onClose={() => {
+          if (!isExporting) setIsExportModalOpen(false);
+        }}
+        onConfirm={(format, quality) => void handleConfirmExport(format, quality)}
+      />
     </div>
   );
 }

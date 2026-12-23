@@ -71,6 +71,7 @@ export function sanitizeCaptionStyle(style: Partial<CaptionStyle>): CaptionStyle
     fitMode: style.fitMode === 'contain_blur' ? 'contain_blur' : 'cover',
     focalX: clampNumber(Number(style.focalX ?? 50), 0, 100),
     focalY: clampNumber(Number(style.focalY ?? 45), 0, 100),
+    videoScale: clampNumber(Number(style.videoScale ?? 100), 50, 300),
     brandWatermark: sanitizeText(style.brandWatermark || '', 60),
     audioPreset:
       style.audioPreset && validAudio.includes(style.audioPreset)

@@ -148,6 +148,34 @@ export async function fetchMyYouTubeChannel(accessToken: string): Promise<YouTub
  * Opens Google sign-in with YouTube channel access, caches the token in memory only,
  * and returns the signed-in Firebase user plus verified YouTube channel metadata.
  */
+export function formatYouTubeAuthError(error: unknown): string {
+  const errObj = error as { code?: string; message?: string } | null;
+  const code = String(errObj?.code || '').toLowerCase();
+  const msg = String(errObj?.message || (error instanceof Error ? error.message : ''));
+  const combined = `${code} ${msg}`.toLowerCase();
+
+  if (
+    combined.includes('access_denied') ||
+    combined.includes('has not completed the google verification') ||
+    combined.includes('verification process')
+  ) {
+    return 'Google blocked access (Error 403: access_denied) because the OAuth app is in Testing mode. Add your Google email under Test users in Google Cloud Console, then click Connect YouTube again.';
+  }
+  if (combined.includes('popup-closed-by-user')) {
+    return 'YouTube sign-in popup was closed. If Google showed "Error 403: access_denied", add your email under Test users in Google Cloud Console below and retry.';
+  }
+  if (combined.includes('unauthorized-domain')) {
+    return 'This app domain is not authorized in Firebase Authentication. Add it under Authorized domains in Firebase Console.';
+  }
+  if (combined.includes('popup-blocked')) {
+    return 'Your browser blocked the Google sign-in popup. Allow popups for this site and try again.';
+  }
+  if (combined.includes('youtube data api v3 has not been used') || combined.includes('accessnotconfigured')) {
+    return 'YouTube Data API v3 is not enabled on this Google Cloud project. Enable it in APIs & Services → Library and retry.';
+  }
+  return msg || 'Could not connect YouTube channel.';
+}
+
 export async function connectYouTubeChannel(): Promise<{
   user: User;
   accessToken: string;
@@ -155,16 +183,20 @@ export async function connectYouTubeChannel(): Promise<{
 }> {
   ensureAuthClearListener();
   const provider = buildYouTubeProvider();
-  const result = await signInWithPopup(auth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  const accessToken = credential?.accessToken;
-  if (!accessToken) {
-    throw new Error('Google sign-in completed, but no YouTube access token was returned. Please try again.');
-  }
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const accessToken = credential?.accessToken;
+    if (!accessToken) {
+      throw new Error('Google sign-in completed, but no YouTube access token was returned. Please try again.');
+    }
 
-  cachedYouTubeAccessToken = accessToken;
-  const channel = await fetchMyYouTubeChannel(accessToken);
-  return { user: result.user, accessToken, channel };
+    cachedYouTubeAccessToken = accessToken;
+    const channel = await fetchMyYouTubeChannel(accessToken);
+    return { user: result.user, accessToken, channel };
+  } catch (error) {
+    throw new Error(formatYouTubeAuthError(error));
+  }
 }
 
 /**
@@ -183,7 +215,7 @@ export async function uploadYouTubeShort(params: {
     throw new Error('Please connect your YouTube channel before uploading Shorts.');
   }
 
-  const trimmedTitle = params.title.trim().slice(0, 90) || 'Cadence Cut Short';
+  const trimmedTitle = params.title.trim().slice(0, 90) || 'Reel Creator Short';
   const finalTitle = /#shorts\b/i.test(trimmedTitle)
     ? trimmedTitle
     : `${trimmedTitle} #Shorts`.slice(0, 100);

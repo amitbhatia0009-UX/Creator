@@ -5,6 +5,7 @@ import {
   Calendar,
   CheckSquare,
   Film,
+  FolderDown,
   Image as ImageIcon,
   LogIn,
   LogOut,
@@ -45,12 +46,18 @@ import type {
   SocialPlatform,
 } from './types';
 import {
+  captureVideoMetadataAndThumbnail,
+  deleteDownloadedVideo,
   deleteSavedVideo,
+  getDownloadedVideoBlob,
+  listDownloadedVideos,
   listSavedVideos,
   listSourceVideoBlobs,
+  saveDownloadedVideo,
   saveSourceVideoBlob,
   saveVideoToLibrary,
   setSavedVideoKept,
+  type DownloadedVideoRecord,
   type SavedVideoRecord,
 } from './lib/savedVideosStore';
 import {
@@ -59,7 +66,8 @@ import {
   type YouTubeChannelInfo,
 } from './lib/youtubeAuth';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { StudioView } from './components/StudioView';
+import { StudioView, type IncomingDownloadedSource } from './components/StudioView';
+import { DownloadedVideosView } from './components/DownloadedVideosView';
 import { SavedVideosView } from './components/SavedVideosView';
 import { CalendarView } from './components/CalendarView';
 import { ApprovalsView } from './components/ApprovalsView';
@@ -74,6 +82,7 @@ const NAV_ITEMS: Array<{
   Icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'studio', label: 'Studio', Icon: Film },
+  { id: 'downloads', label: 'Downloaded videos', Icon: FolderDown },
   { id: 'saved', label: 'Saved videos', Icon: Bookmark },
   { id: 'calendar', label: 'Calendar', Icon: Calendar },
   { id: 'approvals', label: 'Approvals', Icon: CheckSquare },
@@ -84,6 +93,7 @@ const NAV_ITEMS: Array<{
 
 const VIEW_TITLES: Record<AppView, string> = {
   studio: 'Studio',
+  downloads: 'Downloaded videos',
   saved: 'Saved videos',
   calendar: 'Calendar',
   approvals: 'Approvals',
@@ -129,6 +139,10 @@ function WorkspaceApp() {
   const [activeReelId, setActiveReelId] = useState<string>('reel_clarity_review');
   const [savedVideos, setSavedVideos] = useState<SavedVideoRecord[]>([]);
   const [loadingSavedVideos, setLoadingSavedVideos] = useState(false);
+  const [downloadedVideos, setDownloadedVideos] = useState<DownloadedVideoRecord[]>([]);
+  const [loadingDownloadedVideos, setLoadingDownloadedVideos] = useState(false);
+  const [incomingDownloadedSource, setIncomingDownloadedSource] =
+    useState<IncomingDownloadedSource | null>(null);
   const [youtubeChannel, setYoutubeChannel] = useState<YouTubeChannelInfo | null>(null);
   const [youtubeConnecting, setYoutubeConnecting] = useState(false);
   const [youtubeError, setYoutubeError] = useState('');
@@ -214,6 +228,7 @@ function WorkspaceApp() {
   useEffect(() => {
     let cancelled = false;
     setLoadingSavedVideos(true);
+    setLoadingDownloadedVideos(true);
     void listSavedVideos(currentOwnerId)
       .then((rows) => {
         if (!cancelled) setSavedVideos(rows);
@@ -224,6 +239,17 @@ function WorkspaceApp() {
       })
       .finally(() => {
         if (!cancelled) setLoadingSavedVideos(false);
+      });
+    void listDownloadedVideos(currentOwnerId)
+      .then((rows) => {
+        if (!cancelled) setDownloadedVideos(rows);
+      })
+      .catch((err) => {
+        console.warn('Could not load downloaded videos:', err);
+        if (!cancelled) setDownloadedVideos([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDownloadedVideos(false);
       });
     return () => {
       cancelled = true;
@@ -548,6 +574,31 @@ function WorkspaceApp() {
     setSavedVideos((prev) => prev.filter((v) => v.id !== id));
   };
 
+  const handleSaveDownloadedVideo = async (record: DownloadedVideoRecord, blob: Blob) => {
+    await saveDownloadedVideo(record, blob);
+    setDownloadedVideos((prev) => [record, ...prev.filter((v) => v.id !== record.id)]);
+  };
+
+  const handleDeleteDownloadedVideo = async (id: string) => {
+    await deleteDownloadedVideo(id);
+    setDownloadedVideos((prev) => prev.filter((v) => v.id !== id));
+  };
+
+  const handleUseDownloadedForShorts = async (video: DownloadedVideoRecord) => {
+    const blob = await getDownloadedVideoBlob(video.id);
+    if (!blob) {
+      throw new Error('Could not read that saved video file from local storage.');
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    setIncomingDownloadedSource({
+      nonce: Date.now(),
+      record: video,
+      blob,
+      objectUrl,
+    });
+    setActiveView('studio');
+  };
+
   const handleAttachSourceVideo = async (reelId: string, file: File) => {
     const target = reels.find((r) => r.id === reelId);
     if (!target) return;
@@ -555,6 +606,36 @@ function WorkspaceApp() {
     await saveSourceVideoBlob(target.projectId, currentOwnerId, file.name, file).catch((err) => {
       console.warn('Could not persist attached source video:', err);
     });
+    // Also save offline attached file into Downloaded videos library
+    void captureVideoMetadataAndThumbnail(file)
+      .then((meta) => {
+        const nowIso = new Date().toISOString();
+        const title =
+          file.name
+            .replace(/\.[^.]+$/, '')
+            .replace(/[_-]+/g, ' ')
+            .trim() || file.name;
+        return handleSaveDownloadedVideo(
+          {
+            id: `dl_up_${target.projectId}`,
+            ownerId: currentOwnerId,
+            title,
+            sourceType: 'upload',
+            fileName: file.name,
+            mimeType: file.type || 'video/mp4',
+            fileSizeBytes: file.size,
+            durationSec: meta.durationSec || Math.round(target.durationSec || 30),
+            width: meta.width || 1280,
+            height: meta.height || 720,
+            thumbnailUrl: meta.thumbnailUrl,
+            hasOriginalMedia: true,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          file
+        );
+      })
+      .catch((err) => console.warn('Could not mirror attached file to Downloaded videos:', err));
     setProjects((prev) =>
       prev.map((p) => (p.id === target.projectId ? { ...p, localVideoUrl: objectUrl } : p))
     );
@@ -567,6 +648,7 @@ function WorkspaceApp() {
     () => reels.filter((r) => r.status === 'pending_approval').length,
     [reels]
   );
+  const downloadedCount = downloadedVideos.length;
   const savedCount = savedVideos.length;
 
   const renderSidebarContent = (collapsed: boolean) => (
@@ -582,7 +664,7 @@ function WorkspaceApp() {
             setActiveView('studio');
             setMobileMenuOpen(false);
           }}
-          title="Cadence Cut"
+          title="Reel Creator"
           className="flex items-center gap-2.5 text-white whitespace-nowrap shrink-0 cursor-pointer group"
         >
           <span className="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 transition-transform duration-150 group-hover:scale-105">
@@ -596,7 +678,7 @@ function WorkspaceApp() {
               className="text-[17px] font-bold tracking-tight"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              Cadence Cut
+              Reel Creator
             </span>
           )}
         </button>
@@ -658,6 +740,15 @@ function WorkspaceApp() {
                   {pendingCount}
                 </span>
               )}
+              {!collapsed && id === 'downloads' && downloadedCount > 0 && (
+                <span
+                  className={`text-xs font-mono tabular-nums ${
+                    active ? 'text-blue-300 font-semibold' : 'text-slate-400 font-medium'
+                  }`}
+                >
+                  {downloadedCount}
+                </span>
+              )}
               {!collapsed && id === 'saved' && savedCount > 0 && (
                 <span
                   className={`text-xs font-mono tabular-nums ${
@@ -670,6 +761,11 @@ function WorkspaceApp() {
               {collapsed && id === 'approvals' && pendingCount > 0 && (
                 <span className="absolute top-1.5 right-2 text-[9px] font-mono font-bold text-amber-400 leading-none">
                   {pendingCount}
+                </span>
+              )}
+              {collapsed && id === 'downloads' && downloadedCount > 0 && (
+                <span className="absolute top-1.5 right-2 text-[9px] font-mono font-bold text-blue-300 leading-none">
+                  {downloadedCount}
                 </span>
               )}
               {collapsed && id === 'saved' && savedCount > 0 && (
@@ -908,6 +1004,20 @@ function WorkspaceApp() {
                   onSaveVideo={handleSaveFinalVideo}
                   onOpenSavedVideos={() => setActiveView('saved')}
                   onAttachSourceVideo={handleAttachSourceVideo}
+                  onSaveToDownloads={handleSaveDownloadedVideo}
+                  onOpenDownloadedVideos={() => setActiveView('downloads')}
+                  incomingDownloadedSource={incomingDownloadedSource}
+                  onClearIncomingSource={() => setIncomingDownloadedSource(null)}
+                />
+              ) : activeView === 'downloads' ? (
+                <DownloadedVideosView
+                  videos={downloadedVideos}
+                  ownerId={currentOwnerId}
+                  isLoading={loadingDownloadedVideos}
+                  onSaveDownloadedVideo={handleSaveDownloadedVideo}
+                  onDeleteDownloadedVideo={handleDeleteDownloadedVideo}
+                  onUseForShorts={handleUseDownloadedForShorts}
+                  onOpenStudio={() => setActiveView('studio')}
                 />
               ) : activeView === 'saved' ? (
                 <SavedVideosView
@@ -968,6 +1078,7 @@ function WorkspaceApp() {
                   youtubeChannel={youtubeChannel}
                   youtubeConnecting={youtubeConnecting}
                   youtubeError={youtubeError}
+                  userEmail={user?.email || undefined}
                   onConnectYouTube={handleConnectYouTube}
                   onDisconnectYouTube={handleDisconnectYouTube}
                 />

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, ExternalLink, Loader2, RefreshCw } from 'lucide-react';
+import { AlertCircle, Check, CheckCircle2, Copy, ExternalLink, KeyRound, Loader2, RefreshCw, Settings } from 'lucide-react';
 import { PLATFORM_META, type PlatformConnection, type SocialPlatform } from '../types';
 import type { YouTubeChannelInfo } from '../lib/youtubeAuth';
 import {
@@ -12,12 +12,15 @@ import {
   type SocialOAuthProvider,
 } from '../lib/socialOAuth';
 
+import firebaseConfig from '../../firebase-applet-config.json';
+
 interface PlatformsViewProps {
   platforms: PlatformConnection[];
   onUpdatePlatform: (next: PlatformConnection) => Promise<void> | void;
   youtubeChannel: YouTubeChannelInfo | null;
   youtubeConnecting: boolean;
   youtubeError: string;
+  userEmail?: string;
   onConnectYouTube: () => Promise<void> | void;
   onDisconnectYouTube: () => Promise<void> | void;
 }
@@ -51,20 +54,126 @@ function isOAuthProvider(p: SocialPlatform): p is SocialOAuthProvider {
   return p === 'instagram' || p === 'linkedin' || p === 'tiktok';
 }
 
+interface PlatformCredentialMeta {
+  provider: SocialPlatform;
+  label: string;
+  clientIdPreview: string;
+  hasClientId: boolean;
+  hasClientSecret: boolean;
+  source: 'settings' | 'env' | 'none';
+  idEnv: string;
+  secretEnv: string;
+  redirectUri: string;
+}
+
 export function PlatformsView({
   platforms,
   onUpdatePlatform,
   youtubeChannel,
   youtubeConnecting,
   youtubeError,
+  userEmail,
   onConnectYouTube,
   onDisconnectYouTube,
 }: PlatformsViewProps) {
   const [socialStatus, setSocialStatus] = useState<SocialAuthStatusMap>(DEFAULT_SOCIAL_AUTH_STATUS);
   const [connectingProvider, setConnectingProvider] = useState<SocialOAuthProvider | null>(null);
   const [providerErrors, setProviderErrors] = useState<Partial<Record<SocialOAuthProvider, string>>>({});
+  const [openSettings, setOpenSettings] = useState<Partial<Record<SocialPlatform, boolean>>>({});
+  const [credMeta, setCredMeta] = useState<Partial<Record<SocialPlatform, PlatformCredentialMeta>>>({});
+  const [clientIdDrafts, setClientIdDrafts] = useState<Partial<Record<SocialPlatform, string>>>({});
+  const [clientSecretDrafts, setClientSecretDrafts] = useState<Partial<Record<SocialPlatform, string>>>({});
+  const [savingCreds, setSavingCreds] = useState<Partial<Record<SocialPlatform, boolean>>>({});
+  const [credMessages, setCredMessages] = useState<Partial<Record<SocialPlatform, { text: string; ok: boolean }>>>({});
+  const [copiedUri, setCopiedUri] = useState<SocialPlatform | null>(null);
+  const [copiedTesterEmail, setCopiedTesterEmail] = useState(false);
+  const [showYtFixGuide, setShowYtFixGuide] = useState(false);
+  const firebaseProjectId = firebaseConfig.projectId || '';
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+
+  const loadCredentialMeta = async () => {
+    try {
+      const res = await fetch('/api/platforms/credentials');
+      if (!res.ok) return;
+      const data = (await res.json()) as { credentials?: PlatformCredentialMeta[] };
+      const map: Partial<Record<SocialPlatform, PlatformCredentialMeta>> = {};
+      for (const item of data.credentials || []) {
+        map[item.provider] = item;
+      }
+      setCredMeta(map);
+    } catch {
+      // Keep UI usable even if credentials endpoint is unreachable
+    }
+  };
+
+  const handleSaveCredentials = async (platform: SocialPlatform) => {
+    setSavingCreds((prev) => ({ ...prev, [platform]: true }));
+    setCredMessages((prev) => ({ ...prev, [platform]: undefined }));
+    try {
+      const clientId = (clientIdDrafts[platform] || '').trim();
+      const clientSecret = (clientSecretDrafts[platform] || '').trim();
+      if (!clientId && !clientSecret) {
+        setCredMessages((prev) => ({
+          ...prev,
+          [platform]: { text: 'Enter a Client ID or Key first.', ok: false },
+        }));
+        return;
+      }
+      const res = await fetch('/api/platforms/credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: platform, clientId, clientSecret }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not save platform settings.');
+      }
+      // Clear secret input immediately after storing server-side (write-only)
+      setClientSecretDrafts((prev) => ({ ...prev, [platform]: '' }));
+      setClientIdDrafts((prev) => ({ ...prev, [platform]: '' }));
+      setCredMessages((prev) => ({
+        ...prev,
+        [platform]: { text: 'Saved on server for this session.', ok: true },
+      }));
+      await loadCredentialMeta();
+      await refreshSocialStatus(false);
+    } catch (err) {
+      setCredMessages((prev) => ({
+        ...prev,
+        [platform]: {
+          text: err instanceof Error ? err.message : 'Save failed.',
+          ok: false,
+        },
+      }));
+    } finally {
+      setSavingCreds((prev) => ({ ...prev, [platform]: false }));
+    }
+  };
+
+  const handleClearCredentials = async (platform: SocialPlatform) => {
+    setSavingCreds((prev) => ({ ...prev, [platform]: true }));
+    setCredMessages((prev) => ({ ...prev, [platform]: undefined }));
+    try {
+      await fetch(`/api/platforms/credentials/${platform}`, { method: 'DELETE' });
+      setClientIdDrafts((prev) => ({ ...prev, [platform]: '' }));
+      setClientSecretDrafts((prev) => ({ ...prev, [platform]: '' }));
+      setCredMessages((prev) => ({
+        ...prev,
+        [platform]: { text: 'Cleared session settings.', ok: true },
+      }));
+      await loadCredentialMeta();
+      await refreshSocialStatus(false);
+    } finally {
+      setSavingCreds((prev) => ({ ...prev, [platform]: false }));
+    }
+  };
+
+  const handleCopyRedirect = (platform: SocialPlatform, uri: string) => {
+    void navigator.clipboard?.writeText(uri);
+    setCopiedUri(platform);
+    window.setTimeout(() => setCopiedUri(null), 1800);
+  };
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -95,6 +204,7 @@ export function PlatformsView({
 
   useEffect(() => {
     void refreshSocialStatus(false);
+    void loadCredentialMeta();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -404,9 +514,64 @@ export function PlatformsView({
               )}
 
               {isYouTube && youtubeError && (
-                <div className="flex items-start gap-2 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span className="leading-snug">{youtubeError}</span>
+                <div className="space-y-2.5">
+                  <div className="flex items-start gap-2 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="leading-snug">{youtubeError}</span>
+                  </div>
+                  {(showYtFixGuide || /403|access_denied|testing|popup was closed/i.test(youtubeError)) && firebaseProjectId && (
+                    <div className="rounded-xl bg-amber-50/80 border border-amber-200 px-3.5 py-3 space-y-2 text-[11px] text-amber-950">
+                      <p className="font-semibold">How to fix Google Error 403: access_denied</p>
+                      <ol className="list-decimal list-inside space-y-1 text-amber-900 leading-snug">
+                        <li>
+                          Open{' '}
+                          <a
+                            href={`https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseProjectId)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
+                          >
+                            Google Auth Audience
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>{' '}
+                          (project <span className="font-mono font-semibold">{firebaseProjectId}</span>).
+                        </li>
+                        <li>
+                          Under <strong>Test users</strong>, click <strong>+ Add users</strong> and add your Google account email
+                          {userEmail ? (
+                            <span className="inline-flex items-center gap-1 ml-1">
+                              (<span className="font-mono font-semibold">{userEmail}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(userEmail);
+                                  setCopiedTesterEmail(true);
+                                  window.setTimeout(() => setCopiedTesterEmail(false), 1800);
+                                }}
+                                title="Copy email"
+                                className="inline-flex items-center text-amber-800 hover:text-amber-950 cursor-pointer"
+                              >
+                                {copiedTesterEmail ? <Check className="w-3 h-3 text-emerald-700" /> : <Copy className="w-3 h-3" />}
+                              </button>)
+                            </span>
+                          ) : null}, then click <strong>Save</strong> (or click <strong>Publish app</strong>).
+                        </li>
+                        <li>
+                          Confirm{' '}
+                          <a
+                            href={`https://console.cloud.google.com/apis/library/youtube.googleapis.com?project=${encodeURIComponent(firebaseProjectId)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
+                          >
+                            YouTube Data API v3
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>{' '}
+                          is enabled, then click <strong>Connect YouTube</strong> again.
+                        </li>
+                      </ol>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -418,10 +583,55 @@ export function PlatformsView({
               )}
 
               {isYouTube && !isYouTubeLive && !youtubeError && (
-                <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/70 rounded-xl px-3.5 py-2.5 leading-snug">
-                  Connect your Google account with your YouTube channel to see real channel stats and upload Shorts directly from{' '}
-                  <span className="font-semibold text-slate-700">Saved videos</span> after your approval.
-                </p>
+                <div className="space-y-2">
+                  <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/70 rounded-xl px-3.5 py-2.5 leading-snug">
+                    Connect your Google account with your YouTube channel to see real channel stats and upload Shorts directly from{' '}
+                    <span className="font-semibold text-slate-700">Saved videos</span> after your approval.{' '}
+                    <button
+                      type="button"
+                      onClick={() => setShowYtFixGuide((v) => !v)}
+                      className="font-semibold text-blue-600 hover:text-blue-700 underline underline-offset-2 cursor-pointer"
+                    >
+                      {showYtFixGuide ? 'Hide 403 help' : 'Getting Error 403?'}
+                    </button>
+                  </p>
+                  {showYtFixGuide && firebaseProjectId && (
+                    <div className="rounded-xl bg-amber-50/80 border border-amber-200 px-3.5 py-3 space-y-2 text-[11px] text-amber-950">
+                      <p className="font-semibold">Fix Google Error 403: access_denied</p>
+                      <ol className="list-decimal list-inside space-y-1 text-amber-900 leading-snug">
+                        <li>
+                          Open{' '}
+                          <a
+                            href={`https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseProjectId)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
+                          >
+                            Google Auth Audience
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>{' '}
+                          (<span className="font-mono font-semibold">{firebaseProjectId}</span>).
+                        </li>
+                        <li>
+                          Add your email{userEmail ? <> (<span className="font-mono font-semibold">{userEmail}</span>)</> : null} under <strong>Test users</strong> and click <strong>Save</strong>.
+                        </li>
+                        <li>
+                          Ensure{' '}
+                          <a
+                            href={`https://console.cloud.google.com/apis/library/youtube.googleapis.com?project=${encodeURIComponent(firebaseProjectId)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
+                          >
+                            YouTube Data API v3
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>{' '}
+                          is enabled, then retry.
+                        </li>
+                      </ol>
+                    </div>
+                  )}
+                </div>
               )}
 
               {oauthProvider && !isSocialLive && !socialErr && (
@@ -495,6 +705,160 @@ export function PlatformsView({
                     }`}
                   />
                 </button>
+              </div>
+
+              {/* Platform Client ID & Key Settings */}
+              <div className="pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenSettings((prev) => ({ ...prev, [conn.platform]: !prev[conn.platform] }))
+                  }
+                  aria-expanded={Boolean(openSettings[conn.platform])}
+                  className="w-full flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 cursor-pointer transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Settings className="w-3.5 h-3.5 text-slate-500" />
+                    API &amp; OAuth settings (Client ID &amp; Key)
+                  </span>
+                  {credMeta[conn.platform]?.hasClientId && credMeta[conn.platform]?.hasClientSecret ? (
+                    <span className="text-[11px] font-medium text-emerald-700">Configured</span>
+                  ) : (
+                    <span className="text-[11px] font-normal text-slate-400">
+                      {openSettings[conn.platform] ? 'Hide' : 'Configure'}
+                    </span>
+                  )}
+                </button>
+
+                {openSettings[conn.platform] && (() => {
+                  const metaInfo = credMeta[conn.platform];
+                  const idLabel = conn.platform === 'tiktok' ? 'Client key' : 'Client ID';
+                  const keyLabel = conn.platform === 'youtube' ? 'API key / secret' : 'Client secret';
+                  const msg = credMessages[conn.platform];
+                  const isSaving = Boolean(savingCreds[conn.platform]);
+                  const redirectUri =
+                    metaInfo?.redirectUri ||
+                    (conn.platform === 'youtube'
+                      ? window.location.origin
+                      : `${window.location.origin}/auth/callback`);
+                  return (
+                    <div className="mt-3 rounded-xl bg-slate-50/80 border border-slate-200/80 p-3.5 space-y-3">
+                      <label className="block">
+                        <span className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
+                          <span>{idLabel}</span>
+                          {metaInfo?.hasClientId && (
+                            <span className="font-mono text-[10px] font-normal text-emerald-700">
+                              Set ({metaInfo.clientIdPreview})
+                            </span>
+                          )}
+                        </span>
+                        <input
+                          type="text"
+                          value={clientIdDrafts[conn.platform] || ''}
+                          onChange={(e) =>
+                            setClientIdDrafts((prev) => ({
+                              ...prev,
+                              [conn.platform]: e.target.value.slice(0, 240),
+                            }))
+                          }
+                          placeholder={metaInfo?.hasClientId ? 'Enter new value to replace' : `Paste ${idLabel}`}
+                          autoComplete="off"
+                          className="mt-1 w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white text-slate-900"
+                        />
+                      </label>
+
+                      <label className="block">
+                        <span className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
+                          <span className="inline-flex items-center gap-1">
+                            <KeyRound className="w-3 h-3 text-slate-400" />
+                            {keyLabel}
+                          </span>
+                          {metaInfo?.hasClientSecret && (
+                            <span className="font-mono text-[10px] font-normal text-emerald-700">
+                              Set ({metaInfo.source === 'env' ? 'Secrets' : 'Session'})
+                            </span>
+                          )}
+                        </span>
+                        <input
+                          type="password"
+                          value={clientSecretDrafts[conn.platform] || ''}
+                          onChange={(e) =>
+                            setClientSecretDrafts((prev) => ({
+                              ...prev,
+                              [conn.platform]: e.target.value.slice(0, 400),
+                            }))
+                          }
+                          placeholder={metaInfo?.hasClientSecret ? '•••••••• (write-only)' : `Paste ${keyLabel}`}
+                          autoComplete="new-password"
+                          className="mt-1 w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white text-slate-900"
+                        />
+                      </label>
+
+                      <div>
+                        <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Authorized redirect URI
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            readOnly
+                            value={redirectUri}
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg text-slate-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleCopyRedirect(conn.platform, redirectUri)}
+                            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 cursor-pointer shrink-0"
+                            title="Copy redirect URI"
+                          >
+                            {copiedUri === conn.platform ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {msg && (
+                        <p className={`text-[11px] font-medium ${msg.ok ? 'text-emerald-700' : 'text-red-700'}`}>
+                          {msg.text}
+                        </p>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => void handleSaveCredentials(conn.platform)}
+                            className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            {isSaving ? 'Saving...' : 'Save settings'}
+                          </button>
+                          {metaInfo?.source === 'settings' && (
+                            <button
+                              type="button"
+                              disabled={isSaving}
+                              onClick={() => void handleClearCredentials(conn.platform)}
+                              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-red-700 rounded-lg cursor-pointer disabled:opacity-50"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {metaInfo && (
+                        <p className="text-[10px] text-slate-500 leading-snug">
+                          Keys stay write-only in server memory for this session and are never saved in browser storage. For permanent setup, add{' '}
+                          <span className="font-mono text-slate-700">{metaInfo.idEnv}</span> &amp;{' '}
+                          <span className="font-mono text-slate-700">{metaInfo.secretEnv}</span> in Settings &gt; Secrets.
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </section>
           );

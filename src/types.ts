@@ -34,6 +34,7 @@ export type AudioPreset =
 
 export type AppView =
   | 'studio'
+  | 'downloads'
   | 'saved'
   | 'calendar'
   | 'approvals'
@@ -55,6 +56,7 @@ export interface CaptionStyle {
   fitMode?: VideoFitMode;
   focalX?: number; // 0 - 100 (%)
   focalY?: number; // 0 - 100 (%)
+  videoScale?: number; // 50 - 300 (%)
   brandWatermark?: string;
   audioPreset?: AudioPreset;
 }
@@ -232,13 +234,13 @@ export const PLATFORM_META: Record<
     label: 'YouTube Shorts',
     short: 'YT',
     aspectNote: '9:16 · up to 60s',
-    defaultHandle: '@CadenceCut',
+    defaultHandle: '@ReelCreator',
   },
   tiktok: {
     label: 'TikTok',
     short: 'TT',
     aspectNote: '9:16 · up to 180s',
-    defaultHandle: '@cadencecut',
+    defaultHandle: '@reelcreator',
   },
   linkedin: {
     label: 'LinkedIn Video',
@@ -288,6 +290,7 @@ export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
   fitMode: 'contain_blur',
   focalX: 50,
   focalY: 45,
+  videoScale: 100,
   brandWatermark: '',
   audioPreset: 'studio_voice',
 };
@@ -311,6 +314,7 @@ export const STARTER_BRAND_TEMPLATES: Omit<BrandTemplate, 'ownerId' | 'createdAt
       fitMode: 'cover',
       focalX: 50,
       focalY: 45,
+      videoScale: 100,
       brandWatermark: '@studio',
       audioPreset: 'podcast_warm',
     },
@@ -318,7 +322,7 @@ export const STARTER_BRAND_TEMPLATES: Omit<BrandTemplate, 'ownerId' | 'createdAt
   {
     id: 'tpl_high_retention',
     name: 'High-retention bold',
-    handle: '@cadencecut',
+    handle: '@reelcreator',
     captionStyle: {
       fontFamily: '"Anton", sans-serif',
       fontSize: 34,
@@ -333,7 +337,8 @@ export const STARTER_BRAND_TEMPLATES: Omit<BrandTemplate, 'ownerId' | 'createdAt
       fitMode: 'cover',
       focalX: 50,
       focalY: 45,
-      brandWatermark: '@cadencecut',
+      videoScale: 100,
+      brandWatermark: '@reelcreator',
       audioPreset: 'crisp_broadcast',
     },
   },
@@ -355,6 +360,7 @@ export const STARTER_BRAND_TEMPLATES: Omit<BrandTemplate, 'ownerId' | 'createdAt
       fitMode: 'cover',
       focalX: 50,
       focalY: 45,
+      videoScale: 100,
       brandWatermark: 'Cadence Studio',
       audioPreset: 'studio_voice',
     },
@@ -362,7 +368,7 @@ export const STARTER_BRAND_TEMPLATES: Omit<BrandTemplate, 'ownerId' | 'createdAt
   {
     id: 'tpl_youtube_wide',
     name: 'YouTube landscape',
-    handle: '@CadenceCut',
+    handle: '@ReelCreator',
     captionStyle: {
       fontFamily: '"Oswald", sans-serif',
       fontSize: 26,
@@ -377,7 +383,8 @@ export const STARTER_BRAND_TEMPLATES: Omit<BrandTemplate, 'ownerId' | 'createdAt
       fitMode: 'contain_blur',
       focalX: 50,
       focalY: 45,
-      brandWatermark: '@CadenceCut',
+      videoScale: 100,
+      brandWatermark: '@ReelCreator',
       audioPreset: 'crisp_broadcast',
     },
   },

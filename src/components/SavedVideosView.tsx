@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Film,
   Loader2,
+  RefreshCw,
   Trash2,
   Upload,
   Volume2,
@@ -18,6 +19,7 @@ import {
   formatFileSize,
   getSavedVideoBlob,
   getVideoExtension,
+  saveVideoToLibrary,
   type SavedVideoRecord,
 } from '../lib/savedVideosStore';
 import { formatTimecode } from '../lib/validation';
@@ -27,8 +29,17 @@ import {
   type YouTubePrivacyStatus,
 } from '../lib/youtubeAuth';
 
-import { renderCardViaServer } from '../lib/videoRender';
+import {
+  getExportFormatMeta,
+  renderCardViaServer,
+  type ExportVideoFormat,
+} from '../lib/videoRender';
 import { registerStagedDownload, stageAndDownloadBlob, type ReadyDownloadItem } from '../lib/download';
+import {
+  DownloadFormatModal,
+  resolveExportDimensions,
+  type ExportQuality,
+} from './DownloadFormatModal';
 import type { ReelRecord } from '../types';
 
 interface SavedVideosViewProps {
@@ -70,6 +81,7 @@ function buildDownloadFilename(video: SavedVideoRecord, ext = 'mp4'): string {
 
 interface SavedVideoCardProps {
   video: SavedVideoRecord;
+  matchingReel?: ReelRecord;
   isConfirmingDelete: boolean;
   isBusy: boolean;
   isDownloading: boolean;
@@ -106,6 +118,7 @@ function buildYouTubePlayerSrc(videoId: string, startSec = 0): string {
 
 function SavedVideoCard({
   video,
+  matchingReel,
   isConfirmingDelete,
   isBusy,
   isDownloading,
@@ -119,15 +132,92 @@ function SavedVideoCard({
   onDownload,
   onOpenUploadShort,
 }: SavedVideoCardProps) {
+  const [localVideo, setLocalVideo] = useState<SavedVideoRecord>(video);
   const [videoUrl, setVideoUrl] = useState<string>('');
   const [loadError, setLoadError] = useState(false);
+  const [isRepairing, setIsRepairing] = useState(false);
+  const [repairError, setRepairError] = useState('');
+  const autoRepairedRef = React.useRef(false);
 
+  useEffect(() => {
+    setLocalVideo(video);
+  }, [video]);
+
+  const activeVideo = localVideo;
   const youtubeId =
-    video.youtubeVideoId ||
-    (video.hasMovingVideo === false || video.sourceType === 'youtube'
-      ? extractYouTubeIdFromThumbnail(video.thumbnailUrl)
+    activeVideo.youtubeVideoId ||
+    (activeVideo.hasMovingVideo === false || activeVideo.sourceType === 'youtube'
+      ? extractYouTubeIdFromThumbnail(activeVideo.thumbnailUrl)
       : null);
-  const useYouTubeStream = Boolean(youtubeId && video.hasMovingVideo !== true);
+  const canSwitchToYouTube = Boolean(
+    youtubeId && (activeVideo.sourceType === 'youtube' || activeVideo.hasMovingVideo === false)
+  );
+  const [previewMode, setPreviewMode] = useState<'youtube' | 'mp4'>(
+    canSwitchToYouTube ? 'youtube' : 'mp4'
+  );
+  const useYouTubeStream = canSwitchToYouTube && previewMode === 'youtube';
+
+  const rebuildYouTubeMp4 = React.useCallback(
+    async (isActiveCheck: () => boolean = () => true) => {
+      if (activeVideo.sourceType === 'uploaded') return;
+      setIsRepairing(true);
+      setRepairError('');
+      setLoadError(false);
+      try {
+        const targetDur = Math.max(
+          5,
+          Math.min(30, Math.round(activeVideo.durationSec || matchingReel?.durationSec || 30))
+        );
+        const rendered = await renderCardViaServer({
+          thumbnailUrl: activeVideo.thumbnailUrl || matchingReel?.thumbnailUrl || '',
+          width: activeVideo.width || 720,
+          height: activeVideo.height || 1280,
+          durationSec: targetDur,
+          focalX: activeVideo.focalX ?? matchingReel?.captionStyle.focalX ?? 50,
+          focalY: activeVideo.focalY ?? matchingReel?.captionStyle.focalY ?? 45,
+          videoScale: activeVideo.videoScale ?? matchingReel?.captionStyle.videoScale ?? 100,
+          fitMode: activeVideo.fitMode || 'contain_blur',
+          burnCaptions: Boolean(activeVideo.captionsEnabled),
+          format: 'mp4',
+          captionStyle: activeVideo.captionStyle || matchingReel?.captionStyle,
+          captions:
+            activeVideo.captions && activeVideo.captions.length > 0
+              ? activeVideo.captions
+              : matchingReel?.captions || [],
+        });
+        const repairedRecord: SavedVideoRecord = {
+          ...activeVideo,
+          mimeType: 'video/mp4',
+          fileSizeBytes: rendered.blob.size,
+          durationSec: rendered.durationSec,
+          width: rendered.width,
+          height: rendered.height,
+          hasAudio: rendered.hasAudio,
+          hasMovingVideo: true,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveVideoToLibrary(repairedRecord, rendered.blob);
+        if (!isActiveCheck()) return;
+        setLocalVideo(repairedRecord);
+        setVideoUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return URL.createObjectURL(new Blob([rendered.blob], { type: 'video/mp4' }));
+        });
+      } catch (err) {
+        if (!isActiveCheck()) return;
+        setRepairError(err instanceof Error ? err.message : 'Could not rebuild MP4.');
+        setLoadError(true);
+      } finally {
+        if (isActiveCheck()) setIsRepairing(false);
+      }
+    },
+    [activeVideo, matchingReel]
+  );
+
+  const rebuildRef = React.useRef(rebuildYouTubeMp4);
+  rebuildRef.current = rebuildYouTubeMp4;
+  const activeVideoRef = React.useRef(activeVideo);
+  activeVideoRef.current = activeVideo;
 
   useEffect(() => {
     if (useYouTubeStream) {
@@ -137,34 +227,61 @@ function SavedVideoCard({
     let active = true;
     let objectUrl = '';
     setLoadError(false);
+    setRepairError('');
+    const current = activeVideoRef.current;
 
-    void getSavedVideoBlob(video.id)
+    void getSavedVideoBlob(current.id)
       .then((blob) => {
         if (!active) return;
+        const mime = (blob?.type || current.mimeType || '').toLowerCase();
+        const isStaleYouTube =
+          current.sourceType !== 'uploaded' &&
+          (!blob ||
+            blob.size === 0 ||
+            !mime.includes('mp4') ||
+            !current.hasAudio ||
+            current.hasMovingVideo === false ||
+            current.durationSec < 5);
+
+        if (isStaleYouTube && !autoRepairedRef.current) {
+          autoRepairedRef.current = true;
+          void rebuildRef.current(() => active);
+          return;
+        }
         if (!blob || blob.size === 0) {
           setLoadError(true);
           return;
         }
-        const typedBlob =
-          blob.type && (blob.type.startsWith('video/mp4') || blob.type.startsWith('video/webm'))
-            ? blob
-            : new Blob([blob], { type: video.mimeType || 'video/webm' });
+        const typedBlob = new Blob([blob], {
+          type: mime.includes('webm')
+            ? 'video/webm'
+            : mime.includes('quicktime') || mime.includes('mov')
+              ? 'video/quicktime'
+              : 'video/mp4',
+        });
         objectUrl = URL.createObjectURL(typedBlob);
         setVideoUrl(objectUrl);
       })
       .catch(() => {
-        if (active) setLoadError(true);
+        if (!active) return;
+        if (current.sourceType !== 'uploaded' && !autoRepairedRef.current) {
+          autoRepairedRef.current = true;
+          void rebuildRef.current(() => active);
+        } else {
+          setLoadError(true);
+        }
       });
 
     return () => {
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [video.id, video.mimeType, useYouTubeStream]);
+  }, [activeVideo.id, useYouTubeStream]);
 
   const extLabel = getVideoExtension(video.mimeType).toUpperCase();
   const focalX = video.focalX ?? 50;
   const focalY = video.focalY ?? 50;
+  const videoScaleFactor = Math.max(50, Math.min(300, video.videoScale ?? 100)) / 100;
   const showAudio = video.hasAudio || useYouTubeStream;
 
   return (
@@ -176,7 +293,33 @@ function SavedVideoCard({
       }`}
     >
       {/* Playable Video Stage */}
-      <div className="bg-[#0B0F17] flex items-center justify-center p-4 min-h-[280px]">
+      <div className="bg-[#0B0F17] flex flex-col items-center justify-center p-4 min-h-[280px] gap-2.5">
+        {canSwitchToYouTube && (
+          <div className="inline-flex items-center p-0.5 bg-white/10 rounded-md text-[10px] font-medium">
+            <button
+              type="button"
+              onClick={() => setPreviewMode('youtube')}
+              className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                previewMode === 'youtube'
+                  ? 'bg-white text-slate-900'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Video + music
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewMode('mp4')}
+              className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                previewMode === 'mp4'
+                  ? 'bg-white text-slate-900'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Saved MP4
+            </button>
+          </div>
+        )}
         <div
           className="relative w-full rounded-lg overflow-hidden bg-black ring-1 ring-white/10"
           style={{
@@ -192,13 +335,26 @@ function SavedVideoCard({
               allowFullScreen
               referrerPolicy="strict-origin-when-cross-origin"
               style={
-                video.aspectRatio === '16:9' || video.fitMode !== 'cover'
-                  ? undefined
-                  : {
-                      left: `${focalX}%`,
-                      top: `${focalY}%`,
-                      transform: `translate(-${focalX}%, -${focalY}%)`,
-                    }
+                video.aspectRatio === '16:9'
+                  ? videoScaleFactor !== 1
+                    ? {
+                        transform: `scale(${videoScaleFactor})`,
+                        transformOrigin: `${focalX}% ${focalY}%`,
+                      }
+                    : undefined
+                  : video.fitMode !== 'cover'
+                    ? videoScaleFactor !== 1
+                      ? {
+                          transform: `translate(-50%, -50%) scale(${videoScaleFactor})`,
+                          transformOrigin: 'center center',
+                        }
+                      : undefined
+                    : {
+                        left: `${focalX}%`,
+                        top: `${focalY}%`,
+                        transform: `translate(-${focalX}%, -${focalY}%) scale(${videoScaleFactor})`,
+                        transformOrigin: 'center center',
+                      }
               }
               className={
                 video.aspectRatio === '16:9'
@@ -214,24 +370,61 @@ function SavedVideoCard({
                       }`
               }
             />
+          ) : isRepairing ? (
+            <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center text-slate-200 text-xs gap-2 bg-slate-950">
+              <Loader2 className="w-6 h-6 animate-spin text-blue-400" />
+              <span>Rebuilding MP4 with video &amp; sound...</span>
+            </div>
           ) : videoUrl && !loadError ? (
             <video
+              key={videoUrl}
               src={videoUrl}
               controls
               playsInline
               preload="auto"
-              onError={() => setLoadError(true)}
+              onLoadedMetadata={(e) => {
+                e.currentTarget.muted = false;
+                if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+              }}
+              onError={() => {
+                if (activeVideo.sourceType !== 'uploaded' && !autoRepairedRef.current) {
+                  autoRepairedRef.current = true;
+                  void rebuildYouTubeMp4();
+                } else {
+                  setLoadError(true);
+                }
+              }}
               className="w-full h-full object-contain bg-black"
             />
           ) : loadError ? (
-            <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center text-slate-400 text-xs">
-              <Film className="w-6 h-6 mb-2 text-slate-500" />
-              Video file unavailable
+            <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center text-slate-400 text-xs gap-2">
+              <Film className="w-6 h-6 text-slate-500" />
+              <span>{repairError || 'Video file unavailable'}</span>
+              {activeVideo.sourceType !== 'uploaded' && (
+                <button
+                  type="button"
+                  onClick={() => void rebuildYouTubeMp4()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Rebuild MP4
+                </button>
+              )}
             </div>
           ) : (
             <div className="w-full h-full bg-slate-900 animate-pulse" />
           )}
         </div>
+        {canSwitchToYouTube && previewMode === 'mp4' && !isRepairing && (
+          <button
+            type="button"
+            onClick={() => void rebuildYouTubeMp4()}
+            className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-300 hover:text-white cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            Rebuild MP4 with motion &amp; sound
+          </button>
+        )}
       </div>
 
       {/* Metadata & Actions */}
@@ -341,34 +534,19 @@ function SavedVideoCard({
                   )}
                 </button>
 
-                {readyDownload && !isDownloading ? (
-                  <a
-                    href={readyDownload.url}
-                    download={readyDownload.filename}
-                    rel="noopener"
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                  >
+                <button
+                  type="button"
+                  disabled={isBusy || isDownloading}
+                  onClick={onDownload}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  {isDownloading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
                     <Download className="w-3.5 h-3.5" />
-                    Save MP4
-                    {readyDownload.durationSec
-                      ? ` (${formatTimecode(readyDownload.durationSec)})`
-                      : ''}
-                  </a>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={isBusy || isDownloading}
-                    onClick={onDownload}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
-                  >
-                    {isDownloading ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
-                    )}
-                    {isDownloading ? 'Preparing...' : 'Download'}
-                  </button>
-                )}
+                  )}
+                  {isDownloading ? 'Preparing...' : 'Download'}
+                </button>
 
                 <button
                   type="button"
@@ -381,6 +559,11 @@ function SavedVideoCard({
                   <Trash2 className="w-4 h-4" />
                 </button>
               </div>
+              {canSwitchToYouTube && (
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  YouTube plays original video &amp; music live above. Exported files contain the framed thumbnail, captions, and synth music (upload the video file for original footage &amp; audio).
+                </p>
+              )}
 
               {uploadedShortUrl ? (
                 <a
@@ -434,35 +617,32 @@ function getEffectiveTargetDuration(video: SavedVideoRecord, matchingReel?: Reel
   return Math.max(5, Math.min(120, Math.round(preferred || rawDur || reelDur || 30)));
 }
 
-async function prepareStagedMp4Download(
+async function prepareStagedDownload(
   video: SavedVideoRecord,
-  matchingReel?: ReelRecord
+  matchingReel?: ReelRecord,
+  requestedFormat: ExportVideoFormat = 'mp4',
+  quality: ExportQuality = 'standard'
 ): Promise<ReadyDownloadItem | null> {
   const effectiveDuration = getEffectiveTargetDuration(video, matchingReel);
-  const filename = buildDownloadFilename(video, 'mp4');
+  const targetDims = resolveExportDimensions(video.width || 720, video.height || 1280, quality);
+  const fmtMeta = getExportFormatMeta(requestedFormat);
+  const filename = buildDownloadFilename(video, requestedFormat);
   const rawBlob = await getSavedVideoBlob(video.id);
-  const hasUsableBlob = Boolean(rawBlob && rawBlob.size > 0);
-  const blobMime = (rawBlob?.type || video.mimeType || '').toLowerCase();
-  const isShortOrLegacy =
-    !hasUsableBlob ||
-    !blobMime.includes('mp4') ||
-    !video.hasAudio ||
-    video.hasMovingVideo === false ||
-    video.durationSec < 8 ||
-    video.durationSec + 2 < effectiveDuration;
 
-  // Non-uploaded (YouTube/sample) records that are short, silent, still, or non-MP4 get rendered fresh
-  // with full duration, uncropped blur-fill framing, captions, and audible stereo music, staged directly on disk.
-  if (isShortOrLegacy && video.sourceType !== 'uploaded') {
+  // For YouTube/card videos, always render fresh on the server so downloads include smooth moving video,
+  // spec-compliant codecs, selected format, chosen resolution, captions, and clearly audible stereo music.
+  if (video.sourceType !== 'uploaded') {
     const metaPayload = {
       thumbnailUrl: video.thumbnailUrl || matchingReel?.thumbnailUrl || '',
-      width: video.width || 720,
-      height: video.height || 1280,
+      width: targetDims.width,
+      height: targetDims.height,
       durationSec: effectiveDuration,
       focalX: video.focalX ?? matchingReel?.captionStyle.focalX ?? 50,
       focalY: video.focalY ?? matchingReel?.captionStyle.focalY ?? 45,
+      videoScale: video.videoScale ?? matchingReel?.captionStyle.videoScale ?? 100,
       fitMode: video.fitMode || 'contain_blur',
       burnCaptions: Boolean(video.captionsEnabled),
+      format: requestedFormat,
       captionStyle: video.captionStyle || matchingReel?.captionStyle,
       captions:
         video.captions && video.captions.length > 0
@@ -477,7 +657,11 @@ async function prepareStagedMp4Download(
     view.setUint32(4 + metaBytes.byteLength, 0, false);
 
     try {
-      const params = new URLSearchParams({ stage: '1', filename });
+      const params = new URLSearchParams({
+        stage: '1',
+        filename,
+        format: requestedFormat,
+      });
       const res = await fetch(`/api/video/render-card?${params.toString()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
@@ -490,32 +674,38 @@ async function prepareStagedMp4Download(
           filename: data.filename || filename,
           url: data.downloadUrl,
           sizeBytes: data.size,
-          contentType: data.contentType || 'video/mp4',
+          contentType: data.contentType || fmtMeta.mimeType,
           durationSec: data.durationSec ? Math.round(data.durationSec) : effectiveDuration,
           hasAudio: Boolean(data.hasAudio),
           expiresAt: data.expiresAt,
         });
       }
+      const errData = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!rawBlob || rawBlob.size === 0) {
+        throw new Error(errData.error || `Could not prepare ${fmtMeta.label} download.`);
+      }
     } catch (err) {
-      console.warn('Staged card render fallback to remux:', err);
+      if (!rawBlob || rawBlob.size === 0) {
+        throw err instanceof Error ? err : new Error(`Could not prepare ${fmtMeta.label} download.`);
+      }
+      console.warn(`Staged ${requestedFormat} card render fallback to remux:`, err);
     }
   }
 
   if (!rawBlob || rawBlob.size === 0) return null;
 
   const typedBlob: Blob =
-    rawBlob.type && (rawBlob.type.startsWith('video/mp4') || rawBlob.type.startsWith('video/webm'))
+    rawBlob.type && rawBlob.type.startsWith('video/')
       ? rawBlob
       : new Blob([rawBlob], { type: video.mimeType || 'video/mp4' });
 
-  // Pass saved blobs <= 44MB through /api/video/remux?stage=1 so even older MP4s whose audio track was
-  // silently recorded (<-48 dB) or trimmed short get guaranteed full length + audible music without re-uploading.
   if (typedBlob.size <= 44 * 1024 * 1024) {
     const params = new URLSearchParams({
       targetDuration: String(effectiveDuration),
       addMusicIfSilent: '1',
       stage: '1',
       filename,
+      format: requestedFormat,
     });
     const res = await fetch(`/api/video/remux?${params.toString()}`, {
       method: 'POST',
@@ -524,7 +714,7 @@ async function prepareStagedMp4Download(
     });
     if (!res.ok) {
       const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errData.error || 'Could not prepare full MP4 with audio.');
+      throw new Error(errData.error || `Could not prepare full ${fmtMeta.label} with audio.`);
     }
     const data = (await res.json()) as StagedServerDownloadResponse;
     return registerStagedDownload({
@@ -532,14 +722,17 @@ async function prepareStagedMp4Download(
       filename: data.filename || filename,
       url: data.downloadUrl,
       sizeBytes: data.size,
-      contentType: data.contentType || 'video/mp4',
+      contentType: data.contentType || fmtMeta.mimeType,
       durationSec: data.durationSec ? Math.round(data.durationSec) : effectiveDuration,
       hasAudio: Boolean(data.hasAudio),
       expiresAt: data.expiresAt,
     });
   }
 
-  return stageAndDownloadBlob(typedBlob, buildDownloadFilename(video, getVideoExtension(typedBlob.type || video.mimeType)));
+  return stageAndDownloadBlob(
+    typedBlob,
+    buildDownloadFilename(video, getVideoExtension(typedBlob.type || video.mimeType))
+  );
 }
 
 async function resolvePlayableMp4Blob(
@@ -568,6 +761,7 @@ async function resolvePlayableMp4Blob(
         durationSec: effectiveDuration,
         focalX: video.focalX ?? matchingReel?.captionStyle.focalX ?? 50,
         focalY: video.focalY ?? matchingReel?.captionStyle.focalY ?? 45,
+        videoScale: video.videoScale ?? matchingReel?.captionStyle.videoScale ?? 100,
         fitMode: video.fitMode || 'contain_blur',
         burnCaptions: Boolean(video.captionsEnabled),
         captionStyle: video.captionStyle || matchingReel?.captionStyle,
@@ -628,6 +822,9 @@ export function SavedVideosView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [readyDownloads, setReadyDownloads] = useState<Record<string, ReadyDownloadItem>>({});
+  const [downloadTarget, setDownloadTarget] = useState<SavedVideoRecord | null>(null);
+  const [downloadStatus, setDownloadStatus] = useState('');
+  const [downloadError, setDownloadError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [feedbackTone, setFeedbackTone] = useState<'ok' | 'err'>('ok');
 
@@ -672,21 +869,41 @@ export function SavedVideosView({
     }
   };
 
-  const handleDownload = async (video: SavedVideoRecord) => {
+  const handleOpenDownloadModal = (video: SavedVideoRecord) => {
+    setDownloadError('');
+    setDownloadStatus('');
+    setDownloadTarget(video);
+  };
+
+  const handleConfirmDownload = async (
+    video: SavedVideoRecord,
+    format: ExportVideoFormat,
+    quality: ExportQuality
+  ) => {
     setDownloadingId(video.id);
+    setDownloadError('');
+    const fmtMeta = getExportFormatMeta(format);
+    setDownloadStatus(
+      `Rendering ${fmtMeta.label} (${quality === 'hd' ? '1080p HD' : '720p'}) with motion & audio...`
+    );
     try {
       const matchingReel = reels.find((r) => r.id === video.reelId);
-      const item = await prepareStagedMp4Download(video, matchingReel);
+      const item = await prepareStagedDownload(video, matchingReel, format, quality);
       if (!item) {
-        showToast('Could not locate saved video file.', 'err');
+        const msg = 'Could not locate saved video file.';
+        setDownloadError(msg);
+        showToast(msg, 'err');
         return;
       }
       setReadyDownloads((prev) => ({ ...prev, [video.id]: item }));
-      showToast(`Ready to save: ${item.filename}`);
+      showToast(`Ready — click Download to save ${item.filename}`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Download failed.', 'err');
+      const msg = err instanceof Error ? err.message : 'Download failed.';
+      setDownloadError(msg);
+      showToast(msg, 'err');
     } finally {
       setDownloadingId(null);
+      setDownloadStatus('');
     }
   };
 
@@ -834,6 +1051,7 @@ export function SavedVideosView({
             <SavedVideoCard
               key={video.id}
               video={video}
+              matchingReel={reels.find((r) => r.id === video.reelId)}
               isConfirmingDelete={confirmDeleteId === video.id}
               isBusy={busyId === video.id}
               isDownloading={downloadingId === video.id}
@@ -844,7 +1062,7 @@ export function SavedVideosView({
               onCancelDelete={() => setConfirmDeleteId(null)}
               onConfirmDelete={() => void handleConfirmDelete(video)}
               onToggleKeep={() => void handleToggleKeep(video)}
-              onDownload={() => void handleDownload(video)}
+              onDownload={() => handleOpenDownloadModal(video)}
               onOpenUploadShort={() => handleOpenUploadShort(video)}
             />
           ))}
@@ -958,6 +1176,44 @@ export function SavedVideosView({
           </div>
         </div>
       )}
+
+      {/* Format Picker Popup before downloading */}
+      <DownloadFormatModal
+        open={Boolean(downloadTarget)}
+        title={downloadTarget?.title || 'Saved reel'}
+        aspectRatioLabel={downloadTarget?.aspectRatio || '9:16'}
+        durationSec={
+          downloadTarget
+            ? getEffectiveTargetDuration(
+                downloadTarget,
+                reels.find((r) => r.id === downloadTarget.reelId)
+              )
+            : 30
+        }
+        baseWidth={downloadTarget?.width || 720}
+        baseHeight={downloadTarget?.height || 1280}
+        defaultFormat="mp4"
+        isProcessing={Boolean(downloadTarget && downloadingId === downloadTarget.id)}
+        statusText={downloadStatus}
+        errorText={downloadError}
+        readyItem={downloadTarget ? readyDownloads[downloadTarget.id] ?? null : null}
+        onClearReady={() => {
+          if (!downloadTarget) return;
+          setReadyDownloads((prev) => {
+            const next = { ...prev };
+            delete next[downloadTarget.id];
+            return next;
+          });
+        }}
+        onClose={() => {
+          if (!downloadingId) setDownloadTarget(null);
+        }}
+        onConfirm={(format, quality) => {
+          if (downloadTarget) {
+            void handleConfirmDownload(downloadTarget, format, quality);
+          }
+        }}
+      />
     </div>
   );
 }

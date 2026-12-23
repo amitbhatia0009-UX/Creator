@@ -59,8 +59,21 @@ import { ReelCanvasPreview } from './ReelCanvasPreview';
 import { ColorPanel } from './ColorPanel';
 import { STUDIO_MEDIA } from '../data/seedData';
 import { readHiddenCaptionIds, setReelCaptionsVisible } from '../lib/captionPrefs';
-import { saveSourceVideoBlob, type SavedVideoRecord } from '../lib/savedVideosStore';
+import {
+  captureVideoMetadataAndThumbnail,
+  saveSourceVideoBlob,
+  type DownloadedVideoRecord,
+  type SavedVideoRecord,
+} from '../lib/savedVideosStore';
+import { renderCardViaServer } from '../lib/videoRender';
 import { stageAndDownloadBlob } from '../lib/download';
+
+export interface IncomingDownloadedSource {
+  nonce: number;
+  record: DownloadedVideoRecord;
+  blob: Blob;
+  objectUrl: string;
+}
 
 interface StudioViewProps {
   projects: LongVideoProject[];
@@ -83,6 +96,10 @@ interface StudioViewProps {
   onSaveVideo?: (record: SavedVideoRecord, blob: Blob) => Promise<void> | void;
   onOpenSavedVideos?: () => void;
   onAttachSourceVideo?: (reelId: string, file: File) => Promise<void> | void;
+  onSaveToDownloads?: (record: DownloadedVideoRecord, blob: Blob) => Promise<void> | void;
+  onOpenDownloadedVideos?: () => void;
+  incomingDownloadedSource?: IncomingDownloadedSource | null;
+  onClearIncomingSource?: () => void;
 }
 
 const PRESET_OPTIONS: Array<{ id: CaptionPreset; label: string }> = [
@@ -129,6 +146,10 @@ export function StudioView({
   onSaveVideo,
   onOpenSavedVideos,
   onAttachSourceVideo,
+  onSaveToDownloads,
+  onOpenDownloadedVideos,
+  incomingDownloadedSource,
+  onClearIncomingSource,
 }: StudioViewProps) {
   const activeReel = useMemo(
     () => reels.find((r) => r.id === activeReelId) ?? reels[0] ?? null,
@@ -176,6 +197,7 @@ export function StudioView({
   const [studioNotice, setStudioNotice] = useState('');
   const [studioError, setStudioError] = useState('');
   const [saveMessage, setSaveMessage] = useState('');
+  const [savedToDownloadsNotice, setSavedToDownloadsNotice] = useState('');
 
   // Reel Variations generator state
   const [variationsOpen, setVariationsOpen] = useState(false);
@@ -271,6 +293,53 @@ export function StudioView({
     setReelReview(null);
     setReviewError('');
   }, [activeReel?.id]);
+
+  // Load a video selected from the "Downloaded videos" page straight into Studio's importer
+  useEffect(() => {
+    if (!incomingDownloadedSource) return;
+    const { record, blob, objectUrl } = incomingDownloadedSource;
+    setStudioError('');
+    setSavedToDownloadsNotice('');
+    setSourceOpen(true);
+    setSourceTitle(record.title);
+    setSourceDuration(Math.max(10, Math.round(record.durationSec || 30)));
+    setSourceThumbnailUrl(record.thumbnailUrl || '');
+    setSourceTranscript(record.transcript || '');
+
+    if (record.sourceType === 'youtube' && !record.hasOriginalMedia && record.youtubeVideoId) {
+      uploadedSourceFileRef.current = null;
+      setImportMode('youtube');
+      setUploadedFileName('');
+      setUploadedVideoUrl('');
+      setYoutubeUrl(record.youtubeUrl || `https://www.youtube.com/watch?v=${record.youtubeVideoId}`);
+      setYoutubeMeta({
+        videoId: record.youtubeVideoId,
+        canonicalUrl: record.youtubeUrl || `https://www.youtube.com/watch?v=${record.youtubeVideoId}`,
+        title: record.title,
+        author: record.channelName || 'YouTube',
+        thumbnailUrl: record.thumbnailUrl || `https://i.ytimg.com/vi/${record.youtubeVideoId}/hqdefault.jpg`,
+        durationSec: Math.max(10, Math.round(record.durationSec || 30)),
+        transcriptSource: record.transcript && record.transcript.trim().length > 15 ? 'captions' : 'none',
+      });
+      setStudioNotice(
+        `Loaded "${record.title}" from Downloaded videos. Click "Create reel from link" or "Generate reels" to create shorts.`
+      );
+    } else {
+      const reconstructedFile = new File([blob], record.fileName || `${record.title}.mp4`, {
+        type: record.mimeType || blob.type || 'video/mp4',
+      });
+      uploadedSourceFileRef.current = reconstructedFile;
+      setImportMode('upload');
+      setYoutubeMeta(null);
+      setUploadedFileName(reconstructedFile.name);
+      setUploadedVideoUrl(objectUrl);
+      setStudioNotice(
+        `Loaded "${record.title}" from Downloaded videos. Click "Generate reels" to create shorts.`
+      );
+    }
+
+    onClearIncomingSource?.();
+  }, [incomingDownloadedSource, onClearIncomingSource]);
 
   const handleGenerateSocialCopy = async () => {
     if (!activeReel || isGeneratingCopy) return;
@@ -632,6 +701,7 @@ export function StudioView({
                 fitMode: 'contain_blur',
                 focalX: 50,
                 focalY: 45,
+                videoScale: 100,
                 brandWatermark: '',
                 audioPreset: 'studio_voice',
               },
@@ -701,6 +771,40 @@ export function StudioView({
       }
     };
     probe.src = objectUrl;
+
+    // Save every offline uploaded video to Downloaded videos library automatically
+    if (onSaveToDownloads) {
+      setSavedToDownloadsNotice('');
+      void captureVideoMetadataAndThumbnail(file)
+        .then((meta) => {
+          const nowIso = new Date().toISOString();
+          return onSaveToDownloads(
+            {
+              id: `dl_up_${Date.now()}`,
+              ownerId,
+              title: derivedTitle,
+              sourceType: 'upload',
+              fileName: file.name,
+              mimeType: file.type || 'video/mp4',
+              fileSizeBytes: file.size,
+              durationSec: meta.durationSec || measuredDuration || 30,
+              width: meta.width || 1280,
+              height: meta.height || 720,
+              thumbnailUrl: meta.thumbnailUrl,
+              hasOriginalMedia: true,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            file
+          );
+        })
+        .then(() => {
+          setSavedToDownloadsNotice(`Saved "${derivedTitle}" to Downloaded videos.`);
+        })
+        .catch((err) => {
+          console.warn('Could not save offline upload to Downloaded videos:', err);
+        });
+    }
 
     setIsTranscribing(true);
     setStudioNotice(
@@ -785,7 +889,7 @@ export function StudioView({
       }
 
       const nextTitle = data.title || `YouTube Video (${data.videoId})`;
-      const nextDuration = clampNumber(Math.round(data.durationSec || 600), 30, 14400);
+      const nextDuration = clampNumber(Math.round(data.durationSec || 30), 5, 14400);
       const nextThumb = data.thumbnailUrl || '';
       const nextTranscript = data.transcript || '';
 
@@ -806,6 +910,61 @@ export function StudioView({
         captionLanguage: data.captionLanguage,
         warning: data.warning,
       });
+
+      // Automatically save the fetched YouTube video card into Downloaded videos
+      if (onSaveToDownloads) {
+        const ytVideoId = data.videoId;
+        const ytCanonical = data.canonicalUrl || `https://www.youtube.com/watch?v=${ytVideoId}`;
+        const ytThumb = nextThumb || `https://i.ytimg.com/vi/${ytVideoId}/hqdefault.jpg`;
+        const cardDur = Math.max(10, Math.min(30, Math.round(nextDuration || 30)));
+        const slug = nextTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || ytVideoId;
+        setSavedToDownloadsNotice('Saving to Downloaded videos...');
+        void renderCardViaServer({
+          thumbnailUrl: ytThumb,
+          width: 1280,
+          height: 720,
+          durationSec: cardDur,
+          focalX: 50,
+          focalY: 45,
+          videoScale: 100,
+          fitMode: 'contain_blur',
+          burnCaptions: false,
+          format: 'mp4',
+        })
+          .then((rendered) => {
+            const nowIso = new Date().toISOString();
+            return onSaveToDownloads(
+              {
+                id: `dl_yt_${ytVideoId}`,
+                ownerId,
+                title: nextTitle,
+                sourceType: 'youtube',
+                fileName: `${slug}.mp4`,
+                mimeType: rendered.mimeType,
+                fileSizeBytes: rendered.blob.size,
+                durationSec: rendered.durationSec,
+                width: rendered.width,
+                height: rendered.height,
+                thumbnailUrl: ytThumb,
+                youtubeUrl: ytCanonical,
+                youtubeVideoId: ytVideoId,
+                channelName: data.author || 'YouTube',
+                transcript: nextTranscript.slice(0, 14000),
+                hasOriginalMedia: false,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+              rendered.blob
+            );
+          })
+          .then(() => {
+            setSavedToDownloadsNotice(`Saved "${nextTitle}" to Downloaded videos.`);
+          })
+          .catch((err) => {
+            console.warn('Could not save YouTube video to Downloaded videos:', err);
+            setSavedToDownloadsNotice('');
+          });
+      }
 
       setIsFetchingYoutube(false);
 
@@ -835,6 +994,143 @@ export function StudioView({
       );
       setStudioNotice('');
       setIsFetchingYoutube(false);
+    }
+  };
+
+  const handleCreateSingleYouTubeReel = async () => {
+    if (!youtubeMeta) {
+      setStudioError('Fetch a YouTube URL first.');
+      return;
+    }
+    setStudioError('');
+    setStudioNotice('');
+    setIsGenerating(true);
+    try {
+      const effectiveTitle = (sourceTitle.trim() || youtubeMeta.title || `YouTube Video (${youtubeMeta.videoId})`).slice(0, 140);
+      const effectiveTranscript = sourceTranscript.trim();
+      const totalDuration = clampNumber(Math.round(sourceDuration || youtubeMeta.durationSec || 30), 5, 14400);
+      const reelDuration = clampNumber(totalDuration, 5, 60);
+      const effectiveThumb =
+        sourceThumbnailUrl ||
+        youtubeMeta.thumbnailUrl ||
+        `https://i.ytimg.com/vi/${youtubeMeta.videoId}/hqdefault.jpg`;
+
+      const wordsSource = effectiveTranscript || effectiveTitle;
+      const sentences = wordsSource
+        .split(/(?<=[.!?])\s+|\n+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const rawChunks: string[] = [];
+      if (sentences.length >= 2) {
+        for (const s of sentences) {
+          if (s.length <= 95) {
+            rawChunks.push(s);
+          } else {
+            const words = s.split(/\s+/);
+            for (let i = 0; i < words.length; i += 10) {
+              rawChunks.push(words.slice(i, i + 10).join(' '));
+            }
+          }
+          if (rawChunks.length >= 16) break;
+        }
+      } else {
+        const words = wordsSource.split(/\s+/).filter(Boolean);
+        for (let i = 0; i < words.length; i += 8) {
+          rawChunks.push(words.slice(i, i + 8).join(' '));
+          if (rawChunks.length >= 12) break;
+        }
+      }
+
+      const safeChunks = rawChunks.length > 0 ? rawChunks : [effectiveTitle];
+      const step = reelDuration / safeChunks.length;
+      const captions: CaptionSegment[] = safeChunks.map((text, idx) => {
+        const startSec = Number((idx * step).toFixed(1));
+        const endSec = Number(Math.min(reelDuration, (idx + 1) * step).toFixed(1));
+        const words = text.split(/\s+/).filter(Boolean);
+        return {
+          startSec,
+          endSec: Math.max(startSec + 0.5, endSec),
+          text: text.slice(0, 220),
+          emphasisWord: (words.find((w) => w.length >= 5) || words[0] || '').replace(/[^\w'-]/g, '').slice(0, 40),
+        };
+      });
+
+      const baseTs = Date.now();
+      const projectId = `proj_${baseTs}`;
+      const project: LongVideoProject = {
+        id: projectId,
+        ownerId,
+        title: effectiveTitle,
+        sourceType: 'transcript',
+        durationSec: totalDuration,
+        transcript: (effectiveTranscript || effectiveTitle).slice(0, 14000),
+        thumbnailUrl: effectiveThumb,
+        reelCount: 1,
+      };
+
+      const [yearStr, monthStr] = activeMonthKey.split('-');
+      const maxDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
+      const day = String(clampNumber(new Date().getDate(), 1, maxDay)).padStart(2, '0');
+      const hookText = (captions[0]?.text || effectiveTitle).slice(0, 240);
+      const descriptionParts = [
+        effectiveTitle,
+        youtubeMeta.author ? `Source: ${youtubeMeta.author}` : '',
+        youtubeMeta.canonicalUrl ? youtubeMeta.canonicalUrl : '',
+      ].filter(Boolean);
+
+      const newReel: ReelRecord = {
+        id: `reel_${baseTs}_0`,
+        ownerId,
+        projectId,
+        title: effectiveTitle,
+        hook: hookText,
+        description: descriptionParts.join(' • ').slice(0, 1000),
+        startSec: 0,
+        endSec: reelDuration,
+        durationSec: reelDuration,
+        thumbnailUrl: effectiveThumb,
+        status: 'draft',
+        scheduledDate: `${activeMonthKey}-${day}`,
+        scheduledTime: '12:00',
+        platforms: ['instagram', 'youtube'],
+        approvalGranted: false,
+        reviewNote: '',
+        captionStyle: activeReel?.captionStyle
+          ? { ...activeReel.captionStyle }
+          : {
+              fontFamily: '"Bebas Neue", sans-serif',
+              fontSize: 32,
+              placement: 'bottom',
+              verticalOffset: 76,
+              alignment: 'center',
+              preset: 'highlight_active',
+              textColor: '#FFFFFF',
+              accentColor: '#3B82F6',
+              animation: 'pop',
+              aspectRatio: '9:16',
+              fitMode: 'contain_blur',
+              focalX: 50,
+              focalY: 45,
+              videoScale: 100,
+              brandWatermark: '',
+              audioPreset: 'studio_voice',
+            },
+        captions,
+        views: 0,
+        likes: 0,
+        comments: 0,
+        shares: 0,
+        watchRate: 0,
+      };
+
+      await onCreateGeneratedBatch(project, [newReel]);
+      setSourceOpen(false);
+      notify('Reel created from YouTube link — ready to export or save');
+      setStudioNotice('Reel created from YouTube link. Edit captions, then click Export or Save video.');
+    } catch (error) {
+      setStudioError(error instanceof Error ? error.message : 'Could not create reel from YouTube link.');
+    } finally {
+      setIsGenerating(false);
     }
   };
 
@@ -1007,6 +1303,7 @@ export function StudioView({
               fitMode: 'contain_blur' as VideoFitMode,
               focalX: 50,
               focalY: 45,
+              videoScale: 100,
               brandWatermark: '',
               audioPreset: 'studio_voice' as AudioPreset,
             }),
@@ -1457,6 +1754,21 @@ export function StudioView({
                     </button>
                   </div>
 
+                  {savedToDownloadsNotice && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800">
+                      <span className="truncate">{savedToDownloadsNotice}</span>
+                      {onOpenDownloadedVideos && (
+                        <button
+                          type="button"
+                          onClick={onOpenDownloadedVideos}
+                          className="font-semibold text-emerald-700 hover:text-emerald-900 underline shrink-0 cursor-pointer"
+                        >
+                          View
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {youtubeMeta ? (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
                       <div className="relative aspect-video bg-slate-900">
@@ -1506,6 +1818,15 @@ export function StudioView({
                             </a>
                           )}
                         </div>
+                        <button
+                          type="button"
+                          disabled={isGenerating}
+                          onClick={() => void handleCreateSingleYouTubeReel()}
+                          className="mt-2 w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <Film className="w-3.5 h-3.5" />
+                          {isGenerating ? 'Creating reel...' : 'Create reel from link'}
+                        </button>
                       </div>
                     </div>
                   ) : (
@@ -1552,6 +1873,20 @@ export function StudioView({
                       </>
                     )}
                   </button>
+                  {savedToDownloadsNotice && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800">
+                      <span className="truncate">{savedToDownloadsNotice}</span>
+                      {onOpenDownloadedVideos && (
+                        <button
+                          type="button"
+                          onClick={onOpenDownloadedVideos}
+                          className="font-semibold text-emerald-700 hover:text-emerald-900 underline shrink-0 cursor-pointer"
+                        >
+                          View
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </>
               )}
 
@@ -2111,6 +2446,7 @@ export function StudioView({
               showCaptions={showActiveCaptions}
               onToggleCaptions={(next) => handleToggleReelCaptions(activeReel.id, next)}
               onReposition={(focalX, focalY) => handleStyleChange({ focalX, focalY })}
+              onResize={(videoScale) => handleStyleChange({ videoScale })}
               ownerId={ownerId}
               onSaveVideo={onSaveVideo}
               onOpenSavedVideos={onOpenSavedVideos}
@@ -2484,19 +2820,65 @@ export function StudioView({
                       </label>
                     </div>
 
+                    <div className="space-y-3">
+                      <label className="block">
+                        <div className="flex justify-between text-xs text-slate-600 mb-1">
+                          <span>Video scale (zoom)</span>
+                          <span className="font-mono tabular-nums">{activeReel.captionStyle.videoScale ?? 100}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={50}
+                          max={300}
+                          step={1}
+                          value={activeReel.captionStyle.videoScale ?? 100}
+                          onChange={(e) => handleStyleChange({ videoScale: Number(e.target.value) })}
+                          className="w-full accent-blue-600"
+                        />
+                        <div className="flex items-center justify-between text-[10px] text-slate-400 mt-0.5 font-mono">
+                          <span>50%</span>
+                          <span>100%</span>
+                          <span>200%</span>
+                          <span>300%</span>
+                        </div>
+                      </label>
+
+                      <div className="flex items-center gap-1.5">
+                        {[75, 100, 125, 150, 200].map((presetScale) => {
+                          const currentScale = activeReel.captionStyle.videoScale ?? 100;
+                          const isActive = Math.round(currentScale) === presetScale;
+                          return (
+                            <button
+                              key={presetScale}
+                              type="button"
+                              onClick={() => handleStyleChange({ videoScale: presetScale })}
+                              className={`flex-1 py-1 text-[11px] font-mono rounded-md border transition-colors cursor-pointer ${
+                                isActive
+                                  ? 'bg-blue-50 border-blue-200 text-blue-700 font-semibold'
+                                  : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                              }`}
+                            >
+                              {presetScale}%
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <span className="text-[11px] text-slate-500">
-                        Drag directly on the preview to position the video.
+                        Drag preview to move · Drag corners to resize.
                       </span>
                       {((activeReel.captionStyle.focalX ?? 50) !== 50 ||
-                        (activeReel.captionStyle.focalY ?? 45) !== 45) && (
+                        (activeReel.captionStyle.focalY ?? 45) !== 45 ||
+                        (activeReel.captionStyle.videoScale ?? 100) !== 100) && (
                         <button
                           type="button"
-                          onClick={() => handleStyleChange({ focalX: 50, focalY: 45 })}
+                          onClick={() => handleStyleChange({ focalX: 50, focalY: 45, videoScale: 100 })}
                           className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap cursor-pointer shrink-0"
                         >
                           <RotateCcw className="w-3 h-3" />
-                          Center frame
+                          Reset framing
                         </button>
                       )}
                     </div>

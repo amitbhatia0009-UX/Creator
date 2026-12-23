@@ -60,7 +60,7 @@ export function DownloadTray() {
 
           <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
             <span className="text-[11px] text-slate-400 leading-tight">
-              Didn&apos;t start automatically?
+              Ready — click to download
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
               <a
@@ -70,7 +70,7 @@ export function DownloadTray() {
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                Save to PC
+                Download
               </a>
               <a
                 href={item.url}

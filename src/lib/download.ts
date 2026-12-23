@@ -89,6 +89,9 @@ function inferMimeType(blob: Blob, filename: string): string {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.mp4')) return 'video/mp4';
   if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.mkv')) return 'video/x-matroska';
+  if (lower.endsWith('.avi')) return 'video/x-msvideo';
   if (lower.endsWith('.wav')) return 'audio/wav';
   if (lower.endsWith('.mp3')) return 'audio/mpeg';
   if (lower.endsWith('.png')) return 'image/png';
@@ -97,7 +100,11 @@ function inferMimeType(blob: Blob, filename: string): string {
   return 'application/octet-stream';
 }
 
-export async function stageAndDownloadBlob(blob: Blob, filename: string): Promise<ReadyDownloadItem> {
+export async function stageAndDownloadBlob(
+  blob: Blob,
+  filename: string,
+  options?: { autoTrigger?: boolean }
+): Promise<ReadyDownloadItem> {
   const safeName = filename.trim() || 'download';
   const contentType = inferMimeType(blob, safeName);
 
@@ -132,7 +139,9 @@ export async function stageAndDownloadBlob(blob: Blob, filename: string): Promis
           expiresAt: data.expiresAt || Date.now() + 10 * 60 * 1000,
         };
         registerReadyDownload(item);
-        triggerAnchorDownload(item.url, item.filename);
+        if (options?.autoTrigger) {
+          triggerAnchorDownload(item.url, item.filename);
+        }
         return item;
       }
     } catch (err) {
@@ -162,7 +171,9 @@ export async function stageAndDownloadBlob(blob: Blob, filename: string): Promis
   blobCleanupTimers.set(id, timer);
 
   registerReadyDownload(item);
-  triggerAnchorDownload(item.url, item.filename);
+  if (options?.autoTrigger) {
+    triggerAnchorDownload(item.url, item.filename);
+  }
   return item;
 }
 
@@ -175,6 +186,7 @@ export function registerStagedDownload(input: {
   durationSec?: number;
   hasAudio?: boolean;
   expiresAt?: number;
+  autoTrigger?: boolean;
 }): ReadyDownloadItem {
   const item: ReadyDownloadItem = {
     id: input.id,
@@ -189,10 +201,12 @@ export function registerStagedDownload(input: {
     expiresAt: input.expiresAt || Date.now() + 10 * 60 * 1000,
   };
   registerReadyDownload(item);
-  triggerAnchorDownload(item.url, item.filename);
+  if (input.autoTrigger) {
+    triggerAnchorDownload(item.url, item.filename);
+  }
   return item;
 }
 
 export function downloadBlobFile(blob: Blob, filename: string): void {
-  void stageAndDownloadBlob(blob, filename);
+  void stageAndDownloadBlob(blob, filename, { autoTrigger: false });
 }
