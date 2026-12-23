@@ -49,13 +49,16 @@ import {
   captureVideoMetadataAndThumbnail,
   deleteDownloadedVideo,
   deleteSavedVideo,
+  deleteVisualMediaBlob,
   getDownloadedVideoBlob,
+  isAudioFileOrMime,
   listDownloadedVideos,
   listSavedVideos,
   listSourceVideoBlobs,
   saveDownloadedVideo,
   saveSourceVideoBlob,
   saveVideoToLibrary,
+  saveVisualMediaBlob,
   setSavedVideoKept,
   type DownloadedVideoRecord,
   type SavedVideoRecord,
@@ -188,22 +191,70 @@ function WorkspaceApp() {
         const [loaded, loadedTemplates, sourceBlobs] = await Promise.all([
           loadUserWorkspace(user.uid),
           loadBrandTemplates(user.uid),
-          listSourceVideoBlobs(user.uid).catch(() => ({} as Record<string, { blob: Blob; fileName: string }>)),
+          listSourceVideoBlobs(user.uid).catch(
+            () =>
+              ({} as Record<
+                string,
+                { blob: Blob; fileName: string; mediaType?: 'image' | 'video' | 'audio' }
+              >)
+          ),
         ]);
         if (cancelled) return;
-        const sourceUrls: Record<string, string> = {};
-        for (const [projId, entry] of Object.entries(sourceBlobs)) {
-          sourceUrls[projId] = URL.createObjectURL(entry.blob);
+        const sourceUrls: Record<string, { url: string; isAudio: boolean }> = {};
+        const bgMediaMap: Record<string, { url: string; type: 'image' | 'video'; name: string }> = {};
+        for (const [key, entry] of Object.entries(sourceBlobs)) {
+          const url = URL.createObjectURL(entry.blob);
+          if (key.startsWith('bg_')) {
+            const scopeId = key.slice(3);
+            const mediaType: 'image' | 'video' =
+              entry.mediaType === 'image' || entry.mediaType === 'video'
+                ? entry.mediaType
+                : entry.blob.type.startsWith('image/')
+                  ? 'image'
+                  : 'video';
+            bgMediaMap[scopeId] = { url, type: mediaType, name: entry.fileName };
+          } else {
+            sourceUrls[key] = {
+              url,
+              isAudio:
+                entry.mediaType === 'audio' ||
+                isAudioFileOrMime(entry.fileName, entry.blob.type),
+            };
+          }
         }
         setProjects(
-          loaded.projects.map((p) =>
-            sourceUrls[p.id] ? { ...p, localVideoUrl: sourceUrls[p.id] } : p
-          )
+          loaded.projects.map((p) => {
+            const src = sourceUrls[p.id];
+            const bg = bgMediaMap[p.id];
+            return {
+              ...p,
+              ...(src ? { localVideoUrl: src.url, sourceIsAudio: src.isAudio } : {}),
+              ...(bg
+                ? {
+                    visualMediaUrl: bg.url,
+                    visualMediaType: bg.type,
+                    visualMediaName: bg.name,
+                  }
+                : {}),
+            };
+          })
         );
         setReels(
-          loaded.reels.map((r) =>
-            sourceUrls[r.projectId] ? { ...r, localVideoUrl: sourceUrls[r.projectId] } : r
-          )
+          loaded.reels.map((r) => {
+            const src = sourceUrls[r.projectId];
+            const bg = bgMediaMap[r.id] || bgMediaMap[r.projectId];
+            return {
+              ...r,
+              ...(src ? { localVideoUrl: src.url, sourceIsAudio: src.isAudio } : {}),
+              ...(bg
+                ? {
+                    visualMediaUrl: bg.url,
+                    visualMediaType: bg.type,
+                    visualMediaName: bg.name,
+                  }
+                : {}),
+            };
+          })
         );
         setBrandTemplates(loadedTemplates);
         setPlatforms(
@@ -636,11 +687,72 @@ function WorkspaceApp() {
         );
       })
       .catch((err) => console.warn('Could not mirror attached file to Downloaded videos:', err));
+    const isAudio = isAudioFileOrMime(file.name, file.type);
     setProjects((prev) =>
-      prev.map((p) => (p.id === target.projectId ? { ...p, localVideoUrl: objectUrl } : p))
+      prev.map((p) =>
+        p.id === target.projectId ? { ...p, localVideoUrl: objectUrl, sourceIsAudio: isAudio } : p
+      )
     );
     setReels((prev) =>
-      prev.map((r) => (r.projectId === target.projectId || r.id === reelId ? { ...r, localVideoUrl: objectUrl } : r))
+      prev.map((r) =>
+        r.projectId === target.projectId || r.id === reelId
+          ? { ...r, localVideoUrl: objectUrl, sourceIsAudio: isAudio }
+          : r
+      )
+    );
+  };
+
+  const handleAttachVisualMedia = async (reelId: string, file: File) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target) return;
+    const isImage =
+      file.type.startsWith('image/') ||
+      /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
+    const isVideo =
+      file.type.startsWith('video/') ||
+      /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
+    if (!isImage && !isVideo) {
+      throw new Error('Choose an image (JPG, PNG, WebP) or video (MP4, MOV, WebM) file.');
+    }
+    const mediaType: 'image' | 'video' = isImage ? 'image' : 'video';
+    const objectUrl = URL.createObjectURL(file);
+    await saveVisualMediaBlob(target.id, currentOwnerId, file.name, mediaType, file).catch((err) => {
+      console.warn('Could not persist background media:', err);
+    });
+    setReels((prev) =>
+      prev.map((r) =>
+        r.id === reelId
+          ? {
+              ...r,
+              visualMediaUrl: objectUrl,
+              visualMediaType: mediaType,
+              visualMediaName: file.name,
+            }
+          : r
+      )
+    );
+  };
+
+  const handleRemoveVisualMedia = async (reelId: string) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target) return;
+    await deleteVisualMediaBlob(target.id).catch((err) => {
+      console.warn('Could not remove background media:', err);
+    });
+    await deleteVisualMediaBlob(target.projectId).catch(() => {
+      // ignore if project-scoped entry didn't exist
+    });
+    setReels((prev) =>
+      prev.map((r) =>
+        r.id === reelId
+          ? {
+              ...r,
+              visualMediaUrl: undefined,
+              visualMediaType: undefined,
+              visualMediaName: undefined,
+            }
+          : r
+      )
     );
   };
 
@@ -1004,6 +1116,8 @@ function WorkspaceApp() {
                   onSaveVideo={handleSaveFinalVideo}
                   onOpenSavedVideos={() => setActiveView('saved')}
                   onAttachSourceVideo={handleAttachSourceVideo}
+                  onAttachVisualMedia={handleAttachVisualMedia}
+                  onRemoveVisualMedia={handleRemoveVisualMedia}
                   onSaveToDownloads={handleSaveDownloadedVideo}
                   onOpenDownloadedVideos={() => setActiveView('downloads')}
                   incomingDownloadedSource={incomingDownloadedSource}

@@ -111,9 +111,32 @@ export function sanitizeTime(timeStr: string): string {
 
 export function formatTimecode(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(safe / 60);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
   const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function parseTimecodeToSeconds(input: string): number | null {
+  const raw = String(input ?? '').trim();
+  if (!raw) return null;
+  if (/^\d+(\.\d+)?$/.test(raw)) {
+    const val = Number(raw);
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+  const parts = raw.split(':').map((p) => p.trim());
+  if (parts.length === 2 || parts.length === 3) {
+    const nums = parts.map((p) => Number(p));
+    if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      return Math.round(nums[0] * 60 + nums[1]);
+    }
+    return Math.round(nums[0] * 3600 + nums[1] * 60 + nums[2]);
+  }
+  return null;
 }
 
 export function formatCompactNumber(value: number): string {

@@ -43,6 +43,7 @@ interface StoredSourceVideoEntry {
   ownerId: string;
   fileName: string;
   mimeType: string;
+  mediaType?: 'image' | 'video' | 'audio';
   blob: Blob;
   updatedAt: string;
 }
@@ -240,9 +241,63 @@ export async function saveSourceVideoBlob(
   });
 }
 
+export function isAudioFileOrMime(fileName?: string, mimeType?: string): boolean {
+  const mime = (mimeType || '').toLowerCase();
+  if (mime.startsWith('audio/')) return true;
+  const name = (fileName || '').toLowerCase();
+  return /\.(mp3|wav|m4a|aac|ogg|oga|flac|wma|opus|aiff?)$/i.test(name);
+}
+
+export async function saveVisualMediaBlob(
+  scopeId: string,
+  ownerId: string,
+  fileName: string,
+  mediaType: 'image' | 'video',
+  blob: Blob
+): Promise<void> {
+  if (!scopeId || !blob || blob.size === 0) return;
+  const db = await openDatabase();
+  const entry: StoredSourceVideoEntry = {
+    projectId: `bg_${scopeId}`,
+    ownerId,
+    fileName,
+    mimeType: blob.type || (mediaType === 'image' ? 'image/jpeg' : 'video/mp4'),
+    mediaType,
+    blob,
+    updatedAt: new Date().toISOString(),
+  };
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SOURCE_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(SOURCE_STORE_NAME);
+    const req = store.put(entry);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error ?? new Error('Could not store background media.'));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+export async function deleteVisualMediaBlob(scopeId: string): Promise<void> {
+  if (!scopeId) return;
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SOURCE_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(SOURCE_STORE_NAME);
+    const req = store.delete(`bg_${scopeId}`);
+    req.onerror = () => reject(req.error ?? new Error('Could not remove background media.'));
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error('Could not remove background media.'));
+    };
+  });
+}
+
 export async function listSourceVideoBlobs(
   ownerId: string
-): Promise<Record<string, { blob: Blob; fileName: string }>> {
+): Promise<Record<string, { blob: Blob; fileName: string; mediaType?: 'image' | 'video' | 'audio' }>> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(SOURCE_STORE_NAME, 'readonly');
@@ -251,10 +306,10 @@ export async function listSourceVideoBlobs(
     const req = index.getAll(ownerId);
     req.onsuccess = () => {
       const rows = (req.result as StoredSourceVideoEntry[]) || [];
-      const map: Record<string, { blob: Blob; fileName: string }> = {};
+      const map: Record<string, { blob: Blob; fileName: string; mediaType?: 'image' | 'video' | 'audio' }> = {};
       for (const row of rows) {
         if (row.projectId && row.blob) {
-          map[row.projectId] = { blob: row.blob, fileName: row.fileName };
+          map[row.projectId] = { blob: row.blob, fileName: row.fileName, mediaType: row.mediaType };
         }
       }
       resolve(map);

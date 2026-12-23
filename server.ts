@@ -641,12 +641,13 @@ app.post('/api/ai/transcribe', async (req, res) => {
 // Generate short-form reels + timed automatic captions from long video transcript/topic
 app.post('/api/ai/generate-reels', async (req, res) => {
   try {
-    const { title, transcript, durationSec, targetCount, targetDurationSec, monthKey } = req.body as {
+    const { title, transcript, durationSec, targetCount, targetDurationSec, startSec, monthKey } = req.body as {
       title?: string;
       transcript?: string;
       durationSec?: number;
       targetCount?: number;
       targetDurationSec?: number;
+      startSec?: number;
       monthKey?: string;
     };
 
@@ -660,13 +661,18 @@ app.post('/api/ai/generate-reels', async (req, res) => {
     const safeTitle = (typeof title === 'string' && title.trim() ? title.trim() : 'Untitled Long Video').slice(0, 140);
     const safeDuration = typeof durationSec === 'number' && durationSec >= 5 ? Math.min(durationSec, 14400) : 600;
     const count = typeof targetCount === 'number' ? Math.max(1, Math.min(20, Math.round(targetCount))) : 4;
+    const safeStartSec =
+      typeof startSec === 'number' && Number.isFinite(startSec)
+        ? Math.max(0, Math.min(Math.max(0, Math.floor(safeDuration - 5)), Math.round(startSec)))
+        : 0;
+    const remainingDuration = Math.max(5, Math.round(safeDuration - safeStartSec));
     const requestedDur =
       typeof targetDurationSec === 'number' && Number.isFinite(targetDurationSec)
         ? Math.max(5, Math.min(120, Math.round(targetDurationSec)))
         : 30;
-    const effectiveTargetDur = Math.min(requestedDur, Math.max(5, Math.round(safeDuration)));
+    const effectiveTargetDur = Math.min(requestedDur, remainingDuration);
     const minReelDur = Math.max(5, Math.min(effectiveTargetDur, Math.round(effectiveTargetDur * 0.85)));
-    const maxReelDur = Math.min(120, Math.min(Math.max(effectiveTargetDur, Math.round(safeDuration)), Math.round(effectiveTargetDur * 1.15) || effectiveTargetDur));
+    const maxReelDur = Math.min(120, Math.min(Math.max(effectiveTargetDur, remainingDuration), Math.round(effectiveTargetDur * 1.15) || effectiveTargetDur));
     const activeMonth = typeof monthKey === 'string' && /^\d{4}-\d{2}$/.test(monthKey)
       ? monthKey
       : new Date().toISOString().slice(0, 7);
@@ -678,6 +684,10 @@ app.post('/api/ai/generate-reels', async (req, res) => {
           : effectiveTargetDur <= 65
             ? '7 to 10'
             : '10 to 14';
+    const startRule =
+      safeStartSec > 0
+        ? `starting at or after ${safeStartSec} seconds (the first reel should begin at ${safeStartSec} seconds, and all clips must stay within ${safeStartSec} to ${safeDuration} seconds)`
+        : `within 0 to ${safeDuration} seconds`;
 
     const systemInstruction = `You are a senior short-form viral video editor and retention strategist (OpusClip-caliber).
 Analyze the long-form video title, duration, and transcript carefully to identify the ${count} STRONGEST moments most likely to earn high views, completion rate, shares, and likes (scroll-stopping opening hooks, contrarian takes, emotional highs, concrete frameworks, surprising stats, or crisp story arcs).
@@ -687,7 +697,7 @@ For each reel (TARGET DURATION: ${effectiveTargetDur} seconds, acceptable range 
 - A punchy scroll-stopping opening hook line (max 110 chars)
 - A concise social post description with 3-4 relevant hashtags (max 280 chars)
 - engagementReason: 1 short sentence (max 110 chars) explaining why this specific moment earns more views and likes
-- startSec and endSec within the source video duration (${safeDuration} seconds), with endSec - startSec close to ${effectiveTargetDur} seconds (between ${minReelDur} and ${maxReelDur})
+- startSec and endSec ${startRule}, with endSec - startSec close to ${effectiveTargetDur} seconds (between ${minReelDur} and ${maxReelDur})
 - ${captionLineTarget} sequential timed caption segments spanning from 0 to (endSec - startSec), each concise (4 to 8 words) for rapid vertical reel reading, plus one emphasisWord from that line
 - recommendedPlatforms chosen from ["instagram", "youtube", "tiktok", "linkedin"]
 - suggestedDay (integer 1 to 28) spread cleanly across ${activeMonth}
@@ -696,7 +706,7 @@ Avoid clickbait spam, fake hype, or emojis.`;
 
     const interaction = await createTextInteraction({
       system_instruction: systemInstruction,
-      input: `Video Title: ${safeTitle}\nSource Duration: ${safeDuration} seconds\nTarget Reel Duration: ${effectiveTargetDur} seconds\nTarget Month: ${activeMonth}\n\nTranscript / Source Notes:\n${transcript.slice(0, 12000)}`,
+      input: `Video Title: ${safeTitle}\nSource Duration: ${safeDuration} seconds\nStart Offset: ${safeStartSec} seconds\nTarget Reel Duration: ${effectiveTargetDur} seconds\nTarget Month: ${activeMonth}\n\nTranscript / Source Notes:\n${transcript.slice(0, 12000)}`,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -2633,6 +2643,9 @@ interface RenderMetaPayload {
   format?: ExportVideoFormat;
   audioPreset?: 'off' | 'studio_voice' | 'podcast_warm' | 'crisp_broadcast' | 'noisy_room';
   burnCaptions?: boolean;
+  overlayNoDuck?: boolean;
+  hasBackgroundMedia?: boolean;
+  backgroundMediaType?: 'image' | 'video';
   captionStyle?: {
     fontSize?: number;
     textColor?: string;
@@ -2874,7 +2887,7 @@ app.post(
   '/api/video/render',
   express.raw({
     type: ['application/octet-stream'],
-    limit: '85mb',
+    limit: '125mb',
   }),
   async (req, res) => {
     const rawBody = req.body;
@@ -2901,15 +2914,41 @@ app.post(
     const voiceLen = rawBody.readUInt32BE(voiceLenOffset);
     const voiceStart = voiceLenOffset + 4;
     const voiceEnd = voiceStart + voiceLen;
-    if (voiceLen > 15 * 1024 * 1024 || voiceEnd >= rawBody.length) {
+    if (voiceLen > 26 * 1024 * 1024 || voiceEnd >= rawBody.length) {
       res.status(400).json({ error: 'Invalid audio/video payload size.' });
       return;
     }
 
     const voiceBuffer = voiceLen > 0 ? rawBody.subarray(voiceStart, voiceEnd) : null;
-    const sourceBuffer = rawBody.subarray(voiceEnd);
+    let sourceBuffer: Buffer;
+    let bgBuffer: Buffer | null = null;
+    if (meta.hasBackgroundMedia) {
+      if (voiceEnd + 4 > rawBody.length) {
+        res.status(400).json({ error: 'Invalid background media header.' });
+        return;
+      }
+      const sourceLen = rawBody.readUInt32BE(voiceEnd);
+      const sourceStart = voiceEnd + 4;
+      const sourceEnd = sourceStart + sourceLen;
+      if (sourceLen === 0 || sourceEnd + 4 > rawBody.length) {
+        res.status(400).json({ error: 'Invalid source payload size.' });
+        return;
+      }
+      const bgLen = rawBody.readUInt32BE(sourceEnd);
+      const bgStart = sourceEnd + 4;
+      const bgEnd = bgStart + bgLen;
+      if (bgLen === 0 || bgLen > 65 * 1024 * 1024 || bgEnd > rawBody.length) {
+        res.status(400).json({ error: 'Invalid background media size.' });
+        return;
+      }
+      sourceBuffer = rawBody.subarray(sourceStart, sourceEnd);
+      bgBuffer = rawBody.subarray(bgStart, bgEnd);
+    } else {
+      sourceBuffer = rawBody.subarray(voiceEnd);
+    }
+
     if (sourceBuffer.length === 0) {
-      res.status(400).json({ error: 'Missing source video bytes.' });
+      res.status(400).json({ error: 'Missing source media bytes.' });
       return;
     }
 
@@ -2919,8 +2958,9 @@ app.post(
     const outMime = fmtCfg.mime;
     const shouldStage = req.query.stage === '1' || req.query.stage === 'true';
     const workDir = path.join(os.tmpdir(), `reel-render-${crypto.randomUUID()}`);
-    const sourcePath = path.join(workDir, 'source.video');
+    const sourcePath = path.join(workDir, 'source.media');
     const voicePath = path.join(workDir, 'voice.audio');
+    const bgPath = path.join(workDir, meta.backgroundMediaType === 'image' ? 'bg.img' : 'bg.video');
     const assPath = path.join(workDir, 'captions.ass');
     const outputPath = path.join(workDir, `output.${outExt}`);
 
@@ -2931,12 +2971,17 @@ app.post(
       if (hasVoice && voiceBuffer) {
         await fs.writeFile(voicePath, voiceBuffer);
       }
+      const hasBgUpload = Boolean(bgBuffer && bgBuffer.length > 0);
+      if (hasBgUpload && bgBuffer) {
+        await fs.writeFile(bgPath, bgBuffer);
+      }
 
       const sourceInfo = await probeMedia(sourcePath);
-      if (!sourceInfo.hasVideo) {
-        res.status(400).json({ error: 'Uploaded file does not contain a playable video track.' });
+      if (!sourceInfo.hasVideo && !sourceInfo.hasAudio) {
+        res.status(400).json({ error: 'Uploaded file does not contain a playable video or audio track.' });
         return;
       }
+      const isAudioOnlySource = !sourceInfo.hasVideo && sourceInfo.hasAudio;
 
       const actualSrcDur =
         sourceInfo.durationSec > 0 ? sourceInfo.durationSec : await measureDecodedDurationSec(sourcePath);
@@ -2970,8 +3015,27 @@ app.post(
       // Default to contain_blur so 16:9 videos inside vertical 9:16 exports never get aggressively cropped
       const fitMode = meta.fitMode === 'cover' ? 'cover' : 'contain_blur';
 
+      let useSolidColorCanvas = false;
+      let useCustomBg = false;
+      if (hasBgUpload) {
+        if (meta.backgroundMediaType === 'image') {
+          useCustomBg = true;
+        } else {
+          const bgProbe = await probeMedia(bgPath);
+          if (bgProbe.hasVideo) {
+            useCustomBg = true;
+          } else if (isAudioOnlySource) {
+            useSolidColorCanvas = true;
+          }
+        }
+      } else if (isAudioOnlySource) {
+        useSolidColorCanvas = true;
+      }
+
       const filterParts: string[] = [];
-      if (fitMode === 'contain_blur') {
+      if (useSolidColorCanvas) {
+        filterParts.push(`[0:v]scale=${outW}:${outH},format=yuv420p[vbase]`);
+      } else if (fitMode === 'contain_blur') {
         filterParts.push(
           `[0:v]split=2[bg][fg]`,
           `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:2,eq=brightness=-0.16[bgout]`,
@@ -3020,15 +3084,42 @@ app.post(
       const musicSpec = buildAmbientMusicSpec(safeDurationSec);
 
       const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
-      if (shouldLoopSource) {
-        ffmpegArgs.push('-stream_loop', '-1');
-      }
-      if (safeStartSec > 0) {
-        ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
-      }
-      ffmpegArgs.push('-i', sourcePath);
+      let nextInputIdx = 0;
+      let audioSourceInputIdx = 0;
 
-      let nextInputIdx = 1;
+      if (useCustomBg || useSolidColorCanvas) {
+        // Input 0: Visual track (uploaded image, looping uploaded video, or clean dark canvas)
+        if (useSolidColorCanvas) {
+          ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=30`);
+        } else if (meta.backgroundMediaType === 'image') {
+          ffmpegArgs.push('-loop', '1', '-framerate', '30', '-i', bgPath);
+        } else {
+          ffmpegArgs.push('-stream_loop', '-1', '-i', bgPath);
+        }
+        nextInputIdx = 1;
+
+        // Input 1: Audio source (MP3 / WAV / M4A / video audio track)
+        if (shouldLoopSource) {
+          ffmpegArgs.push('-stream_loop', '-1');
+        }
+        if (safeStartSec > 0) {
+          ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
+        }
+        ffmpegArgs.push('-i', sourcePath);
+        audioSourceInputIdx = 1;
+        nextInputIdx = 2;
+      } else {
+        if (shouldLoopSource) {
+          ffmpegArgs.push('-stream_loop', '-1');
+        }
+        if (safeStartSec > 0) {
+          ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
+        }
+        ffmpegArgs.push('-i', sourcePath);
+        audioSourceInputIdx = 0;
+        nextInputIdx = 1;
+      }
+
       let voiceInputIdx = -1;
       if (hasVoice) {
         voiceInputIdx = nextInputIdx++;
@@ -3041,18 +3132,20 @@ app.post(
       }
 
       if (sourceHasAudibleAudio && hasVoice) {
+        const bgVol = meta.overlayNoDuck ? '1.0' : '0.28';
         filterParts.push(
-          `[0:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=0.28[srca]`,
+          `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=${bgVol}[srca]`,
           `[${voiceInputIdx}:a]volume=1.0,apad[voa]`,
           `[srca][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
         );
       } else if (sourceHasAudibleAudio) {
         filterParts.push(
-          `[0:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}anull[aout]`
+          `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}anull[aout]`
         );
       } else if (hasVoice && musicInputIdx >= 0) {
+        const musicVol = meta.overlayNoDuck ? '1.0' : '0.32';
         filterParts.push(
-          `[${musicInputIdx}:a]${musicSpec.audioFilter},volume=0.32[bgmusic]`,
+          `[${musicInputIdx}:a]${musicSpec.audioFilter},volume=${musicVol}[bgmusic]`,
           `[${voiceInputIdx}:a]volume=1.0,apad[voa]`,
           `[bgmusic][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
         );
@@ -3151,7 +3244,7 @@ app.post(
   '/api/video/render-card',
   express.raw({
     type: ['application/octet-stream'],
-    limit: '25mb',
+    limit: '35mb',
   }),
   async (req, res) => {
     const rawBody = req.body;
@@ -3344,8 +3437,9 @@ app.post(
         ffmpegArgs.push('-i', voicePath);
         musicIdx = 2;
         ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+        const musicVol = meta.overlayNoDuck ? '1.0' : '0.34';
         filterParts.push(
-          `[${musicIdx}:a]${musicSpec.audioFilter},volume=0.34,asetpts=N/SR/TB[bgmusic]`,
+          `[${musicIdx}:a]${musicSpec.audioFilter},volume=${musicVol},asetpts=N/SR/TB[bgmusic]`,
           `[1:a]aresample=async=1000:first_pts=0,volume=1.0,apad,asetpts=N/SR/TB[voa]`,
           `[bgmusic][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
         );

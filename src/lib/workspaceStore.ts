@@ -170,9 +170,9 @@ export async function loadUserWorkspace(uid: string): Promise<{
 }
 
 function buildReelCreatePayload(uid: string, reel: ReelRecord) {
-  const startSec = Math.max(0, Math.round(reel.startSec));
+  const startSec = Math.max(0, Math.min(86399, Math.round(reel.startSec)));
   const durationSec = Math.max(5, Math.min(600, Math.round(reel.durationSec)));
-  const endSec = Math.max(startSec + 1, Math.round(reel.endSec));
+  const endSec = Math.max(startSec + 1, Math.min(86400, Math.round(reel.endSec)));
   const safeStatus =
     reel.status === 'approved' || reel.status === 'published'
       ? reel.approvalGranted
@@ -297,13 +297,15 @@ export async function persistReelContent(uid: string, reel: ReelRecord): Promise
   const reelId = sanitizeId(reel.id, 'reel');
   const path = `users/${uid}/reels/${reelId}`;
   const durationSec = Math.max(5, Math.min(600, Math.round(reel.durationSec)));
+  const startSec = Math.max(0, Math.min(86399, Math.round(reel.startSec)));
+  const endSec = Math.max(startSec + 1, Math.min(86400, Math.round(reel.endSec)));
   try {
     await updateDoc(doc(db, 'users', uid, 'reels', reelId), {
       title: sanitizeText(reel.title, 140) || 'Untitled reel',
       hook: sanitizeText(reel.hook, 240),
       description: sanitizeText(reel.description, 1200),
-      startSec: Math.max(0, Math.round(reel.startSec)),
-      endSec: Math.max(Math.round(reel.startSec) + 1, Math.round(reel.endSec)),
+      startSec,
+      endSec,
       durationSec,
       captionStyle: sanitizeCaptionStyle(reel.captionStyle),
       captions: sanitizeCaptions(reel.captions, durationSec),

@@ -14,11 +14,14 @@ import {
   ExternalLink,
   FileAudio,
   Film,
+  ImagePlus,
   Languages,
   Link2,
   Loader2,
   Maximize2,
   Mic,
+  Music2,
+  Play,
   Plus,
   RotateCcw,
   Scissors,
@@ -29,6 +32,7 @@ import {
   Type,
   Undo2,
   Upload,
+  Volume2,
   Wand2,
 } from 'lucide-react';
 import {
@@ -53,7 +57,7 @@ import {
   type SocialPlatform,
   type VideoFitMode,
 } from '../types';
-import { buildSrtContent, clampNumber, formatTimecode } from '../lib/validation';
+import { buildSrtContent, clampNumber, formatTimecode, parseTimecodeToSeconds } from '../lib/validation';
 import { extractAudioBase64 } from '../lib/audioExtract';
 import { renderEnhancedWav } from '../lib/audioMaster';
 import { ReelCanvasPreview } from './ReelCanvasPreview';
@@ -61,8 +65,22 @@ import { ColorPanel } from './ColorPanel';
 import { STUDIO_MEDIA } from '../data/seedData';
 import { readHiddenCaptionIds, setReelCaptionsVisible } from '../lib/captionPrefs';
 import {
+  buildAutoSfxCues,
+  DEFAULT_SFX_PREFS,
+  playSfxPreview,
+  readReelSfxPrefs,
+  SFX_CATEGORY_META,
+  SFX_LIBRARY,
+  writeReelSfxPrefs,
+  type ReelSfxPrefs,
+  type SfxAutoSyncMode,
+  type SfxCategory,
+} from '../lib/audioSfx';
+import {
   captureVideoMetadataAndThumbnail,
+  isAudioFileOrMime,
   saveSourceVideoBlob,
+  saveVisualMediaBlob,
   type DownloadedVideoRecord,
   type SavedVideoRecord,
 } from '../lib/savedVideosStore';
@@ -97,6 +115,8 @@ interface StudioViewProps {
   onSaveVideo?: (record: SavedVideoRecord, blob: Blob) => Promise<void> | void;
   onOpenSavedVideos?: () => void;
   onAttachSourceVideo?: (reelId: string, file: File) => Promise<void> | void;
+  onAttachVisualMedia?: (reelId: string, file: File) => Promise<void> | void;
+  onRemoveVisualMedia?: (reelId: string) => Promise<void> | void;
   onSaveToDownloads?: (record: DownloadedVideoRecord, blob: Blob) => Promise<void> | void;
   onOpenDownloadedVideos?: () => void;
   incomingDownloadedSource?: IncomingDownloadedSource | null;
@@ -149,6 +169,8 @@ export function StudioView({
   onSaveVideo,
   onOpenSavedVideos,
   onAttachSourceVideo,
+  onAttachVisualMedia,
+  onRemoveVisualMedia,
   onSaveToDownloads,
   onOpenDownloadedVideos,
   incomingDownloadedSource,
@@ -194,10 +216,24 @@ export function StudioView({
   const [targetReelCount, setTargetReelCount] = useState(5);
   const [targetReelDurationSec, setTargetReelDurationSec] = useState(30);
   const [customDurationDraft, setCustomDurationDraft] = useState('30');
+  const [targetStartSec, setTargetStartSec] = useState(0);
+  const [targetStartDraft, setTargetStartDraft] = useState('00:00');
   const [activeDurationDraft, setActiveDurationDraft] = useState('');
+  const [activeStartDraft, setActiveStartDraft] = useState('00:00');
+  const [editingDurationReelId, setEditingDurationReelId] = useState<string | null>(null);
+  const [editingDurationValue, setEditingDurationValue] = useState('');
+  const [editingStartValue, setEditingStartValue] = useState('00:00');
   const [autoAnalyzeOnUpload, setAutoAnalyzeOnUpload] = useState(true);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState('');
+  const [uploadedSourceIsAudio, setUploadedSourceIsAudio] = useState(false);
+  const bgVisualFileRef = useRef<File | null>(null);
+  const bgVisualInputRef = useRef<HTMLInputElement | null>(null);
+  const reframeVisualInputRef = useRef<HTMLInputElement | null>(null);
+  const [bgVisualUrl, setBgVisualUrl] = useState('');
+  const [bgVisualType, setBgVisualType] = useState<'image' | 'video' | null>(null);
+  const [bgVisualName, setBgVisualName] = useState('');
+  const [isAttachingReframeVisual, setIsAttachingReframeVisual] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [studioNotice, setStudioNotice] = useState('');
@@ -283,6 +319,24 @@ export function StudioView({
   const [dubSuccess, setDubSuccess] = useState('');
   const [isRecordingSample, setIsRecordingSample] = useState(false);
   const [voiceSampleUrl, setVoiceSampleUrl] = useState('');
+  const [activeSfxPrefs, setActiveSfxPrefs] = useState<ReelSfxPrefs>(() =>
+    activeReel ? readReelSfxPrefs(activeReel.id) : { ...DEFAULT_SFX_PREFS }
+  );
+  const activeSfxCues = useMemo(
+    () =>
+      activeReel
+        ? buildAutoSfxCues(activeReel.captions, activeReel.durationSec, activeSfxPrefs)
+        : [],
+    [activeReel, activeSfxPrefs]
+  );
+  const updateActiveSfxPrefs = (patch: Partial<ReelSfxPrefs>) => {
+    if (!activeReel) return;
+    setActiveSfxPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      writeReelSfxPrefs(activeReel.id, next);
+      return next;
+    });
+  };
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -299,7 +353,9 @@ export function StudioView({
     setReelReview(null);
     setReviewError('');
     setActiveDurationDraft(activeReel ? String(Math.round(activeReel.durationSec || 30)) : '');
-  }, [activeReel?.id]);
+    setActiveStartDraft(activeReel ? formatTimecode(activeReel.startSec || 0) : '00:00');
+    setActiveSfxPrefs(activeReel ? readReelSfxPrefs(activeReel.id) : { ...DEFAULT_SFX_PREFS });
+  }, [activeReel?.id, activeReel?.startSec, activeReel?.durationSec]);
 
   // Load a video selected from the "Downloaded videos" page straight into Studio's importer
   useEffect(() => {
@@ -340,6 +396,7 @@ export function StudioView({
       setYoutubeMeta(null);
       setUploadedFileName(reconstructedFile.name);
       setUploadedVideoUrl(objectUrl);
+      setUploadedSourceIsAudio(isAudioFileOrMime(reconstructedFile.name, reconstructedFile.type));
       setStudioNotice(
         `Loaded "${record.title}" from Downloaded videos. Click "Generate reels" to create shorts.`
       );
@@ -579,6 +636,11 @@ export function StudioView({
     const effectiveThumb = (overrides?.thumbnailUrl ?? sourceThumbnailUrl).trim();
     const safeCount = clampNumber(Math.round(targetReelCount || 4), 1, 20);
     const safeTargetDur = clampNumber(Math.round(targetReelDurationSec || 30), 5, 120);
+    const safeStartOffset = clampNumber(
+      Math.round(targetStartSec || 0),
+      0,
+      Math.max(0, Math.floor((effectiveDuration || 600) - 5))
+    );
 
     if (effectiveTranscript.length < 15) {
       setStudioError('Upload a video with speech or paste a transcript (at least 15 characters) first.');
@@ -589,7 +651,9 @@ export function StudioView({
     setStudioNotice(
       overrides?.autoTriggered
         ? `AI editor is analyzing the best moments to create ${safeCount} high-retention reels (~${safeTargetDur}s each)...`
-        : `Analyzing transcript for the top ${safeCount} viral moments (~${safeTargetDur}s each)...`
+        : safeStartOffset > 0
+          ? `Analyzing transcript from ${formatTimecode(safeStartOffset)} for the top ${safeCount} viral moments (~${safeTargetDur}s each)...`
+          : `Analyzing transcript for the top ${safeCount} viral moments (~${safeTargetDur}s each)...`
     );
     try {
       const res = await fetch('/api/ai/generate-reels', {
@@ -601,6 +665,7 @@ export function StudioView({
           durationSec: effectiveDuration,
           targetCount: safeCount,
           targetDurationSec: safeTargetDur,
+          startSec: safeStartOffset,
           monthKey: activeMonthKey,
         }),
       });
@@ -625,6 +690,7 @@ export function StudioView({
       }
 
       const projectId = `proj_${Date.now()}`;
+      const hasPreBg = Boolean(bgVisualUrl && bgVisualType);
       const project: LongVideoProject = {
         id: projectId,
         ownerId,
@@ -635,6 +701,14 @@ export function StudioView({
         thumbnailUrl: effectiveThumb || STUDIO_MEDIA.longVideoThumb,
         reelCount: data.reels.length,
         localVideoUrl: effectiveVideoUrl || undefined,
+        sourceIsAudio: uploadedSourceIsAudio || undefined,
+        ...(hasPreBg
+          ? {
+              visualMediaUrl: bgVisualUrl,
+              visualMediaType: bgVisualType || undefined,
+              visualMediaName: bgVisualName,
+            }
+          : {}),
       };
 
       const fallbackThumbs = effectiveThumb
@@ -653,11 +727,15 @@ export function StudioView({
 
       const generatedReels: ReelRecord[] = data.reels.map((item, idx) => {
         const reelId = `reel_${baseTs}_${idx}`;
-        const rawStart = Math.max(0, Math.round(item.startSec || idx * safeTargetDur));
-        const maxStart = Math.max(0, effectiveDuration - 5);
+        const fallbackStart = safeStartOffset + idx * safeTargetDur;
+        const rawStart = Math.max(
+          safeStartOffset,
+          Math.round(Number.isFinite(Number(item.startSec)) ? Number(item.startSec) : fallbackStart)
+        );
+        const maxStart = Math.max(0, Math.floor(effectiveDuration - 5));
         const start = Math.min(rawStart, maxStart);
         const desiredEnd = start + safeTargetDur;
-        const end = Math.max(start + 5, Math.min(Math.max(effectiveDuration, safeTargetDur), Math.round(item.endSec || desiredEnd)));
+        const end = Math.max(start + 5, Math.min(Math.max(effectiveDuration, start + safeTargetDur), Math.round(item.endSec || desiredEnd)));
         const cappedEnd = Math.min(start + 120, Math.max(start + 5, end));
         const dur = Math.max(5, Math.min(120, cappedEnd - start));
         const day = String(clampNumber(Number(item.suggestedDay || 2 + ((idx * 3) % Math.max(1, maxDay - 2))), 1, maxDay)).padStart(2, '0');
@@ -737,6 +815,14 @@ export function StudioView({
           shares: 0,
           watchRate: 0,
           localVideoUrl: effectiveVideoUrl || undefined,
+          sourceIsAudio: uploadedSourceIsAudio || undefined,
+          ...(hasPreBg
+            ? {
+                visualMediaUrl: bgVisualUrl,
+                visualMediaType: bgVisualType || undefined,
+                visualMediaName: bgVisualName,
+              }
+            : {}),
         };
       });
 
@@ -748,6 +834,15 @@ export function StudioView({
           uploadedSourceFileRef.current.name,
           uploadedSourceFileRef.current
         ).catch((err) => console.warn('Could not persist uploaded source video:', err));
+      }
+      if (hasPreBg && bgVisualFileRef.current && bgVisualType) {
+        void saveVisualMediaBlob(
+          projectId,
+          ownerId,
+          bgVisualFileRef.current.name,
+          bgVisualType,
+          bgVisualFileRef.current
+        ).catch((err) => console.warn('Could not persist background media:', err));
       }
       await onCreateGeneratedBatch(project, generatedReels);
       setSourceOpen(false);
@@ -781,10 +876,18 @@ export function StudioView({
     }
 
     const objectUrl = URL.createObjectURL(file);
+    const isAudio = isAudioFileOrMime(file.name, file.type);
     setUploadedVideoUrl(objectUrl);
+    setUploadedSourceIsAudio(isAudio);
+    if (!isAudio) {
+      bgVisualFileRef.current = null;
+      setBgVisualUrl('');
+      setBgVisualType(null);
+      setBgVisualName('');
+    }
 
     let measuredDuration = sourceDuration;
-    const probe = document.createElement('video');
+    const probe = document.createElement(isAudio ? 'audio' : 'video');
     probe.preload = 'metadata';
     probe.onloadedmetadata = () => {
       if (Number.isFinite(probe.duration) && probe.duration > 0) {
@@ -1032,6 +1135,7 @@ export function StudioView({
       const effectiveTranscript = sourceTranscript.trim();
       const totalDuration = clampNumber(Math.round(sourceDuration || youtubeMeta.durationSec || 30), 5, 14400);
       const reelDuration = clampNumber(Math.round(targetReelDurationSec || totalDuration || 30), 5, 120);
+      const reelStart = clampNumber(Math.round(targetStartSec || 0), 0, Math.max(0, totalDuration - 5));
       const effectiveThumb =
         sourceThumbnailUrl ||
         youtubeMeta.thumbnailUrl ||
@@ -1107,8 +1211,8 @@ export function StudioView({
         title: effectiveTitle,
         hook: hookText,
         description: descriptionParts.join(' • ').slice(0, 1000),
-        startSec: 0,
-        endSec: reelDuration,
+        startSec: reelStart,
+        endSec: reelStart + reelDuration,
         durationSec: reelDuration,
         thumbnailUrl: effectiveThumb,
         status: 'draft',
@@ -1499,24 +1603,74 @@ export function StudioView({
     setCustomDurationDraft(String(clamped));
   };
 
-  const handleUpdateActiveReelDuration = (seconds: number) => {
-    if (!activeReel) return;
-    const nextDur = clampNumber(Math.round(seconds), 5, 120);
-    const prevDur = Math.max(1, activeReel.durationSec || nextDur);
-    const ratio = nextDur / prevDur;
-    const nextCaptions = activeReel.captions.map((seg) => {
-      const s = Number(clampNumber(seg.startSec * ratio, 0, Math.max(0, nextDur - 0.5)).toFixed(1));
-      const e = Number(clampNumber(Math.max(s + 0.5, seg.endSec * ratio), 0.5, nextDur).toFixed(1));
-      return { ...seg, startSec: s, endSec: e };
-    });
-    setActiveDurationDraft(String(nextDur));
+  const applyTargetStartSec = (seconds: number) => {
+    const maxStart = sourceDuration > 5 ? Math.max(0, Math.floor(sourceDuration - 5)) : 86395;
+    const clamped = clampNumber(Math.round(seconds), 0, maxStart);
+    setTargetStartSec(clamped);
+    setTargetStartDraft(formatTimecode(clamped));
+  };
+
+  const getSourceDurationForReel = (targetReel: ReelRecord): number => {
+    const proj = projects.find((p) => p.id === targetReel.projectId);
+    return proj && proj.durationSec > 0 ? Math.floor(proj.durationSec) : 0;
+  };
+
+  const handleUpdateReelTiming = (
+    targetReel: ReelRecord,
+    nextStartInput: number,
+    nextDurationInput: number
+  ) => {
+    const nextDur = clampNumber(Math.round(nextDurationInput), 5, 120);
+    const sourceDur = getSourceDurationForReel(targetReel);
+    const maxBySource =
+      sourceDur > 5 ? Math.max(0, sourceDur - 5) : 86399 - nextDur;
+    const nextStart = clampNumber(
+      Math.round(nextStartInput),
+      0,
+      Math.min(86399 - nextDur, maxBySource)
+    );
+    const prevStart = Math.round(targetReel.startSec || 0);
+    const prevDur = Math.max(1, Math.round(targetReel.durationSec || nextDur));
+    const durationChanged = prevDur !== nextDur;
+    const startChanged = prevStart !== nextStart;
+
+    let nextCaptions = targetReel.captions;
+    if (durationChanged) {
+      const ratio = nextDur / prevDur;
+      nextCaptions = targetReel.captions.map((seg) => {
+        const s = Number(clampNumber(seg.startSec * ratio, 0, Math.max(0, nextDur - 0.5)).toFixed(1));
+        const e = Number(clampNumber(Math.max(s + 0.5, seg.endSec * ratio), 0.5, nextDur).toFixed(1));
+        return { ...seg, startSec: s, endSec: e };
+      });
+    }
+
+    if (activeReel && targetReel.id === activeReel.id) {
+      setActiveDurationDraft(String(nextDur));
+      setActiveStartDraft(formatTimecode(nextStart));
+      if (startChanged) {
+        setSeekSec(0.01);
+      }
+    }
+    setEditingDurationReelId(null);
     void onUpdateReel({
-      ...activeReel,
-      endSec: (activeReel.startSec || 0) + nextDur,
+      ...targetReel,
+      startSec: nextStart,
+      endSec: nextStart + nextDur,
       durationSec: nextDur,
       captions: nextCaptions,
     });
-    notify(`Reel duration set to ${nextDur}s`);
+    notify(
+      `"${targetReel.title.slice(0, 24)}" set to ${formatTimecode(nextStart)} – ${formatTimecode(nextStart + nextDur)} (${nextDur}s)`
+    );
+  };
+
+  const handleUpdateReelDuration = (targetReel: ReelRecord, seconds: number) => {
+    handleUpdateReelTiming(targetReel, targetReel.startSec || 0, seconds);
+  };
+
+  const handleUpdateActiveReelTiming = (nextStartInput: number, nextDurationInput: number) => {
+    if (!activeReel) return;
+    handleUpdateReelTiming(activeReel, nextStartInput, nextDurationInput);
   };
 
   const handleRemoveCaptionLine = (idx: number) => {
@@ -1917,10 +2071,93 @@ export function StudioView({
                       <>
                         <FileAudio className="w-6 h-6 text-slate-500" />
                         <span className="text-sm font-medium text-slate-800">Upload long video</span>
-                        <span className="text-xs text-slate-500">MP4, MOV, WebM, or audio</span>
+                        <span className="text-xs text-slate-500">MP4, MOV, WebM, MP3, or audio</span>
                       </>
                     )}
                   </button>
+                  {uploadedSourceIsAudio && (
+                    <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-2.5 space-y-2">
+                      <input
+                        ref={bgVisualInputRef}
+                        type="file"
+                        accept="image/*,video/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          const isImg =
+                            file.type.startsWith('image/') ||
+                            /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
+                          const isVid =
+                            file.type.startsWith('video/') ||
+                            /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
+                          if (!isImg && !isVid) {
+                            setStudioError('Choose an image (JPG, PNG, WebP) or video (MP4, MOV, WebM) file.');
+                            return;
+                          }
+                          setStudioError('');
+                          bgVisualFileRef.current = file;
+                          setBgVisualUrl(URL.createObjectURL(file));
+                          setBgVisualType(isImg ? 'image' : 'video');
+                          setBgVisualName(file.name);
+                        }}
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-blue-900">
+                          <Music2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          Audio file detected · Add image or video
+                        </span>
+                        {bgVisualUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              bgVisualFileRef.current = null;
+                              setBgVisualUrl('');
+                              setBgVisualType(null);
+                              setBgVisualName('');
+                            }}
+                            className="text-[11px] font-medium text-blue-700 hover:text-red-600 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                      {bgVisualUrl && bgVisualType ? (
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-blue-200">
+                            {bgVisualType === 'image' ? (
+                              <img src={bgVisualUrl} alt={bgVisualName} className="w-full h-full object-cover" />
+                            ) : (
+                              <video src={bgVisualUrl} muted playsInline className="w-full h-full object-cover" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium text-slate-900 truncate">{bgVisualName}</p>
+                            <p className="text-[10px] text-slate-500 capitalize">
+                              {bgVisualType} backdrop ready for reels
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => bgVisualInputRef.current?.click()}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer shrink-0"
+                          >
+                            Change
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => bgVisualInputRef.current?.click()}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-white border border-dashed border-blue-300 hover:bg-blue-50 rounded-lg cursor-pointer transition-colors"
+                        >
+                          <ImagePlus className="w-3.5 h-3.5" />
+                          Upload image or video backdrop
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {savedToDownloadsNotice && (
                     <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800">
                       <span className="truncate">{savedToDownloadsNotice}</span>
@@ -2031,6 +2268,47 @@ export function StudioView({
                       className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md bg-white text-slate-900 placeholder:text-slate-400"
                     />
                     <span className="text-xs text-slate-500 whitespace-nowrap">seconds (custom)</span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
+                      <Clock className="w-3.5 h-3.5 text-slate-400" />
+                      Start time (mm:ss or sec)
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-blue-600 font-semibold">
+                      {formatTimecode(targetStartSec)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      aria-label="Reel start time"
+                      value={targetStartDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setTargetStartDraft(raw);
+                        const parsed = parseTimecodeToSeconds(raw);
+                        if (parsed !== null) {
+                          const maxStart = sourceDuration > 5 ? Math.max(0, Math.floor(sourceDuration - 5)) : 86395;
+                          setTargetStartSec(clampNumber(parsed, 0, maxStart));
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseTimecodeToSeconds(targetStartDraft);
+                        applyTargetStartSec(parsed !== null ? parsed : targetStartSec);
+                      }}
+                      placeholder="00:00 or 45"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md bg-white text-slate-900 placeholder:text-slate-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => applyTargetStartSec(0)}
+                      className="px-2.5 py-1.5 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer shrink-0"
+                    >
+                      00:00
+                    </button>
                   </div>
                 </div>
 
@@ -2432,15 +2710,25 @@ export function StudioView({
               {reels.map((clip) => {
                 const isActive = clip.id === activeReel.id;
                 const isChecked = selectedIds.has(clip.id);
+                const isEditingDur = editingDurationReelId === clip.id;
                 const statusInfo = STATUS_META[clip.status];
                 return (
-                  <button
+                  <div
                     key={clip.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() =>
                       selectMode ? toggleSelectReel(clip.id) : onSelectReel(clip.id)
                     }
-                    className={`w-full text-left flex gap-3 p-2.5 rounded-xl border transition-all duration-150 cursor-pointer group ${
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        if (selectMode) toggleSelectReel(clip.id);
+                        else onSelectReel(clip.id);
+                      }
+                    }}
+                    className={`w-full text-left flex flex-col gap-2 p-2.5 rounded-xl border transition-all duration-150 cursor-pointer group ${
                       selectMode && isChecked
                         ? 'bg-red-50/60 border-red-400'
                         : isActive && !selectMode
@@ -2448,63 +2736,235 @@ export function StudioView({
                           : 'bg-white border-slate-200/90 hover:border-slate-300 hover:shadow-xs'
                     }`}
                   >
-                    {selectMode && (
-                      <div className="flex items-center shrink-0">
-                        <span
-                          className={`w-4 h-4 rounded border flex items-center justify-center ${
-                            isChecked
-                              ? 'bg-red-600 border-red-600 text-white'
-                              : 'bg-white border-slate-300'
+                    <div className="flex gap-3">
+                      {selectMode && (
+                        <div className="flex items-center shrink-0">
+                          <span
+                            className={`w-4 h-4 rounded border flex items-center justify-center ${
+                              isChecked
+                                ? 'bg-red-600 border-red-600 text-white'
+                                : 'bg-white border-slate-300'
+                            }`}
+                          >
+                            {isChecked && <Check className="w-3 h-3" />}
+                          </span>
+                        </div>
+                      )}
+                      <div className="relative w-14 h-[84px] rounded-lg overflow-hidden shrink-0 bg-slate-950">
+                        <img
+                          src={clip.thumbnailUrl}
+                          alt={clip.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
+                        />
+                        <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-white leading-none">
+                          {formatTimecode(clip.durationSec)}
+                        </span>
+                      </div>
+                      <div className="min-w-0 flex-1 flex flex-col justify-between py-0.5">
+                        <p
+                          className={`text-[13.5px] font-semibold line-clamp-2 leading-snug ${
+                            isActive && !selectMode ? 'text-white' : 'text-slate-900'
                           }`}
                         >
-                          {isChecked && <Check className="w-3 h-3" />}
-                        </span>
+                          {clip.title}
+                        </p>
+                        <div
+                          className={`flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs mt-1 ${
+                            isActive && !selectMode ? 'text-slate-300' : 'text-slate-500'
+                          }`}
+                        >
+                          <span className={isActive && !selectMode ? 'text-blue-300 font-medium' : statusInfo.textClass}>
+                            {statusInfo.label.split(' ')[0]}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">{clip.captionStyle.aspectRatio || '9:16'}</span>
+                          {!selectMode && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                title="Edit start time and duration"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isEditingDur) {
+                                    setEditingDurationReelId(null);
+                                  } else {
+                                    setEditingDurationReelId(clip.id);
+                                    setEditingDurationValue(String(Math.round(clip.durationSec || 30)));
+                                    setEditingStartValue(formatTimecode(clip.startSec || 0));
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[11px] font-semibold tabular-nums cursor-pointer transition-colors ${
+                                  isActive
+                                    ? isEditingDur
+                                      ? 'bg-blue-500 text-white'
+                                      : 'bg-white/10 text-blue-200 hover:bg-white/20'
+                                    : isEditingDur
+                                      ? 'bg-blue-600 text-white'
+                                      : 'bg-slate-100 text-slate-700 hover:bg-blue-50 hover:text-blue-700'
+                                }`}
+                              >
+                                <Clock className="w-2.5 h-2.5" />
+                                {clip.startSec > 0
+                                  ? `${formatTimecode(clip.startSec)} · ${Math.round(clip.durationSec)}s`
+                                  : `${Math.round(clip.durationSec)}s`}
+                              </button>
+                            </>
+                          )}
+                          {engagementInsights[clip.id]?.label && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span
+                                className={`truncate ${
+                                  isActive && !selectMode ? 'text-amber-300' : 'text-amber-700'
+                                }`}
+                              >
+                                {engagementInsights[clip.id].label}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Inline start time & duration editor right inside the generated reel card */}
+                    {isEditingDur && !selectMode && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className={`pt-2 border-t space-y-2 ${
+                          isActive ? 'border-white/15' : 'border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className={`text-[11px] font-medium shrink-0 w-9 ${isActive ? 'text-slate-300' : 'text-slate-600'}`}>
+                            Start
+                          </span>
+                          <input
+                            type="text"
+                            aria-label={`Start time for ${clip.title}`}
+                            value={editingStartValue}
+                            onChange={(e) => setEditingStartValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                const parsedStart = parseTimecodeToSeconds(editingStartValue);
+                                handleUpdateReelTiming(
+                                  clip,
+                                  parsedStart !== null ? parsedStart : clip.startSec || 0,
+                                  Number(editingDurationValue) || clip.durationSec
+                                );
+                              } else if (e.key === 'Escape') {
+                                setEditingDurationReelId(null);
+                              }
+                            }}
+                            placeholder="00:00"
+                            className={`flex-1 min-w-0 px-2 py-1 text-xs font-mono tabular-nums rounded-md border ${
+                              isActive
+                                ? 'bg-slate-800 border-white/20 text-white placeholder:text-slate-400'
+                                : 'bg-white border-slate-200 text-slate-900 placeholder:text-slate-400'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setEditingStartValue('00:00')}
+                            className={`px-2 py-1 text-[10px] font-medium rounded-md border cursor-pointer shrink-0 ${
+                              isActive
+                                ? 'bg-white/10 border-white/15 text-slate-200 hover:bg-white/20'
+                                : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            00:00
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-5 gap-1">
+                          {REEL_DURATION_PRESETS.map((preset) => {
+                            const selected = Math.round(clip.durationSec) === preset;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => {
+                                  const parsedStart = parseTimecodeToSeconds(editingStartValue);
+                                  handleUpdateReelTiming(
+                                    clip,
+                                    parsedStart !== null ? parsedStart : clip.startSec || 0,
+                                    preset
+                                  );
+                                }}
+                                className={`py-1 text-[11px] font-semibold rounded-md border cursor-pointer transition-colors ${
+                                  selected
+                                    ? 'bg-blue-600 border-blue-600 text-white'
+                                    : isActive
+                                      ? 'bg-white/10 border-white/15 text-slate-200 hover:bg-white/20'
+                                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                {preset}s
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className={`text-[11px] font-medium shrink-0 w-9 ${isActive ? 'text-slate-300' : 'text-slate-600'}`}>
+                            Length
+                          </span>
+                          <input
+                            type="number"
+                            aria-label={`Custom duration in seconds for ${clip.title}`}
+                            min={5}
+                            max={120}
+                            value={editingDurationValue}
+                            onChange={(e) => setEditingDurationValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                const parsedStart = parseTimecodeToSeconds(editingStartValue);
+                                handleUpdateReelTiming(
+                                  clip,
+                                  parsedStart !== null ? parsedStart : clip.startSec || 0,
+                                  Number(editingDurationValue) || clip.durationSec
+                                );
+                              } else if (e.key === 'Escape') {
+                                setEditingDurationReelId(null);
+                              }
+                            }}
+                            placeholder="5-120"
+                            className={`flex-1 min-w-0 px-2 py-1 text-xs font-mono tabular-nums rounded-md border ${
+                              isActive
+                                ? 'bg-slate-800 border-white/20 text-white placeholder:text-slate-400'
+                                : 'bg-white border-slate-200 text-slate-900 placeholder:text-slate-400'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const parsedStart = parseTimecodeToSeconds(editingStartValue);
+                              handleUpdateReelTiming(
+                                clip,
+                                parsedStart !== null ? parsedStart : clip.startSec || 0,
+                                Number(editingDurationValue) || clip.durationSec
+                              );
+                            }}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer shrink-0"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingDurationReelId(null)}
+                            className={`px-2 py-1 text-[11px] font-medium rounded-md cursor-pointer shrink-0 ${
+                              isActive
+                                ? 'text-slate-300 hover:bg-white/10'
+                                : 'text-slate-500 hover:bg-slate-100'
+                            }`}
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       </div>
                     )}
-                    <div className="relative w-14 h-[84px] rounded-lg overflow-hidden shrink-0 bg-slate-950">
-                      <img
-                        src={clip.thumbnailUrl}
-                        alt={clip.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
-                      />
-                      <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[10px] font-mono tabular-nums text-white leading-none">
-                        {formatTimecode(clip.durationSec)}
-                      </span>
-                    </div>
-                    <div className="min-w-0 flex-1 flex flex-col justify-between py-0.5">
-                      <p
-                        className={`text-[13.5px] font-semibold line-clamp-2 leading-snug ${
-                          isActive && !selectMode ? 'text-white' : 'text-slate-900'
-                        }`}
-                      >
-                        {clip.title}
-                      </p>
-                      <div
-                        className={`flex items-center gap-1.5 text-xs mt-1 ${
-                          isActive && !selectMode ? 'text-slate-300' : 'text-slate-500'
-                        }`}
-                      >
-                        <span className={isActive && !selectMode ? 'text-blue-300 font-medium' : statusInfo.textClass}>
-                          {statusInfo.label.split(' ')[0]}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{clip.captionStyle.aspectRatio || '9:16'}</span>
-                        {engagementInsights[clip.id]?.label && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span
-                              className={`truncate ${
-                                isActive && !selectMode ? 'text-amber-300' : 'text-amber-700'
-                              }`}
-                            >
-                              {engagementInsights[clip.id].label}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -2548,6 +3008,9 @@ export function StudioView({
               onSaveVideo={onSaveVideo}
               onOpenSavedVideos={onOpenSavedVideos}
               onAttachSourceVideo={onAttachSourceVideo}
+              onAttachVisualMedia={onAttachVisualMedia}
+              onRemoveVisualMedia={onRemoveVisualMedia}
+              sfxPrefs={activeSfxPrefs}
             />
 
             {engagementInsights[activeReel.id] && (
@@ -2866,11 +3329,67 @@ export function StudioView({
                     <div className="flex items-center justify-between">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                         <Clock className="w-3.5 h-3.5 text-slate-500" />
-                        Reel time duration
+                        Start time & duration
                       </span>
                       <span className="text-xs font-mono tabular-nums font-semibold text-blue-600">
-                        {formatTimecode(activeReel.durationSec)} ({Math.round(activeReel.durationSec)}s)
+                        {formatTimecode(activeReel.startSec || 0)} – {formatTimecode((activeReel.startSec || 0) + activeReel.durationSec)} ({Math.round(activeReel.durationSec)}s)
                       </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] font-medium text-slate-600">
+                        Starting time (mm:ss or seconds)
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          aria-label="Active reel start time"
+                          value={activeStartDraft}
+                          onChange={(e) => setActiveStartDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              const parsedStart = parseTimecodeToSeconds(activeStartDraft);
+                              handleUpdateActiveReelTiming(
+                                parsedStart !== null ? parsedStart : activeReel.startSec || 0,
+                                Number(activeDurationDraft) || activeReel.durationSec
+                              );
+                            }
+                          }}
+                          placeholder="00:00 or 45"
+                          className="flex-1 min-w-0 px-3 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateActiveReelTiming(
+                              Math.max(0, (activeReel.startSec || 0) - 5),
+                              activeReel.durationSec
+                            )
+                          }
+                          className="px-2 py-1.5 text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer shrink-0"
+                        >
+                          -5s
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateActiveReelTiming(
+                              (activeReel.startSec || 0) + 5,
+                              activeReel.durationSec
+                            )
+                          }
+                          className="px-2 py-1.5 text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer shrink-0"
+                        >
+                          +5s
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateActiveReelTiming(0, activeReel.durationSec)}
+                          className="px-2 py-1.5 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer shrink-0"
+                        >
+                          00:00
+                        </button>
+                      </div>
                     </div>
                     <div className="grid grid-cols-5 gap-1.5">
                       {REEL_DURATION_PRESETS.map((preset) => {
@@ -2879,7 +3398,13 @@ export function StudioView({
                           <button
                             key={preset}
                             type="button"
-                            onClick={() => handleUpdateActiveReelDuration(preset)}
+                            onClick={() => {
+                              const parsedStart = parseTimecodeToSeconds(activeStartDraft);
+                              handleUpdateActiveReelTiming(
+                                parsedStart !== null ? parsedStart : activeReel.startSec || 0,
+                                preset
+                              );
+                            }}
                             className={`py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                               active
                                 ? 'border-blue-600 bg-blue-50 text-blue-700'
@@ -2902,7 +3427,11 @@ export function StudioView({
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
                             e.preventDefault();
-                            handleUpdateActiveReelDuration(Number(activeDurationDraft) || activeReel.durationSec);
+                            const parsedStart = parseTimecodeToSeconds(activeStartDraft);
+                            handleUpdateActiveReelTiming(
+                              parsedStart !== null ? parsedStart : activeReel.startSec || 0,
+                              Number(activeDurationDraft) || activeReel.durationSec
+                            );
                           }
                         }}
                         placeholder="e.g. 25"
@@ -2911,18 +3440,121 @@ export function StudioView({
                       <span className="text-xs text-slate-500 shrink-0">sec</span>
                       <button
                         type="button"
-                        onClick={() =>
-                          handleUpdateActiveReelDuration(Number(activeDurationDraft) || activeReel.durationSec)
-                        }
+                        onClick={() => {
+                          const parsedStart = parseTimecodeToSeconds(activeStartDraft);
+                          handleUpdateActiveReelTiming(
+                            parsedStart !== null ? parsedStart : activeReel.startSec || 0,
+                            Number(activeDurationDraft) || activeReel.durationSec
+                          );
+                        }}
                         className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer transition-colors shrink-0"
                       >
                         Apply
                       </button>
                     </div>
                     <p className="text-[11px] text-slate-500 leading-snug">
-                      Pick a preset or enter a custom length between 5 and 120 seconds. Captions rescale automatically.
+                      {(() => {
+                        const srcDur = getSourceDurationForReel(activeReel);
+                        return srcDur > 0
+                          ? `Source length: ${formatTimecode(srcDur)}. Enter start as mm:ss or seconds, and duration from 5 to 120s.`
+                          : 'Enter start time as mm:ss or seconds, and duration from 5 to 120s. Captions rescale automatically when duration changes.';
+                      })()}
                     </p>
                   </div>
+
+                  {(activeReel.sourceIsAudio || activeReel.visualMediaUrl) && onAttachVisualMedia && (
+                    <div className="space-y-2.5 pt-4 border-t border-slate-100">
+                      <div className="flex items-center justify-between">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                          <ImagePlus className="w-3.5 h-3.5 text-slate-500" />
+                          Audio reel image or video
+                        </span>
+                        {activeReel.visualMediaUrl && onRemoveVisualMedia && (
+                          <button
+                            type="button"
+                            onClick={() => void Promise.resolve(onRemoveVisualMedia(activeReel.id))}
+                            className="text-[11px] font-medium text-slate-500 hover:text-red-600 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        ref={reframeVisualInputRef}
+                        type="file"
+                        accept="image/*,video/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setIsAttachingReframeVisual(true);
+                          setStudioError('');
+                          void Promise.resolve(onAttachVisualMedia(activeReel.id, file))
+                            .then(() => notify('Background media updated'))
+                            .catch((err) => {
+                              setStudioError(
+                                err instanceof Error ? err.message : 'Could not attach image or video.'
+                              );
+                            })
+                            .finally(() => setIsAttachingReframeVisual(false));
+                        }}
+                      />
+                      {activeReel.visualMediaUrl && activeReel.visualMediaType ? (
+                        <div className="flex items-center gap-2.5 p-2 rounded-lg border border-slate-200 bg-slate-50">
+                          <div className="w-12 h-12 rounded-md overflow-hidden bg-slate-900 shrink-0">
+                            {activeReel.visualMediaType === 'image' ? (
+                              <img
+                                src={activeReel.visualMediaUrl}
+                                alt={activeReel.visualMediaName || activeReel.title}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <video
+                                src={activeReel.visualMediaUrl}
+                                muted
+                                playsInline
+                                className="w-full h-full object-cover"
+                              />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium text-slate-900 truncate">
+                              {activeReel.visualMediaName || 'Custom backdrop'}
+                            </p>
+                            <p className="text-[11px] text-slate-500 capitalize">
+                              {activeReel.visualMediaType} paired with your MP3/audio
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isAttachingReframeVisual}
+                            onClick={() => reframeVisualInputRef.current?.click()}
+                            className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer shrink-0 disabled:opacity-50"
+                          >
+                            {isAttachingReframeVisual ? 'Saving...' : 'Replace'}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isAttachingReframeVisual}
+                          onClick={() => reframeVisualInputRef.current?.click()}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg cursor-pointer transition-colors disabled:opacity-50"
+                        >
+                          {isAttachingReframeVisual ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ImagePlus className="w-3.5 h-3.5" />
+                          )}
+                          {isAttachingReframeVisual ? 'Uploading...' : 'Upload image or video'}
+                        </button>
+                      )}
+                      <p className="text-[11px] text-slate-500 leading-snug">
+                        This image or looping muted video plays behind your MP3/audio file in both preview and exported reels.
+                      </p>
+                    </div>
+                  )}
 
                   <div className="space-y-3 pt-4 border-t border-slate-100">
                     <span className="block text-xs font-semibold text-slate-800">Framing mode</span>
@@ -3474,11 +4106,267 @@ export function StudioView({
                 </div>
               )}
 
-              {/* TAB 4: Pro Audio Enhancement + Voice Dubbing */}
+              {/* TAB 4: Pro Audio Enhancement + SFX Library + Voice Dubbing */}
               {rightTab === 'audio' && (
                 <div className="space-y-6">
-                  {/* Pro Audio Mastering */}
+                  {/* Royalty-Free Sound Effects Library synced to caption highlights */}
                   <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                        <Volume2 className="w-3.5 h-3.5 text-slate-500" />
+                        Sound effects library
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={activeSfxPrefs.enabled}
+                        onClick={() => {
+                          const nextEnabled = !activeSfxPrefs.enabled;
+                          updateActiveSfxPrefs({ enabled: nextEnabled });
+                          notify(
+                            nextEnabled
+                              ? 'SFX auto-synced to caption highlights'
+                              : 'Sound effects turned off'
+                          );
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer shrink-0 ${
+                          activeSfxPrefs.enabled
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        {activeSfxPrefs.enabled ? 'Auto-sync: On' : 'Auto-sync: Off'}
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      Royalty-free risers, whooshes, and pops that play live in preview and mix cleanly into exported reels.
+                    </p>
+
+                    <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                      <div className="space-y-1.5">
+                        <span className="block text-[11px] font-medium text-slate-600">
+                          Auto-sync pattern
+                        </span>
+                        <div className="grid grid-cols-3 gap-1 p-0.5 bg-slate-200/70 rounded-lg">
+                          {(
+                            [
+                              { id: 'highlights', label: 'Highlights' },
+                              { id: 'every_caption', label: 'Every line' },
+                              { id: 'hook_only', label: 'Hook only' },
+                            ] as Array<{ id: SfxAutoSyncMode; label: string }>
+                          ).map((mode) => (
+                            <button
+                              key={mode.id}
+                              type="button"
+                              onClick={() =>
+                                updateActiveSfxPrefs({
+                                  enabled: true,
+                                  autoSyncMode: mode.id,
+                                })
+                              }
+                              className={`py-1.5 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                activeSfxPrefs.autoSyncMode === mode.id
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {mode.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-medium text-slate-600">SFX volume</span>
+                          <span className="font-mono tabular-nums text-slate-700 font-semibold">
+                            {Math.round(activeSfxPrefs.volume * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Sound effects volume"
+                          min={10}
+                          max={100}
+                          step={5}
+                          value={Math.round(activeSfxPrefs.volume * 100)}
+                          onChange={(e) =>
+                            updateActiveSfxPrefs({
+                              volume: Math.max(0.1, Math.min(1, Number(e.target.value) / 100)),
+                            })
+                          }
+                          className="w-full accent-blue-600 cursor-pointer"
+                        />
+                      </div>
+                    </div>
+
+                    {(['riser', 'whoosh', 'pop'] as SfxCategory[]).map((category) => {
+                      const catMeta = SFX_CATEGORY_META[category];
+                      const items = SFX_LIBRARY.filter((item) => item.category === category);
+                      const isCatEnabled =
+                        category === 'riser'
+                          ? activeSfxPrefs.riserEnabled
+                          : category === 'whoosh'
+                            ? activeSfxPrefs.whooshEnabled
+                            : activeSfxPrefs.popEnabled;
+                      const selectedId =
+                        category === 'riser'
+                          ? activeSfxPrefs.riserId
+                          : category === 'whoosh'
+                            ? activeSfxPrefs.whooshId
+                            : activeSfxPrefs.popId;
+
+                      return (
+                        <div key={category} className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className={`text-[11px] font-semibold uppercase tracking-wide ${catMeta.accentClass}`}>
+                              {catMeta.label} · Royalty-free
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (category === 'riser') {
+                                  updateActiveSfxPrefs({ riserEnabled: !isCatEnabled });
+                                } else if (category === 'whoosh') {
+                                  updateActiveSfxPrefs({ whooshEnabled: !isCatEnabled });
+                                } else {
+                                  updateActiveSfxPrefs({ popEnabled: !isCatEnabled });
+                                }
+                              }}
+                              className={`text-[11px] font-medium cursor-pointer ${
+                                isCatEnabled
+                                  ? 'text-blue-600 hover:text-blue-700'
+                                  : 'text-slate-400 hover:text-slate-600'
+                              }`}
+                            >
+                              {isCatEnabled ? 'Active' : 'Muted'}
+                            </button>
+                          </div>
+                          <div className="space-y-1.5">
+                            {items.map((sfx) => {
+                              const isSelected = selectedId === sfx.id;
+                              return (
+                                <div
+                                  key={sfx.id}
+                                  className={`flex items-center gap-2 p-2 rounded-lg border transition-all ${
+                                    isSelected && isCatEnabled
+                                      ? 'border-blue-500 bg-blue-50/40'
+                                      : 'border-slate-200 bg-white hover:border-slate-300'
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    title={`Preview ${sfx.name}`}
+                                    aria-label={`Preview ${sfx.name}`}
+                                    onClick={() => playSfxPreview(sfx.id, activeSfxPrefs.volume)}
+                                    className="w-7 h-7 rounded-md bg-slate-900 hover:bg-blue-600 text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                                  >
+                                    <Play className="w-3 h-3 fill-current ml-0.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      playSfxPreview(sfx.id, activeSfxPrefs.volume);
+                                      if (category === 'riser') {
+                                        updateActiveSfxPrefs({
+                                          enabled: true,
+                                          riserEnabled: true,
+                                          riserId: sfx.id,
+                                        });
+                                      } else if (category === 'whoosh') {
+                                        updateActiveSfxPrefs({
+                                          enabled: true,
+                                          whooshEnabled: true,
+                                          whooshId: sfx.id,
+                                        });
+                                      } else {
+                                        updateActiveSfxPrefs({
+                                          enabled: true,
+                                          popEnabled: true,
+                                          popId: sfx.id,
+                                        });
+                                      }
+                                      notify(`${sfx.name} synced to highlights`);
+                                    }}
+                                    className="min-w-0 flex-1 text-left cursor-pointer"
+                                  >
+                                    <span className="flex items-center justify-between gap-2">
+                                      <span className="text-xs font-semibold text-slate-900 truncate">
+                                        {sfx.name}
+                                      </span>
+                                      <span className="text-[10px] font-mono tabular-nums text-slate-500 shrink-0">
+                                        {sfx.durationSec.toFixed(2)}s
+                                      </span>
+                                    </span>
+                                    <span className="block text-[10.5px] text-slate-500 truncate">
+                                      {sfx.description}
+                                    </span>
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {/* Live synced highlight cues list */}
+                    {activeSfxPrefs.enabled && (
+                      <div className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-slate-800">
+                            Synced highlight cues ({activeSfxCues.length})
+                          </span>
+                          <span className="text-[10px] text-slate-500">
+                            Click time to jump
+                          </span>
+                        </div>
+                        {activeSfxCues.length === 0 ? (
+                          <p className="text-[11px] text-slate-500">
+                            Add highlight words in the Captions tab or enable a sound category above.
+                          </p>
+                        ) : (
+                          <div className="max-h-40 overflow-y-auto studio-scroll space-y-1 pr-0.5">
+                            {activeSfxCues.map((cue) => {
+                              const catMeta = SFX_CATEGORY_META[cue.category];
+                              return (
+                                <div
+                                  key={cue.id}
+                                  className="flex items-center gap-2 py-1 px-1.5 rounded-md hover:bg-slate-50 text-[11px]"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => setSeekSec(Math.max(0, cue.triggerSec))}
+                                    className="font-mono tabular-nums text-blue-600 hover:underline shrink-0 cursor-pointer"
+                                  >
+                                    {formatTimecode(cue.triggerSec)}
+                                  </button>
+                                  <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${catMeta.badgeClass}`}>
+                                    {catMeta.shortLabel}
+                                  </span>
+                                  <span className="min-w-0 flex-1 truncate text-slate-700">
+                                    {cue.label}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Play ${cue.label}`}
+                                    onClick={() => playSfxPreview(cue.sfxId, activeSfxPrefs.volume)}
+                                    className="p-1 text-slate-500 hover:text-blue-600 cursor-pointer shrink-0"
+                                  >
+                                    <Play className="w-3 h-3 fill-current" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Pro Audio Mastering */}
+                  <div className="space-y-3 pt-4 border-t border-slate-100">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
                         <AudioLines className="w-3.5 h-3.5 text-slate-500" />

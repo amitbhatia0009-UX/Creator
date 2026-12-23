@@ -90,6 +90,10 @@ export interface LongVideoProject {
   createdAt?: string | number | null;
   updatedAt?: string | number | null;
   localVideoUrl?: string;
+  sourceIsAudio?: boolean;
+  visualMediaUrl?: string;
+  visualMediaType?: 'image' | 'video';
+  visualMediaName?: string;
 }
 
 export interface ReelRecord {
@@ -119,6 +123,10 @@ export interface ReelRecord {
   createdAt?: string | number | null;
   updatedAt?: string | number | null;
   localVideoUrl?: string;
+  sourceIsAudio?: boolean;
+  visualMediaUrl?: string;
+  visualMediaType?: 'image' | 'video';
+  visualMediaName?: string;
   dubbedAudioUrl?: string; // Client-only object/data URL for dubbed voiceover preview
   dubbedLanguage?: string;
 }

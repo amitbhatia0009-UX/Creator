@@ -69,6 +69,9 @@ export function getExportFormatMeta(format: ExportVideoFormat): ExportFormatOpti
 export interface ServerRenderOptions {
   sourceBlob: Blob;
   voiceBlob?: Blob | null;
+  overlayNoDuck?: boolean;
+  backgroundBlob?: Blob | null;
+  backgroundMediaType?: 'image' | 'video';
   width: number;
   height: number;
   startSec: number;
@@ -97,12 +100,26 @@ export interface ServerRenderResult {
 }
 
 const MAX_SOURCE_BYTES = 75 * 1024 * 1024;
-const MAX_VOICE_BYTES = 14 * 1024 * 1024;
+const MAX_VOICE_BYTES = 25 * 1024 * 1024;
+const MAX_BG_BYTES = 60 * 1024 * 1024;
 
 async function buildReelPayload(
   options: ServerRenderOptions,
   fmt: ExportVideoFormat
 ): Promise<Uint8Array<ArrayBuffer>> {
+  const bgBytes =
+    options.backgroundBlob &&
+    options.backgroundBlob.size > 0 &&
+    options.backgroundBlob.size <= MAX_BG_BYTES
+      ? new Uint8Array(await options.backgroundBlob.arrayBuffer())
+      : new Uint8Array(0);
+  const bgMediaType =
+    options.backgroundMediaType === 'image' || options.backgroundMediaType === 'video'
+      ? options.backgroundMediaType
+      : options.backgroundBlob?.type?.startsWith('image/')
+        ? 'image'
+        : 'video';
+
   const metaPayload = {
     width: options.width,
     height: options.height,
@@ -115,6 +132,9 @@ async function buildReelPayload(
     audioPreset: options.audioPreset || 'studio_voice',
     burnCaptions: Boolean(options.burnCaptions),
     format: fmt,
+    overlayNoDuck: Boolean(options.overlayNoDuck),
+    hasBackgroundMedia: bgBytes.byteLength > 0,
+    backgroundMediaType: bgBytes.byteLength > 0 ? bgMediaType : undefined,
     captionStyle: options.captionStyle
       ? {
           fontSize: options.captionStyle.fontSize,
@@ -144,7 +164,9 @@ async function buildReelPayload(
       : new Uint8Array(0);
   const sourceBytes = new Uint8Array(await options.sourceBlob.arrayBuffer());
 
-  const totalSize = 4 + metaBytes.byteLength + 4 + voiceBytes.byteLength + sourceBytes.byteLength;
+  const bgSectionSize = bgBytes.byteLength > 0 ? 4 + bgBytes.byteLength : 0;
+  const totalSize =
+    4 + metaBytes.byteLength + 4 + voiceBytes.byteLength + 4 + sourceBytes.byteLength + bgSectionSize;
   const payload = new Uint8Array(totalSize);
   const view = new DataView(payload.buffer);
 
@@ -156,7 +178,29 @@ async function buildReelPayload(
   if (voiceBytes.byteLength > 0) {
     payload.set(voiceBytes, voiceLenOffset + 4);
   }
-  payload.set(sourceBytes, voiceLenOffset + 4 + voiceBytes.byteLength);
+
+  const sourceLenOffset = voiceLenOffset + 4 + voiceBytes.byteLength;
+  if (bgBytes.byteLength > 0) {
+    view.setUint32(sourceLenOffset, sourceBytes.byteLength, false);
+    payload.set(sourceBytes, sourceLenOffset + 4);
+    const bgLenOffset = sourceLenOffset + 4 + sourceBytes.byteLength;
+    view.setUint32(bgLenOffset, bgBytes.byteLength, false);
+    payload.set(bgBytes, bgLenOffset + 4);
+  } else {
+    // Backwards-compatible layout (no extra sourceLen header when no background media is sent)
+    const compact = new Uint8Array(
+      4 + metaBytes.byteLength + 4 + voiceBytes.byteLength + sourceBytes.byteLength
+    );
+    const cView = new DataView(compact.buffer);
+    cView.setUint32(0, metaBytes.byteLength, false);
+    compact.set(metaBytes, 4);
+    cView.setUint32(voiceLenOffset, voiceBytes.byteLength, false);
+    if (voiceBytes.byteLength > 0) {
+      compact.set(voiceBytes, voiceLenOffset + 4);
+    }
+    compact.set(sourceBytes, voiceLenOffset + 4 + voiceBytes.byteLength);
+    return compact;
+  }
   return payload;
 }
 
@@ -262,6 +306,7 @@ export async function stageReelViaServer(
 export interface ServerCardRenderOptions {
   thumbnailUrl?: string;
   voiceBlob?: Blob | null;
+  overlayNoDuck?: boolean;
   width: number;
   height: number;
   durationSec: number;
@@ -292,6 +337,7 @@ async function buildCardPayload(
     videoScale: Math.max(50, Math.min(300, options.videoScale ?? 100)),
     fitMode: options.fitMode || 'contain_blur',
     burnCaptions: Boolean(options.burnCaptions),
+    overlayNoDuck: Boolean(options.overlayNoDuck),
     format: fmt,
     captionStyle: options.captionStyle
       ? {

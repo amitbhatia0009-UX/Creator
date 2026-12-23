@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookmarkCheck, Captions, CaptionsOff, Download, Loader2, Mic, MicOff, Move, Pause, Play, Save, Volume1, Volume2, VolumeX } from 'lucide-react';
+import { BookmarkCheck, Captions, CaptionsOff, Download, ImagePlus, Loader2, Mic, MicOff, Move, Music2, Pause, Play, Save, Trash2, Volume1, Volume2, VolumeX } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
   AUDIO_PRESET_OPTIONS,
@@ -10,6 +10,13 @@ import {
 import { formatTimecode } from '../lib/validation';
 import { getExistingAudioChain, getOrCreateAudioChain } from '../lib/audioMaster';
 import { isReelCaptionsVisible, setReelCaptionsVisible } from '../lib/captionPrefs';
+import {
+  buildAutoSfxCues,
+  buildOverlayAudioWav,
+  playSfxPreview,
+  readReelSfxPrefs,
+  type ReelSfxPrefs,
+} from '../lib/audioSfx';
 import { getVideoExtension, type SavedVideoRecord } from '../lib/savedVideosStore';
 import {
   getExportFormatMeta,
@@ -95,6 +102,9 @@ interface ReelCanvasPreviewProps {
   onSaveVideo?: (record: SavedVideoRecord, blob: Blob) => Promise<void> | void;
   onOpenSavedVideos?: () => void;
   onAttachSourceVideo?: (reelId: string, file: File) => Promise<void> | void;
+  onAttachVisualMedia?: (reelId: string, file: File) => Promise<void> | void;
+  onRemoveVisualMedia?: (reelId: string) => Promise<void> | void;
+  sfxPrefs?: ReelSfxPrefs;
 }
 
 export function ReelCanvasPreview({
@@ -113,6 +123,9 @@ export function ReelCanvasPreview({
   onSaveVideo,
   onOpenSavedVideos,
   onAttachSourceVideo,
+  onAttachVisualMedia,
+  onRemoveVisualMedia,
+  sfxPrefs,
 }: ReelCanvasPreviewProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -122,8 +135,10 @@ export function ReelCanvasPreview({
   const [isExporting, setIsExporting] = useState(false);
   const [isSavingVideo, setIsSavingVideo] = useState(false);
   const [isAttachingVideo, setIsAttachingVideo] = useState(false);
+  const [isAttachingVisual, setIsAttachingVisual] = useState(false);
   const [justSavedVideo, setJustSavedVideo] = useState(false);
   const attachVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const attachVisualInputRef = useRef<HTMLInputElement | null>(null);
   const [exportStatus, setExportStatus] = useState('');
   const [exportError, setExportError] = useState('');
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
@@ -132,9 +147,22 @@ export function ReelCanvasPreview({
   const [isLoadingVoice, setIsLoadingVoice] = useState(false);
   const [voiceError, setVoiceError] = useState('');
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const duration = Math.max(5, reel.durationSec || 30);
+  const isAudioSource = Boolean(reel.sourceIsAudio && reel.localVideoUrl);
+  const hasCustomVisual = Boolean(reel.visualMediaUrl && reel.visualMediaType);
+  const effectiveSfxPrefs = useMemo(
+    () => sfxPrefs ?? readReelSfxPrefs(reel.id),
+    [sfxPrefs, reel.id]
+  );
+  const sfxCues = useMemo(
+    () => buildAutoSfxCues(reel.captions, duration, effectiveSfxPrefs),
+    [reel.captions, duration, effectiveSfxPrefs]
+  );
+  const firedSfxIdsRef = useRef<Set<string>>(new Set());
+  const lastSfxTimeRef = useRef<number>(0);
 
   const youtubeVideoId = useMemo(
     () => (!reel.localVideoUrl ? extractYouTubeIdFromThumbnail(reel.thumbnailUrl) : null),
@@ -255,11 +283,15 @@ export function ReelCanvasPreview({
     if (videoRef.current && reel.localVideoUrl) {
       videoRef.current.currentTime = reel.startSec || 0;
     }
+    if (bgVideoRef.current) {
+      bgVideoRef.current.pause();
+      bgVideoRef.current.currentTime = 0;
+    }
     if (dubAudioRef.current) {
       dubAudioRef.current.pause();
       dubAudioRef.current.currentTime = 0;
     }
-  }, [reel.id, reel.thumbnailUrl, reel.localVideoUrl, reel.startSec, reel.dubbedAudioUrl, cacheKey, hasSourceAudio]);
+  }, [reel.id, reel.thumbnailUrl, reel.localVideoUrl, reel.visualMediaUrl, reel.startSec, reel.dubbedAudioUrl, cacheKey, hasSourceAudio]);
 
   useEffect(() => {
     setDragFocal(null);
@@ -341,10 +373,40 @@ export function ReelCanvasPreview({
     }
   }, [audioPreset]);
 
+  // Reset triggered SFX cue markers when switching reels, pausing, or scrubbing
+  useEffect(() => {
+    if (!isPlaying) {
+      firedSfxIdsRef.current.clear();
+      lastSfxTimeRef.current = currentTime;
+    }
+  }, [isPlaying, reel.id]);
+
+  // Live preview playback: fire synced riser, whoosh, and pop SFX right on caption highlights
+  useEffect(() => {
+    if (!isPlaying || isMuted || !effectiveSfxPrefs.enabled || sfxCues.length === 0) {
+      lastSfxTimeRef.current = currentTime;
+      return;
+    }
+    if (currentTime < lastSfxTimeRef.current - 0.5) {
+      firedSfxIdsRef.current.clear();
+    }
+    const effectiveVol = Math.max(0.05, Math.min(1, effectiveSfxPrefs.volume * volume));
+    for (const cue of sfxCues) {
+      if (firedSfxIdsRef.current.has(cue.id)) continue;
+      if (currentTime >= cue.triggerSec && currentTime <= cue.triggerSec + 0.4) {
+        firedSfxIdsRef.current.add(cue.id);
+        playSfxPreview(cue.sfxId, effectiveVol);
+      }
+    }
+    lastSfxTimeRef.current = currentTime;
+  }, [isPlaying, isMuted, currentTime, sfxCues, effectiveSfxPrefs.enabled, effectiveSfxPrefs.volume, volume]);
+
   useEffect(() => {
     if (externalSeekSec === null || externalSeekSec === undefined) return;
     const clamped = Math.max(0, Math.min(duration, externalSeekSec));
     setCurrentTime(clamped);
+    firedSfxIdsRef.current.clear();
+    lastSfxTimeRef.current = clamped;
     if (videoRef.current && reel.localVideoUrl) {
       videoRef.current.currentTime = (reel.startSec || 0) + clamped;
     }
@@ -501,6 +563,7 @@ export function ReelCanvasPreview({
     if (hasUploadedVideo && videoRef.current) {
       if (isPlaying) {
         videoRef.current.pause();
+        bgVideoRef.current?.pause();
         dubAudioRef.current?.pause();
         setIsPlaying(false);
       } else {
@@ -540,6 +603,12 @@ export function ReelCanvasPreview({
 
         try {
           await videoRef.current.play();
+          if (bgVideoRef.current && reel.visualMediaUrl && reel.visualMediaType === 'video') {
+            bgVideoRef.current.currentTime = 0;
+            void bgVideoRef.current.play().catch(() => {
+              // ignore muted background video autoplay restriction
+            });
+          }
           setIsPlaying(true);
         } catch (err) {
           console.warn('Video play blocked:', err);
@@ -612,6 +681,7 @@ export function ReelCanvasPreview({
     const rel = videoRef.current.currentTime - (reel.startSec || 0);
     if (rel >= duration) {
       videoRef.current.currentTime = reel.startSec || 0;
+      if (bgVideoRef.current) bgVideoRef.current.currentTime = 0;
       if (dubAudioRef.current) dubAudioRef.current.currentTime = 0;
       setCurrentTime(0);
     } else if (rel >= 0) {
@@ -689,9 +759,32 @@ export function ReelCanvasPreview({
         }
 
         if (sourceBlob.size > 0 && sourceBlob.size <= 75 * 1024 * 1024) {
+          const overlayAudioBlob = await buildOverlayAudioWav({
+            voiceBlob,
+            cues: sfxCues,
+            durationSec: duration,
+            sfxVolume: effectiveSfxPrefs.volume,
+          });
+          const overlayNoDuck = !voiceBlob && sfxCues.length > 0;
+          let backgroundBlob: Blob | null = null;
+          let backgroundMediaType: 'image' | 'video' | undefined;
+          if (reel.visualMediaUrl && reel.visualMediaType) {
+            try {
+              const bgRes = await fetch(reel.visualMediaUrl);
+              if (bgRes.ok) {
+                backgroundBlob = await bgRes.blob();
+                backgroundMediaType = reel.visualMediaType;
+              }
+            } catch {
+              backgroundBlob = null;
+            }
+          }
           const serverOut = await renderReelViaServer({
             sourceBlob,
-            voiceBlob,
+            voiceBlob: overlayAudioBlob,
+            overlayNoDuck,
+            backgroundBlob,
+            backgroundMediaType,
             width,
             height,
             startSec: reel.startSec || 0,
@@ -739,9 +832,17 @@ export function ReelCanvasPreview({
           voiceBlob = null;
         }
       }
+      const overlayAudioBlob = await buildOverlayAudioWav({
+        voiceBlob,
+        cues: sfxCues,
+        durationSec: duration,
+        sfxVolume: effectiveSfxPrefs.volume,
+      });
+      const overlayNoDuck = !voiceBlob && sfxCues.length > 0;
       const cardOut = await renderCardViaServer({
         thumbnailUrl: reel.thumbnailUrl,
-        voiceBlob,
+        voiceBlob: overlayAudioBlob,
+        overlayNoDuck,
         width,
         height,
         durationSec: duration,
@@ -1308,6 +1409,14 @@ export function ReelCanvasPreview({
         }
       }
 
+      const overlayAudioBlob = await buildOverlayAudioWav({
+        voiceBlob,
+        cues: sfxCues,
+        durationSec: duration,
+        sfxVolume: effectiveSfxPrefs.volume,
+      });
+      const overlayNoDuck = !voiceBlob && sfxCues.length > 0;
+
       // Direct staged path for YouTube/sample reels (zero browser re-upload, smooth zoompan motion + audio)
       if (!reel.localVideoUrl) {
         setExportStatus(
@@ -1316,7 +1425,8 @@ export function ReelCanvasPreview({
         const staged = await stageCardRenderViaServer(
           {
             thumbnailUrl: reel.thumbnailUrl,
-            voiceBlob,
+            voiceBlob: overlayAudioBlob,
+            overlayNoDuck,
             width: targetDims.width,
             height: targetDims.height,
             durationSec: duration,
@@ -1363,13 +1473,29 @@ export function ReelCanvasPreview({
       if (sourceRes.ok) {
         const sourceBlob = await sourceRes.blob();
         if (sourceBlob.size > 0 && sourceBlob.size <= 75 * 1024 * 1024) {
+          let backgroundBlob: Blob | null = null;
+          let backgroundMediaType: 'image' | 'video' | undefined;
+          if (reel.visualMediaUrl && reel.visualMediaType) {
+            try {
+              const bgRes = await fetch(reel.visualMediaUrl);
+              if (bgRes.ok) {
+                backgroundBlob = await bgRes.blob();
+                backgroundMediaType = reel.visualMediaType;
+              }
+            } catch {
+              backgroundBlob = null;
+            }
+          }
           setExportStatus(
             `Rendering ${fmtMeta.label} (${targetDims.width}×${targetDims.height}) · ${formatTimecode(duration)}...`
           );
           const staged = await stageReelViaServer(
             {
               sourceBlob,
-              voiceBlob,
+              voiceBlob: overlayAudioBlob,
+              overlayNoDuck,
+              backgroundBlob,
+              backgroundMediaType,
               width: targetDims.width,
               height: targetDims.height,
               startSec: reel.startSec || 0,
@@ -1727,18 +1853,39 @@ export function ReelCanvasPreview({
         style={{ aspectRatio: aspectMeta.cssRatio }}
       >
         {/* Optional blurred fill backdrop for fitMode === 'contain_blur' */}
-        {fitMode === 'contain_blur' && !imgFailed && (
-          <img
-            src={reel.thumbnailUrl}
-            alt=""
-            aria-hidden="true"
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-60 pointer-events-none"
+        {fitMode === 'contain_blur' && (
+          hasCustomVisual && reel.visualMediaType === 'image' && reel.visualMediaUrl ? (
+            <img
+              src={reel.visualMediaUrl}
+              alt=""
+              aria-hidden="true"
+              className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-60 pointer-events-none"
+            />
+          ) : !imgFailed && reel.thumbnailUrl ? (
+            <img
+              src={reel.thumbnailUrl}
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-60 pointer-events-none"
+            />
+          ) : null
+        )}
+
+        {/* Hidden audio/media playback element when source is an MP3/audio file */}
+        {isAudioSource && reel.localVideoUrl && (
+          <video
+            ref={videoRef}
+            src={reel.localVideoUrl}
+            muted={isMuted}
+            playsInline
+            onTimeUpdate={handleVideoTimeUpdate}
+            className="hidden"
           />
         )}
 
         {/* Media Layer */}
-        {reel.localVideoUrl ? (
+        {reel.localVideoUrl && !isAudioSource ? (
           <video
             ref={videoRef}
             src={reel.localVideoUrl}
@@ -1752,6 +1899,47 @@ export function ReelCanvasPreview({
             }}
             className={`relative w-full h-full ${fitMode === 'contain_blur' ? 'object-contain' : 'object-cover'}`}
           />
+        ) : isAudioSource ? (
+          hasCustomVisual && reel.visualMediaType === 'video' && reel.visualMediaUrl ? (
+            <video
+              ref={bgVideoRef}
+              src={reel.visualMediaUrl}
+              muted
+              loop
+              playsInline
+              style={{
+                objectPosition,
+                transform: scaleFactor !== 1 ? `scale(${scaleFactor})` : undefined,
+                transformOrigin: `${effectiveFocalX}% ${effectiveFocalY}%`,
+              }}
+              className={`relative w-full h-full ${fitMode === 'contain_blur' ? 'object-contain' : 'object-cover'}`}
+            />
+          ) : hasCustomVisual && reel.visualMediaType === 'image' && reel.visualMediaUrl ? (
+            <img
+              src={reel.visualMediaUrl}
+              alt={reel.title}
+              style={{
+                objectPosition,
+                transform: scaleFactor !== 1 ? `scale(${scaleFactor})` : undefined,
+                transformOrigin: `${effectiveFocalX}% ${effectiveFocalY}%`,
+              }}
+              className={`relative w-full h-full ${
+                fitMode === 'contain_blur' ? 'object-contain' : 'object-cover reel-ken-burns'
+              } ${isPlaying ? '' : 'reel-ken-burns-paused'}`}
+            />
+          ) : (
+            <div className="absolute inset-0 bg-gradient-to-br from-slate-800 via-slate-900 to-slate-950 flex flex-col items-center justify-center gap-3 p-6 text-center">
+              <div className="w-12 h-12 rounded-2xl bg-blue-500/15 ring-1 ring-blue-400/30 flex items-center justify-center text-blue-300">
+                <Music2 className="w-6 h-6" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-white line-clamp-2">{reel.title}</p>
+                <p className="text-[11px] text-slate-400">
+                  Audio track ready · Add an image or video backdrop
+                </p>
+              </div>
+            </div>
+          )
         ) : hasYouTubeVideo && !compact ? (
           <div className="relative w-full h-full overflow-hidden bg-black">
             <iframe
@@ -2214,6 +2402,68 @@ export function ReelCanvasPreview({
                   {isExporting ? 'Exporting...' : `Download ${aspectMeta.id}`}
                 </button>
               </div>
+              {(isAudioSource || hasCustomVisual) && onAttachVisualMedia && (
+                <div className="space-y-1.5 pt-0.5">
+                  <input
+                    ref={attachVisualInputRef}
+                    type="file"
+                    accept="image/*,video/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setIsAttachingVisual(true);
+                      setExportError('');
+                      void Promise.resolve(onAttachVisualMedia(reel.id, file))
+                        .catch((err) => {
+                          setExportError(err instanceof Error ? err.message : 'Could not attach image or video.');
+                        })
+                        .finally(() => setIsAttachingVisual(false));
+                    }}
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isAttachingVisual || isExporting || isSavingVideo}
+                      onClick={() => attachVisualInputRef.current?.click()}
+                      className={`flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                        isDark
+                          ? 'bg-blue-500/15 text-blue-200 ring-1 ring-blue-400/30 hover:bg-blue-500/25'
+                          : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
+                      }`}
+                    >
+                      {isAttachingVisual ? (
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      ) : (
+                        <ImagePlus className="w-3 h-3 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {isAttachingVisual
+                          ? 'Uploading...'
+                          : hasCustomVisual
+                            ? `Replace ${reel.visualMediaType === 'video' ? 'video' : 'image'}${reel.visualMediaName ? ` (${reel.visualMediaName})` : ''}`
+                            : 'Add image or video for audio reel'}
+                      </span>
+                    </button>
+                    {hasCustomVisual && onRemoveVisualMedia && (
+                      <button
+                        type="button"
+                        disabled={isAttachingVisual || isExporting || isSavingVideo}
+                        title="Remove background image or video"
+                        onClick={() => void Promise.resolve(onRemoveVisualMedia(reel.id))}
+                        className={`p-1.5 rounded-lg transition-colors cursor-pointer shrink-0 disabled:opacity-50 ${
+                          isDark
+                            ? 'bg-white/10 text-slate-300 hover:bg-red-500/20 hover:text-red-200'
+                            : 'bg-slate-100 text-slate-600 hover:bg-red-50 hover:text-red-600'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
               {hasYouTubeVideo && (
                 <div className="space-y-2 pt-0.5">
                   <p className={`text-[10px] leading-snug ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
