@@ -223,7 +223,7 @@ Feel free to fork the repository, create a feature branch, and submit a pull req
 
 Features still in progress:
 1. link social media platforms with application.
-
+2. When use "youtube url" to create a reel, export is not working. video and sound is not coming properly.
 ---
 
 ## 📄 License
