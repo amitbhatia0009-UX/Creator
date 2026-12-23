@@ -8,6 +8,7 @@ import {
   Captions,
   CaptionsOff,
   Check,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -119,6 +120,8 @@ const VARIATION_ANGLES = [
   { label: 'Fast listicle', prompt: 'Turn key points into punchy rapid-fire takeaway captions for quick shares' },
 ];
 
+const REEL_DURATION_PRESETS = [15, 30, 45, 60, 90] as const;
+
 const QUICK_AI_PROMPTS = [
   'Remove filler words and tighten punchiness',
   'Switch to bold bounce captions for Reels',
@@ -189,6 +192,9 @@ export function StudioView({
   const [sourceDuration, setSourceDuration] = useState(600);
   const [sourceThumbnailUrl, setSourceThumbnailUrl] = useState('');
   const [targetReelCount, setTargetReelCount] = useState(5);
+  const [targetReelDurationSec, setTargetReelDurationSec] = useState(30);
+  const [customDurationDraft, setCustomDurationDraft] = useState('30');
+  const [activeDurationDraft, setActiveDurationDraft] = useState('');
   const [autoAnalyzeOnUpload, setAutoAnalyzeOnUpload] = useState(true);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState('');
@@ -292,6 +298,7 @@ export function StudioView({
     setSocialCopyError('');
     setReelReview(null);
     setReviewError('');
+    setActiveDurationDraft(activeReel ? String(Math.round(activeReel.durationSec || 30)) : '');
   }, [activeReel?.id]);
 
   // Load a video selected from the "Downloaded videos" page straight into Studio's importer
@@ -571,6 +578,7 @@ export function StudioView({
     const effectiveVideoUrl = overrides?.videoUrl ?? uploadedVideoUrl;
     const effectiveThumb = (overrides?.thumbnailUrl ?? sourceThumbnailUrl).trim();
     const safeCount = clampNumber(Math.round(targetReelCount || 4), 1, 20);
+    const safeTargetDur = clampNumber(Math.round(targetReelDurationSec || 30), 5, 120);
 
     if (effectiveTranscript.length < 15) {
       setStudioError('Upload a video with speech or paste a transcript (at least 15 characters) first.');
@@ -580,8 +588,8 @@ export function StudioView({
     setIsGenerating(true);
     setStudioNotice(
       overrides?.autoTriggered
-        ? `AI editor is analyzing the best moments to create ${safeCount} high-retention reels...`
-        : `Analyzing transcript for the top ${safeCount} viral moments...`
+        ? `AI editor is analyzing the best moments to create ${safeCount} high-retention reels (~${safeTargetDur}s each)...`
+        : `Analyzing transcript for the top ${safeCount} viral moments (~${safeTargetDur}s each)...`
     );
     try {
       const res = await fetch('/api/ai/generate-reels', {
@@ -592,6 +600,7 @@ export function StudioView({
           transcript: effectiveTranscript,
           durationSec: effectiveDuration,
           targetCount: safeCount,
+          targetDurationSec: safeTargetDur,
           monthKey: activeMonthKey,
         }),
       });
@@ -644,9 +653,13 @@ export function StudioView({
 
       const generatedReels: ReelRecord[] = data.reels.map((item, idx) => {
         const reelId = `reel_${baseTs}_${idx}`;
-        const start = Math.max(0, Math.round(item.startSec || idx * 45));
-        const end = Math.max(start + 20, Math.min(effectiveDuration, Math.round(item.endSec || start + 35)));
-        const dur = Math.max(10, end - start);
+        const rawStart = Math.max(0, Math.round(item.startSec || idx * safeTargetDur));
+        const maxStart = Math.max(0, effectiveDuration - 5);
+        const start = Math.min(rawStart, maxStart);
+        const desiredEnd = start + safeTargetDur;
+        const end = Math.max(start + 5, Math.min(Math.max(effectiveDuration, safeTargetDur), Math.round(item.endSec || desiredEnd)));
+        const cappedEnd = Math.min(start + 120, Math.max(start + 5, end));
+        const dur = Math.max(5, Math.min(120, cappedEnd - start));
         const day = String(clampNumber(Number(item.suggestedDay || 2 + ((idx * 3) % Math.max(1, maxDay - 2))), 1, maxDay)).padStart(2, '0');
         const validPlatforms = (item.recommendedPlatforms || ['instagram'])
           .filter((p): p is SocialPlatform =>
@@ -654,12 +667,21 @@ export function StudioView({
           )
           .slice(0, 4);
 
-        const cleanedCaptions = (item.captions || []).slice(0, 40).map((seg, cIdx) => ({
-          startSec: Number(clampNumber(Number(seg.startSec ?? cIdx * 4), 0, dur - 0.5).toFixed(1)),
-          endSec: Number(clampNumber(Number(seg.endSec ?? (cIdx + 1) * 4), 0.5, dur).toFixed(1)),
-          text: String(seg.text || '...').slice(0, 220),
-          emphasisWord: String(seg.emphasisWord || '').slice(0, 40),
-        }));
+        const rawCaps = (item.captions || []).slice(0, 40);
+        const rawMaxEnd = rawCaps.reduce((mx, seg) => Math.max(mx, Number(seg.endSec || 0)), 0);
+        const capScale = rawMaxEnd > 0.5 && rawMaxEnd > dur ? dur / rawMaxEnd : 1;
+        const cleanedCaptions = rawCaps.map((seg, cIdx) => {
+          const scaledStart = Number(seg.startSec ?? cIdx * 4) * capScale;
+          const scaledEnd = Number(seg.endSec ?? (cIdx + 1) * 4) * capScale;
+          const s = Number(clampNumber(scaledStart, 0, Math.max(0, dur - 0.5)).toFixed(1));
+          const e = Number(clampNumber(Math.max(s + 0.5, scaledEnd), 0.5, dur).toFixed(1));
+          return {
+            startSec: s,
+            endSec: e,
+            text: String(seg.text || '...').slice(0, 220),
+            emphasisWord: String(seg.emphasisWord || '').slice(0, 40),
+          };
+        });
 
         if (item.engagementReason) {
           newInsights[reelId] = {
@@ -1009,7 +1031,7 @@ export function StudioView({
       const effectiveTitle = (sourceTitle.trim() || youtubeMeta.title || `YouTube Video (${youtubeMeta.videoId})`).slice(0, 140);
       const effectiveTranscript = sourceTranscript.trim();
       const totalDuration = clampNumber(Math.round(sourceDuration || youtubeMeta.durationSec || 30), 5, 14400);
-      const reelDuration = clampNumber(totalDuration, 5, 60);
+      const reelDuration = clampNumber(Math.round(targetReelDurationSec || totalDuration || 30), 5, 120);
       const effectiveThumb =
         sourceThumbnailUrl ||
         youtubeMeta.thumbnailUrl ||
@@ -1469,6 +1491,32 @@ export function StudioView({
         { startSec: Number(startSec.toFixed(1)), endSec: Number(endSec.toFixed(1)), text: 'New caption line', emphasisWord: '' },
       ],
     });
+  };
+
+  const applyTargetReelDuration = (seconds: number) => {
+    const clamped = clampNumber(Math.round(seconds), 5, 120);
+    setTargetReelDurationSec(clamped);
+    setCustomDurationDraft(String(clamped));
+  };
+
+  const handleUpdateActiveReelDuration = (seconds: number) => {
+    if (!activeReel) return;
+    const nextDur = clampNumber(Math.round(seconds), 5, 120);
+    const prevDur = Math.max(1, activeReel.durationSec || nextDur);
+    const ratio = nextDur / prevDur;
+    const nextCaptions = activeReel.captions.map((seg) => {
+      const s = Number(clampNumber(seg.startSec * ratio, 0, Math.max(0, nextDur - 0.5)).toFixed(1));
+      const e = Number(clampNumber(Math.max(s + 0.5, seg.endSec * ratio), 0.5, nextDur).toFixed(1));
+      return { ...seg, startSec: s, endSec: e };
+    });
+    setActiveDurationDraft(String(nextDur));
+    void onUpdateReel({
+      ...activeReel,
+      endSec: (activeReel.startSec || 0) + nextDur,
+      durationSec: nextDur,
+      captions: nextCaptions,
+    });
+    notify(`Reel duration set to ${nextDur}s`);
   };
 
   const handleRemoveCaptionLine = (idx: number) => {
@@ -1934,6 +1982,55 @@ export function StudioView({
                       onChange={(e) => setTargetReelCount(clampNumber(Math.round(Number(e.target.value) || 1), 1, 20))}
                       className="w-16 px-2 py-1.5 text-xs font-mono tabular-nums text-center border border-slate-200 rounded-md bg-white text-slate-900"
                     />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
+                      <Clock className="w-3.5 h-3.5 text-slate-400" />
+                      Reel duration (5–120s)
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-blue-600 font-semibold">
+                      {targetReelDurationSec}s
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {REEL_DURATION_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => applyTargetReelDuration(preset)}
+                        className={`flex-1 py-1.5 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer ${
+                          targetReelDurationSec === preset
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                        }`}
+                      >
+                        {preset}s
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <input
+                      type="number"
+                      aria-label="Custom reel duration in seconds"
+                      min={5}
+                      max={120}
+                      value={customDurationDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCustomDurationDraft(raw);
+                        const parsed = Number(raw);
+                        if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 120) {
+                          setTargetReelDurationSec(Math.round(parsed));
+                        }
+                      }}
+                      onBlur={() => applyTargetReelDuration(Number(customDurationDraft) || targetReelDurationSec)}
+                      placeholder="Custom sec"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md bg-white text-slate-900 placeholder:text-slate-400"
+                    />
+                    <span className="text-xs text-slate-500 whitespace-nowrap">seconds (custom)</span>
                   </div>
                 </div>
 
@@ -2763,6 +2860,68 @@ export function StudioView({
                         );
                       })}
                     </div>
+                  </div>
+
+                  <div className="space-y-2.5 pt-4 border-t border-slate-100">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                        <Clock className="w-3.5 h-3.5 text-slate-500" />
+                        Reel time duration
+                      </span>
+                      <span className="text-xs font-mono tabular-nums font-semibold text-blue-600">
+                        {formatTimecode(activeReel.durationSec)} ({Math.round(activeReel.durationSec)}s)
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {REEL_DURATION_PRESETS.map((preset) => {
+                        const active = Math.round(activeReel.durationSec) === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => handleUpdateActiveReelDuration(preset)}
+                            className={`py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                              active
+                                ? 'border-blue-600 bg-blue-50 text-blue-700'
+                                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                            }`}
+                          >
+                            {preset}s
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        aria-label="Custom active reel duration in seconds"
+                        min={5}
+                        max={120}
+                        value={activeDurationDraft}
+                        onChange={(e) => setActiveDurationDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleUpdateActiveReelDuration(Number(activeDurationDraft) || activeReel.durationSec);
+                          }
+                        }}
+                        placeholder="e.g. 25"
+                        className="flex-1 min-w-0 px-3 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
+                      />
+                      <span className="text-xs text-slate-500 shrink-0">sec</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateActiveReelDuration(Number(activeDurationDraft) || activeReel.durationSec)
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer transition-colors shrink-0"
+                      >
+                        Apply
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      Pick a preset or enter a custom length between 5 and 120 seconds. Captions rescale automatically.
+                    </p>
                   </div>
 
                   <div className="space-y-3 pt-4 border-t border-slate-100">

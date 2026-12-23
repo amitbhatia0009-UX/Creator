@@ -641,11 +641,12 @@ app.post('/api/ai/transcribe', async (req, res) => {
 // Generate short-form reels + timed automatic captions from long video transcript/topic
 app.post('/api/ai/generate-reels', async (req, res) => {
   try {
-    const { title, transcript, durationSec, targetCount, monthKey } = req.body as {
+    const { title, transcript, durationSec, targetCount, targetDurationSec, monthKey } = req.body as {
       title?: string;
       transcript?: string;
       durationSec?: number;
       targetCount?: number;
+      targetDurationSec?: number;
       monthKey?: string;
     };
 
@@ -657,22 +658,36 @@ app.post('/api/ai/generate-reels', async (req, res) => {
     }
 
     const safeTitle = (typeof title === 'string' && title.trim() ? title.trim() : 'Untitled Long Video').slice(0, 140);
-    const safeDuration = typeof durationSec === 'number' && durationSec >= 30 ? Math.min(durationSec, 14400) : 600;
+    const safeDuration = typeof durationSec === 'number' && durationSec >= 5 ? Math.min(durationSec, 14400) : 600;
     const count = typeof targetCount === 'number' ? Math.max(1, Math.min(20, Math.round(targetCount))) : 4;
+    const requestedDur =
+      typeof targetDurationSec === 'number' && Number.isFinite(targetDurationSec)
+        ? Math.max(5, Math.min(120, Math.round(targetDurationSec)))
+        : 30;
+    const effectiveTargetDur = Math.min(requestedDur, Math.max(5, Math.round(safeDuration)));
+    const minReelDur = Math.max(5, Math.min(effectiveTargetDur, Math.round(effectiveTargetDur * 0.85)));
+    const maxReelDur = Math.min(120, Math.min(Math.max(effectiveTargetDur, Math.round(safeDuration)), Math.round(effectiveTargetDur * 1.15) || effectiveTargetDur));
     const activeMonth = typeof monthKey === 'string' && /^\d{4}-\d{2}$/.test(monthKey)
       ? monthKey
       : new Date().toISOString().slice(0, 7);
-    const captionLineTarget = count > 8 ? '4 to 6' : count > 5 ? '5 to 7' : '6 to 8';
+    const captionLineTarget =
+      effectiveTargetDur <= 18
+        ? '3 to 5'
+        : effectiveTargetDur <= 35
+          ? '5 to 7'
+          : effectiveTargetDur <= 65
+            ? '7 to 10'
+            : '10 to 14';
 
     const systemInstruction = `You are a senior short-form viral video editor and retention strategist (OpusClip-caliber).
 Analyze the long-form video title, duration, and transcript carefully to identify the ${count} STRONGEST moments most likely to earn high views, completion rate, shares, and likes (scroll-stopping opening hooks, contrarian takes, emotional highs, concrete frameworks, surprising stats, or crisp story arcs).
 Rank them from strongest engagement potential to next strongest.
-For each reel (each 24 to 55 seconds long), produce:
+For each reel (TARGET DURATION: ${effectiveTargetDur} seconds, acceptable range ${minReelDur} to ${maxReelDur} seconds), produce:
 - A crisp, high-retention editorial title (max 65 chars)
 - A punchy scroll-stopping opening hook line (max 110 chars)
 - A concise social post description with 3-4 relevant hashtags (max 280 chars)
 - engagementReason: 1 short sentence (max 110 chars) explaining why this specific moment earns more views and likes
-- startSec and endSec within the source video duration (${safeDuration} seconds), with endSec - startSec between 24 and 55
+- startSec and endSec within the source video duration (${safeDuration} seconds), with endSec - startSec close to ${effectiveTargetDur} seconds (between ${minReelDur} and ${maxReelDur})
 - ${captionLineTarget} sequential timed caption segments spanning from 0 to (endSec - startSec), each concise (4 to 8 words) for rapid vertical reel reading, plus one emphasisWord from that line
 - recommendedPlatforms chosen from ["instagram", "youtube", "tiktok", "linkedin"]
 - suggestedDay (integer 1 to 28) spread cleanly across ${activeMonth}
@@ -681,7 +696,7 @@ Avoid clickbait spam, fake hype, or emojis.`;
 
     const interaction = await createTextInteraction({
       system_instruction: systemInstruction,
-      input: `Video Title: ${safeTitle}\nSource Duration: ${safeDuration} seconds\nTarget Month: ${activeMonth}\n\nTranscript / Source Notes:\n${transcript.slice(0, 12000)}`,
+      input: `Video Title: ${safeTitle}\nSource Duration: ${safeDuration} seconds\nTarget Reel Duration: ${effectiveTargetDur} seconds\nTarget Month: ${activeMonth}\n\nTranscript / Source Notes:\n${transcript.slice(0, 12000)}`,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
