@@ -4,8 +4,9 @@ https://reelcreator.ai.studio/
 To download your final reel click on "Export 9:16" Button.
 
 <img width="343" height="256" alt="image" src="https://github.com/user-attachments/assets/5f6f047e-26f9-454f-9910-363b7b954d0a" />
+
 --------------------------
-() Features still in progress:
++ Features still in progress:
 
 1. link social media platforms with application.
 2. When use "youtube url" to create a reel, export is not working. video and sound is not coming properly.
