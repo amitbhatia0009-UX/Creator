@@ -1,6 +1,11 @@
 You can check and visit app from below link.
 https://reelcreator.ai.studio/
 
+To download your final reel click on "Export 9:16" Button.
+
+<img width="343" height="256" alt="image" src="https://github.com/user-attachments/assets/5f6f047e-26f9-454f-9910-363b7b954d0a" />
+
+
 # 🎬 AI Reel Creator
 
 **Turn long-form videos into engaging, short-form social media reels — powered by AI.**
