@@ -228,3 +228,6 @@ This project is currently under development. Add your preferred open-source lice
 ---
 
 **Built for creators, marketers, influencers, and businesses who want to create more content with less effort.** 🚀
+
+Screen Shot of application:
+<img width="1338" height="637" alt="image" src="https://github.com/user-attachments/assets/e639f3b3-86e8-4c61-be4c-916948be02fd" />
