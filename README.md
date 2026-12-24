@@ -142,21 +142,6 @@ Content creation is optimized for:
 
 ---
 
-## 🛠️ Technology Stack
-
-*Update this section according to the actual technologies used in your project.*
-
-- **Frontend:** [Your frontend framework]
-- **Backend:** [Your backend framework]
-- **AI Integration:** Google Gemini / Vertex AI
-- **Video Processing:** [Your video processing library]
-- **Speech-to-Text:** [Your transcription service]
-- **Text-to-Speech:** [Your voice generation service]
-- **Database:** [Your database]
-- **Deployment:** [Your hosting platform]
-
----
-
 ## 🚀 Getting Started
 
 ### 1. Clone the Repository
