@@ -10,6 +10,7 @@ To download your final reel click on "Export 9:16" Button.
 
 1. link social media platforms with application.
 2. When use "youtube url" to create a reel, export is not working. video and sound is not coming properly.
+   (offline video's (downloaded video's) work fine)
 --------------------------
 
 # 🎬 AI Reel Creator
