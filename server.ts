@@ -26,6 +26,7 @@ import {
   type SocialOAuthProvider,
   type SocialProfile,
 } from './server/oauthHelpers.ts';
+import { renderSfxTrackWav, type ServerSfxCueInput } from './server/sfxSynth.ts';
 
 dotenv.config();
 
@@ -776,6 +777,157 @@ Avoid clickbait spam, fake hype, or emojis.`;
     console.error('Generate reels error:', getErrorMessage(error));
     res.status(getHttpStatus(error)).json({
       error: formatClientError('Could not generate reels', error),
+    });
+  }
+});
+
+// Automatically split a long-form video transcript into sequential thematic chapters with timestamps
+app.post('/api/ai/generate-chapters', async (req, res) => {
+  try {
+    const { title, transcript, durationSec, targetChapters } = req.body as {
+      title?: string;
+      transcript?: string;
+      durationSec?: number;
+      targetChapters?: number;
+    };
+
+    if (!transcript || typeof transcript !== 'string' || transcript.trim().length < 15) {
+      res.status(400).json({
+        error: 'Provide a transcript or video summary of at least 15 characters to generate chapters.',
+      });
+      return;
+    }
+
+    const safeTitle = (typeof title === 'string' && title.trim() ? title.trim() : 'Untitled Long Video').slice(0, 140);
+    const safeDuration =
+      typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec >= 10
+        ? Math.min(Math.round(durationSec), 14400)
+        : 600;
+    const requestedCount =
+      typeof targetChapters === 'number' && Number.isFinite(targetChapters) && targetChapters >= 3
+        ? Math.max(3, Math.min(15, Math.round(targetChapters)))
+        : 0;
+
+    const countGuidance =
+      requestedCount > 0
+        ? `Split the video into EXACTLY ${requestedCount} chronological, non-overlapping thematic chapters.`
+        : safeDuration <= 180
+          ? 'Split the video into 3 to 5 chronological, non-overlapping thematic chapters.'
+          : safeDuration <= 900
+            ? 'Split the video into 5 to 8 chronological, non-overlapping thematic chapters.'
+            : 'Split the video into 7 to 12 chronological, non-overlapping thematic chapters.';
+
+    const systemInstruction = `You are a senior video producer and YouTube chapter editor.
+Analyze the long-form video title, total duration, and transcript to split the video into clear thematic highlights with accurate sequential timestamps.
+Rules:
+- ${countGuidance}
+- Chapter 1 MUST start at startSec = 0.
+- Each subsequent chapter starts exactly where the previous chapter ended (no gaps or overlaps).
+- The final chapter MUST end at endSec = ${safeDuration}.
+- Each chapter title should be concise and scannable (3 to 7 words, max 52 chars).
+- theme: 1 to 2 words describing the section type (e.g. "Intro", "Core insight", "Framework", "Story", "Tutorial", "Case study", "Mistakes", "Q&A", "Takeaway").
+- summary: 1 crisp sentence (max 125 chars) summarizing what viewers learn in that chapter.
+- hookIdea: 1 short punchy opening hook line (max 95 chars) if someone cuts this chapter into a vertical reel.
+Avoid emojis, fluff, or clickbait spam.`;
+
+    const interaction = await createTextInteraction({
+      system_instruction: systemInstruction,
+      input: `Video Title: ${safeTitle}\nTotal Duration: ${safeDuration} seconds\n\nTranscript / Source Notes:\n${transcript.slice(0, 14000)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            chapters: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  theme: { type: 'string' },
+                  startSec: { type: 'number' },
+                  endSec: { type: 'number' },
+                  summary: { type: 'string' },
+                  hookIdea: { type: 'string' },
+                },
+                required: ['title', 'theme', 'startSec', 'endSec', 'summary', 'hookIdea'],
+              },
+            },
+          },
+          required: ['chapters'],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'AI chapter generator returned an empty response.' });
+      return;
+    }
+
+    const parsed = JSON.parse(rawText) as {
+      chapters?: Array<{
+        title?: string;
+        theme?: string;
+        startSec?: number;
+        endSec?: number;
+        summary?: string;
+        hookIdea?: string;
+      }>;
+    };
+    const rawList = Array.isArray(parsed.chapters) ? parsed.chapters : [];
+    if (rawList.length === 0) {
+      res.status(502).json({ error: 'No chapters could be generated from this transcript.' });
+      return;
+    }
+
+    // Normalize timestamps to guarantee strictly sequential, non-overlapping coverage from 0 to safeDuration
+    const sorted = rawList
+      .map((item, idx) => ({
+        title: String(item?.title || `Chapter ${idx + 1}`).trim().slice(0, 60),
+        theme: String(item?.theme || 'Highlight').trim().slice(0, 28),
+        rawStart: Math.max(0, Math.min(safeDuration, Number(item?.startSec) || 0)),
+        rawEnd: Math.max(0, Math.min(safeDuration, Number(item?.endSec) || 0)),
+        summary: String(item?.summary || '').trim().slice(0, 160),
+        hookIdea: String(item?.hookIdea || '').trim().slice(0, 120),
+      }))
+      .sort((a, b) => a.rawStart - b.rawStart);
+
+    const minLen = Math.max(2, Math.floor(safeDuration / (sorted.length * 4)));
+    const normalized = sorted.map((item, idx) => {
+      const startSec = idx === 0 ? 0 : Math.min(safeDuration - 1, Math.max(0, Math.round(item.rawStart)));
+      const nextStart =
+        idx < sorted.length - 1
+          ? Math.max(startSec + minLen, Math.min(safeDuration - (sorted.length - 1 - idx), Math.round(sorted[idx + 1].rawStart)))
+          : safeDuration;
+      const endSec = idx === sorted.length - 1 ? safeDuration : nextStart;
+      return {
+        id: `ch_${idx + 1}_${startSec}`,
+        title: item.title,
+        theme: item.theme,
+        startSec,
+        endSec,
+        summary: item.summary,
+        hookIdea: item.hookIdea,
+      };
+    });
+
+    // Enforce exact continuity if any midpoint pushed forward
+    for (let i = 1; i < normalized.length; i += 1) {
+      normalized[i].startSec = normalized[i - 1].endSec;
+      if (i === normalized.length - 1) {
+        normalized[i].endSec = safeDuration;
+      } else if (normalized[i].endSec <= normalized[i].startSec) {
+        normalized[i].endSec = Math.min(safeDuration, normalized[i].startSec + minLen);
+      }
+    }
+
+    res.json({ chapters: normalized, durationSec: safeDuration });
+  } catch (error) {
+    console.error('Generate chapters error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('Could not generate chapters', error),
     });
   }
 });
@@ -2644,6 +2796,11 @@ interface RenderMetaPayload {
   audioPreset?: 'off' | 'studio_voice' | 'podcast_warm' | 'crisp_broadcast' | 'noisy_room';
   burnCaptions?: boolean;
   overlayNoDuck?: boolean;
+  sourceVolume?: number;
+  voiceVolume?: number;
+  musicVolume?: number;
+  sfxCues?: ServerSfxCueInput[];
+  sfxVolume?: number;
   hasBackgroundMedia?: boolean;
   backgroundMediaType?: 'image' | 'video';
   captionStyle?: {
@@ -2883,6 +3040,461 @@ async function probeMedia(filePath: string): Promise<{
 
 // Exact server-side MP4 renderer for uploaded/attached source videos:
 // Guarantees exact reel duration, original music/sound, optional caption voice ducking, framing & optional captions.
+interface RenderUploadSession {
+  id: string;
+  dir: string;
+  createdAt: number;
+  bytes: {
+    source: number;
+    voice: number;
+    background: number;
+    customSfx: number;
+  };
+}
+
+const RENDER_UPLOAD_SESSIONS = new Map<string, RenderUploadSession>();
+const RENDER_UPLOAD_TTL_MS = 15 * 60 * 1000;
+const MAX_UPLOAD_SOURCE_BYTES = 75 * 1024 * 1024;
+const MAX_UPLOAD_VOICE_BYTES = 26 * 1024 * 1024;
+const MAX_UPLOAD_BG_BYTES = 65 * 1024 * 1024;
+const MAX_UPLOAD_CUSTOM_SFX_BYTES = 26 * 1024 * 1024;
+
+function cleanupExpiredRenderSessions(): void {
+  const now = Date.now();
+  for (const [id, session] of RENDER_UPLOAD_SESSIONS.entries()) {
+    if (now - session.createdAt > RENDER_UPLOAD_TTL_MS) {
+      RENDER_UPLOAD_SESSIONS.delete(id);
+      void fs.rm(session.dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+setInterval(cleanupExpiredRenderSessions, 5 * 60 * 1000).unref();
+
+async function executeReelRender(params: {
+  meta: RenderMetaPayload;
+  sourcePath: string;
+  voicePath: string | null;
+  bgPath: string | null;
+  customSfxPath?: string | null;
+  workDir: string;
+  outFormat: ExportVideoFormat;
+  shouldStage: boolean;
+  filenameParam: string;
+  res: express.Response;
+}): Promise<void> {
+  const { meta, sourcePath, voicePath, bgPath, customSfxPath, workDir, outFormat, shouldStage, filenameParam, res } = params;
+  const fmtCfg = getFormatEncodingConfig(outFormat, 'quality');
+  const outExt = fmtCfg.ext;
+  const outMime = fmtCfg.mime;
+  const assPath = path.join(workDir, 'captions.ass');
+  const sfxPath = path.join(workDir, 'sfx.wav');
+  const outputPath = path.join(workDir, `output.${outExt}`);
+
+  const sourceInfo = await probeMedia(sourcePath);
+  if (!sourceInfo.hasVideo && !sourceInfo.hasAudio) {
+    res.status(400).json({ error: 'Uploaded file does not contain a playable video or audio track.' });
+    return;
+  }
+  const isAudioOnlySource = !sourceInfo.hasVideo && sourceInfo.hasAudio;
+
+  const actualSrcDur =
+    sourceInfo.durationSec > 0 ? sourceInfo.durationSec : await measureDecodedDurationSec(sourcePath);
+
+  const requestedW = clampVal(meta.width, 256, 1920, 720);
+  const requestedH = clampVal(meta.height, 256, 1920, 1280);
+  const outW = Math.max(256, Math.floor(requestedW / 2) * 2);
+  const outH = Math.max(256, Math.floor(requestedH / 2) * 2);
+
+  const requestedStart = Math.max(0, Number(meta.startSec) || 0);
+  const requestedDuration = clampVal(meta.durationSec, 1, 120, 30);
+
+  let safeStartSec = requestedStart;
+  let shouldLoopSource = false;
+  const safeDurationSec = requestedDuration;
+  if (actualSrcDur > 0) {
+    if (actualSrcDur + 0.5 < requestedDuration) {
+      safeStartSec = 0;
+      shouldLoopSource = true;
+    } else if (safeStartSec + requestedDuration > actualSrcDur) {
+      safeStartSec = Math.max(0, actualSrcDur - requestedDuration);
+    }
+  }
+
+  const focalX = clampVal(meta.focalX, 0, 100, 50) / 100;
+  const focalY = clampVal(meta.focalY, 0, 100, 45) / 100;
+  const scaleFactor = clampVal(meta.videoScale, 50, 300, 100) / 100;
+  const scaledW = Math.max(64, Math.ceil((outW * scaleFactor) / 2) * 2);
+  const scaledH = Math.max(64, Math.ceil((outH * scaleFactor) / 2) * 2);
+  const fitMode = meta.fitMode === 'cover' ? 'cover' : 'contain_blur';
+
+  const hasVoice = Boolean(voicePath);
+  const hasBgUpload = Boolean(bgPath);
+  const sfxWav = renderSfxTrackWav(meta.sfxCues, safeDurationSec, meta.sfxVolume);
+  const hasSfx = Boolean(sfxWav && sfxWav.length > 44);
+  if (hasSfx && sfxWav) {
+    await fs.writeFile(sfxPath, sfxWav);
+  }
+
+  let useSolidColorCanvas = false;
+  let useCustomBg = false;
+  if (hasBgUpload && bgPath) {
+    if (meta.backgroundMediaType === 'image') {
+      useCustomBg = true;
+    } else {
+      const bgProbe = await probeMedia(bgPath);
+      if (bgProbe.hasVideo) {
+        useCustomBg = true;
+      } else if (isAudioOnlySource) {
+        useSolidColorCanvas = true;
+      }
+    }
+  } else if (isAudioOnlySource) {
+    useSolidColorCanvas = true;
+  }
+
+  const filterParts: string[] = [];
+  if (useSolidColorCanvas) {
+    filterParts.push(`[0:v]scale=${outW}:${outH},format=yuv420p[vbase]`);
+  } else if (fitMode === 'contain_blur') {
+    filterParts.push(
+      `[0:v]split=2[bg][fg]`,
+      `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:2,eq=brightness=-0.16[bgout]`,
+      `[fg]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease[fgout]`,
+      `[bgout][fgout]overlay=(W-w)*${focalX.toFixed(4)}:(H-h)*${focalY.toFixed(4)}[vbase]`
+    );
+  } else if (scaleFactor < 0.995) {
+    filterParts.push(
+      `[0:v]split=2[bg][fg]`,
+      `[bg]scale=${outW}:${outH},drawbox=t=fill:color=0x0F172A[bgout]`,
+      `[fg]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=increase,crop=${scaledW}:${scaledH}:(iw-${scaledW})*${focalX.toFixed(4)}:(ih-${scaledH})*${focalY.toFixed(4)}[fgout]`,
+      `[bgout][fgout]overlay=(W-w)*${focalX.toFixed(4)}:(H-h)*${focalY.toFixed(4)}[vbase]`
+    );
+  } else {
+    filterParts.push(
+      `[0:v]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=increase,crop=${outW}:${outH}:(iw-${outW})*${focalX.toFixed(4)}:(ih-${outH})*${focalY.toFixed(4)}[vbase]`
+    );
+  }
+
+  const shouldWriteAss =
+    Boolean(meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) ||
+    Boolean(meta.captionStyle?.brandWatermark?.trim());
+
+  if (shouldWriteAss) {
+    const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
+    await fs.writeFile(assPath, assContent, 'utf8');
+    const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+    filterParts.push(`[vbase]setsar=1,ass=${escapedAssPath},format=yuv420p[vout]`);
+  } else {
+    filterParts.push(`[vbase]setsar=1,format=yuv420p[vout]`);
+  }
+
+  let sourceHasAudibleAudio = sourceInfo.hasAudio;
+  if (sourceInfo.hasAudio) {
+    const srcMeanDb = await detectMeanVolumeDb(sourcePath);
+    if (srcMeanDb !== null && srcMeanDb < -48) {
+      sourceHasAudibleAudio = false;
+    }
+  }
+
+  const presetFilter =
+    AUDIO_FILTER_PRESETS[meta.audioPreset || 'off'] !== undefined
+      ? AUDIO_FILTER_PRESETS[meta.audioPreset || 'off']
+      : '';
+  const needsAmbientMusic = !sourceHasAudibleAudio;
+  const musicSpec = buildAmbientMusicSpec(safeDurationSec);
+
+  const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
+  let nextInputIdx = 0;
+  let audioSourceInputIdx = 0;
+
+  if (useCustomBg || useSolidColorCanvas) {
+    if (useSolidColorCanvas) {
+      ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=30`);
+    } else if (meta.backgroundMediaType === 'image' && bgPath) {
+      ffmpegArgs.push('-loop', '1', '-framerate', '30', '-i', bgPath);
+    } else if (bgPath) {
+      ffmpegArgs.push('-stream_loop', '-1', '-i', bgPath);
+    }
+    nextInputIdx = 1;
+
+    if (shouldLoopSource) {
+      ffmpegArgs.push('-stream_loop', '-1');
+    }
+    if (safeStartSec > 0) {
+      ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
+    }
+    ffmpegArgs.push('-i', sourcePath);
+    audioSourceInputIdx = 1;
+    nextInputIdx = 2;
+  } else {
+    if (shouldLoopSource) {
+      ffmpegArgs.push('-stream_loop', '-1');
+    }
+    if (safeStartSec > 0) {
+      ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
+    }
+    ffmpegArgs.push('-i', sourcePath);
+    audioSourceInputIdx = 0;
+    nextInputIdx = 1;
+  }
+
+  let voiceInputIdx = -1;
+  if (hasVoice && voicePath) {
+    voiceInputIdx = nextInputIdx++;
+    ffmpegArgs.push('-i', voicePath);
+  }
+  let sfxInputIdx = -1;
+  if (hasSfx) {
+    sfxInputIdx = nextInputIdx++;
+    ffmpegArgs.push('-i', sfxPath);
+  }
+  let customSfxInputIdx = -1;
+  if (customSfxPath) {
+    customSfxInputIdx = nextInputIdx++;
+    ffmpegArgs.push('-i', customSfxPath);
+  }
+  let musicInputIdx = -1;
+  if (needsAmbientMusic) {
+    musicInputIdx = nextInputIdx++;
+    ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+  }
+
+  const mixNum = (val: unknown, fallback: number) =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1.5, val)) : fallback;
+
+  const mixInputs: string[] = [];
+  if (sourceHasAudibleAudio) {
+    const defaultSrcVol = hasVoice && !meta.overlayNoDuck ? 0.28 : 1.0;
+    const bgVol = mixNum(meta.sourceVolume, defaultSrcVol).toFixed(2);
+    filterParts.push(
+      `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=${bgVol}[srca]`
+    );
+    mixInputs.push('[srca]');
+  } else if (musicInputIdx >= 0) {
+    const defaultMusicVol = hasVoice && !meta.overlayNoDuck ? 0.32 : 1.0;
+    const musicVol = mixNum(meta.musicVolume, defaultMusicVol).toFixed(2);
+    filterParts.push(`[${musicInputIdx}:a]${musicSpec.audioFilter},volume=${musicVol}[bgmusic]`);
+    mixInputs.push('[bgmusic]');
+  }
+  if (voiceInputIdx >= 0) {
+    const voVol = mixNum(meta.voiceVolume, 1.0).toFixed(2);
+    filterParts.push(`[${voiceInputIdx}:a]volume=${voVol},apad[voa]`);
+    mixInputs.push('[voa]');
+  }
+  if (sfxInputIdx >= 0) {
+    filterParts.push(`[${sfxInputIdx}:a]volume=1.0,apad[sfxa]`);
+    mixInputs.push('[sfxa]');
+  }
+  if (customSfxInputIdx >= 0) {
+    filterParts.push(`[${customSfxInputIdx}:a]volume=1.0,apad[csfxa]`);
+    mixInputs.push('[csfxa]');
+  }
+
+  if (mixInputs.length === 1) {
+    filterParts.push(`${mixInputs[0]}anull[aout]`);
+  } else {
+    filterParts.push(
+      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=2:normalize=0[aout]`
+    );
+  }
+
+  ffmpegArgs.push(
+    '-t',
+    safeDurationSec.toFixed(3),
+    '-filter_complex',
+    filterParts.join(';'),
+    '-map',
+    '[vout]',
+    '-map',
+    '[aout]',
+    '-vsync',
+    'cfr',
+    ...fmtCfg.videoArgs,
+    ...fmtCfg.audioArgs,
+    ...fmtCfg.extraArgs,
+    outputPath
+  );
+
+  await runFfmpeg(ffmpegArgs, 120000);
+
+  const outInfo = await probeMedia(outputPath);
+  const outStat = await fs.stat(outputPath);
+  if (outStat.size === 0) {
+    res.status(500).json({ error: 'Video render produced an empty file.' });
+    return;
+  }
+
+  const finalDur = outInfo.durationSec > 0 ? outInfo.durationSec : safeDurationSec;
+  if (shouldStage) {
+    const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
+    const rawFn = filenameParam || `reel-creator.${outExt}`;
+    const safeFn = rawFn.replace(/\.(mp4|webm|mov|mkv|avi)$/i, '') + `.${outExt}`;
+    const staged = await stageExistingFileForDownload(outputPath, safeFn, outMime);
+    res.status(200).json({
+      token: staged.token,
+      downloadUrl: `/api/downloads/${staged.token}`,
+      filename: staged.filename,
+      contentType: staged.contentType,
+      size: staged.size,
+      expiresAt: staged.expiresAt,
+      durationSec: finalDur,
+      hasAudio: outInfo.hasAudio,
+      audioMeanDb: outMeanDb,
+    });
+    return;
+  }
+
+  res.setHeader('Content-Type', outMime);
+  res.setHeader('Content-Length', String(outStat.size));
+  res.setHeader('X-Render-Duration', finalDur.toFixed(2));
+  res.setHeader('X-Render-Width', String(outW));
+  res.setHeader('X-Render-Height', String(outH));
+  res.setHeader('X-Render-Has-Audio', outInfo.hasAudio ? 'true' : 'false');
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(outputPath);
+    stream.on('error', reject);
+    stream.on('end', resolve);
+    res.on('close', resolve);
+    stream.pipe(res);
+  });
+}
+
+// Chunked upload session endpoints so large source/background videos bypass Cloud Run's 32 MiB HTTP body limit (413).
+app.post('/api/video/upload-init', async (_req, res) => {
+  cleanupExpiredRenderSessions();
+  const id = crypto.randomUUID();
+  const dir = path.join(os.tmpdir(), `reel-upload-${id}`);
+  try {
+    await fs.mkdir(dir, { recursive: true });
+    RENDER_UPLOAD_SESSIONS.set(id, {
+      id,
+      dir,
+      createdAt: Date.now(),
+      bytes: { source: 0, voice: 0, background: 0, customSfx: 0 },
+    });
+    res.status(200).json({ uploadId: id });
+  } catch (error) {
+    res.status(500).json({ error: `Could not initialize upload session: ${getErrorMessage(error)}` });
+  }
+});
+
+app.post(
+  '/api/video/upload-chunk',
+  express.raw({
+    type: ['application/octet-stream'],
+    limit: '12mb',
+  }),
+  async (req, res) => {
+    const uploadId = typeof req.query.uploadId === 'string' ? req.query.uploadId.trim() : '';
+    const fieldRaw = typeof req.query.field === 'string' ? req.query.field.trim() : '';
+    if (
+      !uploadId ||
+      (fieldRaw !== 'source' &&
+        fieldRaw !== 'voice' &&
+        fieldRaw !== 'background' &&
+        fieldRaw !== 'customSfx')
+    ) {
+      res.status(400).json({ error: 'Invalid upload session or field.' });
+      return;
+    }
+    const session = RENDER_UPLOAD_SESSIONS.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'Upload session expired. Please try again.' });
+      return;
+    }
+    const chunk = req.body;
+    if (!Buffer.isBuffer(chunk) || chunk.length === 0) {
+      res.status(400).json({ error: 'Empty upload chunk.' });
+      return;
+    }
+
+    const limit =
+      fieldRaw === 'source'
+        ? MAX_UPLOAD_SOURCE_BYTES
+        : fieldRaw === 'voice'
+          ? MAX_UPLOAD_VOICE_BYTES
+          : fieldRaw === 'customSfx'
+            ? MAX_UPLOAD_CUSTOM_SFX_BYTES
+            : MAX_UPLOAD_BG_BYTES;
+    const nextSize = session.bytes[fieldRaw] + chunk.length;
+    if (nextSize > limit) {
+      res.status(413).json({ error: `Uploaded ${fieldRaw} file exceeds the server limit.` });
+      return;
+    }
+
+    const filename =
+      fieldRaw === 'source'
+        ? 'source.media'
+        : fieldRaw === 'voice'
+          ? 'voice.audio'
+          : fieldRaw === 'customSfx'
+            ? 'custom_sfx.wav'
+            : 'bg.media';
+    const filePath = path.join(session.dir, filename);
+    try {
+      await fs.appendFile(filePath, chunk);
+      session.bytes[fieldRaw] = nextSize;
+      session.createdAt = Date.now();
+      res.status(200).json({ ok: true, bytes: nextSize });
+    } catch (error) {
+      res.status(500).json({ error: `Could not store upload chunk: ${getErrorMessage(error)}` });
+    }
+  }
+);
+
+app.post('/api/video/render-session', express.json({ limit: '1mb' }), async (req, res) => {
+  const body = (req.body || {}) as { uploadId?: string; meta?: RenderMetaPayload };
+  const uploadId = typeof body.uploadId === 'string' ? body.uploadId.trim() : '';
+  const meta = body.meta && typeof body.meta === 'object' ? body.meta : null;
+  if (!uploadId || !meta) {
+    res.status(400).json({ error: 'Missing upload session ID or render metadata.' });
+    return;
+  }
+
+  const session = RENDER_UPLOAD_SESSIONS.get(uploadId);
+  if (!session) {
+    res.status(404).json({ error: 'Upload session not found or expired.' });
+    return;
+  }
+  RENDER_UPLOAD_SESSIONS.delete(uploadId);
+
+  const sourcePath = path.join(session.dir, 'source.media');
+  const voicePath = session.bytes.voice > 0 ? path.join(session.dir, 'voice.audio') : null;
+  const bgPath = session.bytes.background > 0 ? path.join(session.dir, 'bg.media') : null;
+  const customSfxPath = session.bytes.customSfx > 0 ? path.join(session.dir, 'custom_sfx.wav') : null;
+  const outFormat = normalizeExportFormat(req.query.format || meta.format);
+  const shouldStage = req.query.stage === '1' || req.query.stage === 'true';
+  const filenameParam = typeof req.query.filename === 'string' ? req.query.filename : '';
+
+  try {
+    if (session.bytes.source === 0) {
+      res.status(400).json({ error: 'Missing source media file.' });
+      return;
+    }
+    await executeReelRender({
+      meta,
+      sourcePath,
+      voicePath,
+      bgPath,
+      customSfxPath,
+      workDir: session.dir,
+      outFormat,
+      shouldStage,
+      filenameParam,
+      res,
+    });
+  } catch (error) {
+    console.error('Server chunked render error:', getErrorMessage(error));
+    if (!res.headersSent) {
+      res.status(500).json({ error: `Could not render video: ${getErrorMessage(error)}` });
+    }
+  } finally {
+    await fs.rm(session.dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+// Single-shot fast path for small payloads (<= 12 MB).
 app.post(
   '/api/video/render',
   express.raw({
@@ -2914,7 +3526,7 @@ app.post(
     const voiceLen = rawBody.readUInt32BE(voiceLenOffset);
     const voiceStart = voiceLenOffset + 4;
     const voiceEnd = voiceStart + voiceLen;
-    if (voiceLen > 26 * 1024 * 1024 || voiceEnd >= rawBody.length) {
+    if (voiceLen > MAX_UPLOAD_VOICE_BYTES || voiceEnd >= rawBody.length) {
       res.status(400).json({ error: 'Invalid audio/video payload size.' });
       return;
     }
@@ -2937,7 +3549,7 @@ app.post(
       const bgLen = rawBody.readUInt32BE(sourceEnd);
       const bgStart = sourceEnd + 4;
       const bgEnd = bgStart + bgLen;
-      if (bgLen === 0 || bgLen > 65 * 1024 * 1024 || bgEnd > rawBody.length) {
+      if (bgLen === 0 || bgLen > MAX_UPLOAD_BG_BYTES || bgEnd > rawBody.length) {
         res.status(400).json({ error: 'Invalid background media size.' });
         return;
       }
@@ -2953,267 +3565,43 @@ app.post(
     }
 
     const outFormat = normalizeExportFormat(req.query.format || meta.format);
-    const fmtCfg = getFormatEncodingConfig(outFormat, 'quality');
-    const outExt = fmtCfg.ext;
-    const outMime = fmtCfg.mime;
     const shouldStage = req.query.stage === '1' || req.query.stage === 'true';
+    const filenameParam = typeof req.query.filename === 'string' ? req.query.filename : '';
     const workDir = path.join(os.tmpdir(), `reel-render-${crypto.randomUUID()}`);
     const sourcePath = path.join(workDir, 'source.media');
-    const voicePath = path.join(workDir, 'voice.audio');
-    const bgPath = path.join(workDir, meta.backgroundMediaType === 'image' ? 'bg.img' : 'bg.video');
-    const assPath = path.join(workDir, 'captions.ass');
-    const outputPath = path.join(workDir, `output.${outExt}`);
+    const voicePath = voiceBuffer && voiceBuffer.length > 0 ? path.join(workDir, 'voice.audio') : null;
+    const bgPath =
+      bgBuffer && bgBuffer.length > 0
+        ? path.join(workDir, meta.backgroundMediaType === 'image' ? 'bg.img' : 'bg.video')
+        : null;
 
     try {
       await fs.mkdir(workDir, { recursive: true });
       await fs.writeFile(sourcePath, sourceBuffer);
-      const hasVoice = Boolean(voiceBuffer && voiceBuffer.length > 0);
-      if (hasVoice && voiceBuffer) {
+      if (voicePath && voiceBuffer) {
         await fs.writeFile(voicePath, voiceBuffer);
       }
-      const hasBgUpload = Boolean(bgBuffer && bgBuffer.length > 0);
-      if (hasBgUpload && bgBuffer) {
+      if (bgPath && bgBuffer) {
         await fs.writeFile(bgPath, bgBuffer);
       }
-
-      const sourceInfo = await probeMedia(sourcePath);
-      if (!sourceInfo.hasVideo && !sourceInfo.hasAudio) {
-        res.status(400).json({ error: 'Uploaded file does not contain a playable video or audio track.' });
-        return;
-      }
-      const isAudioOnlySource = !sourceInfo.hasVideo && sourceInfo.hasAudio;
-
-      const actualSrcDur =
-        sourceInfo.durationSec > 0 ? sourceInfo.durationSec : await measureDecodedDurationSec(sourcePath);
-
-      const requestedW = clampVal(meta.width, 256, 1920, 720);
-      const requestedH = clampVal(meta.height, 256, 1920, 1280);
-      const outW = Math.max(256, Math.floor(requestedW / 2) * 2);
-      const outH = Math.max(256, Math.floor(requestedH / 2) * 2);
-
-      const requestedStart = Math.max(0, Number(meta.startSec) || 0);
-      const requestedDuration = clampVal(meta.durationSec, 1, 120, 30);
-
-      let safeStartSec = requestedStart;
-      let shouldLoopSource = false;
-      const safeDurationSec = requestedDuration;
-      if (actualSrcDur > 0) {
-        if (actualSrcDur + 0.5 < requestedDuration) {
-          // Source clip itself is shorter than requested reel length; loop seamlessly to preserve full reel duration
-          safeStartSec = 0;
-          shouldLoopSource = true;
-        } else if (safeStartSec + requestedDuration > actualSrcDur) {
-          safeStartSec = Math.max(0, actualSrcDur - requestedDuration);
-        }
-      }
-
-      const focalX = clampVal(meta.focalX, 0, 100, 50) / 100;
-      const focalY = clampVal(meta.focalY, 0, 100, 45) / 100;
-      const scaleFactor = clampVal(meta.videoScale, 50, 300, 100) / 100;
-      const scaledW = Math.max(64, Math.ceil((outW * scaleFactor) / 2) * 2);
-      const scaledH = Math.max(64, Math.ceil((outH * scaleFactor) / 2) * 2);
-      // Default to contain_blur so 16:9 videos inside vertical 9:16 exports never get aggressively cropped
-      const fitMode = meta.fitMode === 'cover' ? 'cover' : 'contain_blur';
-
-      let useSolidColorCanvas = false;
-      let useCustomBg = false;
-      if (hasBgUpload) {
-        if (meta.backgroundMediaType === 'image') {
-          useCustomBg = true;
-        } else {
-          const bgProbe = await probeMedia(bgPath);
-          if (bgProbe.hasVideo) {
-            useCustomBg = true;
-          } else if (isAudioOnlySource) {
-            useSolidColorCanvas = true;
-          }
-        }
-      } else if (isAudioOnlySource) {
-        useSolidColorCanvas = true;
-      }
-
-      const filterParts: string[] = [];
-      if (useSolidColorCanvas) {
-        filterParts.push(`[0:v]scale=${outW}:${outH},format=yuv420p[vbase]`);
-      } else if (fitMode === 'contain_blur') {
-        filterParts.push(
-          `[0:v]split=2[bg][fg]`,
-          `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:2,eq=brightness=-0.16[bgout]`,
-          `[fg]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease[fgout]`,
-          `[bgout][fgout]overlay=(W-w)*${focalX.toFixed(4)}:(H-h)*${focalY.toFixed(4)}[vbase]`
-        );
-      } else if (scaleFactor < 0.995) {
-        filterParts.push(
-          `[0:v]split=2[bg][fg]`,
-          `[bg]scale=${outW}:${outH},drawbox=t=fill:color=0x0F172A[bgout]`,
-          `[fg]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=increase,crop=${scaledW}:${scaledH}:(iw-${scaledW})*${focalX.toFixed(4)}:(ih-${scaledH})*${focalY.toFixed(4)}[fgout]`,
-          `[bgout][fgout]overlay=(W-w)*${focalX.toFixed(4)}:(H-h)*${focalY.toFixed(4)}[vbase]`
-        );
-      } else {
-        filterParts.push(
-          `[0:v]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=increase,crop=${outW}:${outH}:(iw-${outW})*${focalX.toFixed(4)}:(ih-${outH})*${focalY.toFixed(4)}[vbase]`
-        );
-      }
-
-      const shouldWriteAss =
-        Boolean(meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) ||
-        Boolean(meta.captionStyle?.brandWatermark?.trim());
-
-      if (shouldWriteAss) {
-        const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
-        await fs.writeFile(assPath, assContent, 'utf8');
-        const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
-        filterParts.push(`[vbase]setsar=1,ass=${escapedAssPath},format=yuv420p[vout]`);
-      } else {
-        filterParts.push(`[vbase]setsar=1,format=yuv420p[vout]`);
-      }
-
-      let sourceHasAudibleAudio = sourceInfo.hasAudio;
-      if (sourceInfo.hasAudio) {
-        const srcMeanDb = await detectMeanVolumeDb(sourcePath);
-        if (srcMeanDb !== null && srcMeanDb < -48) {
-          sourceHasAudibleAudio = false;
-        }
-      }
-
-      const presetFilter =
-        AUDIO_FILTER_PRESETS[meta.audioPreset || 'off'] !== undefined
-          ? AUDIO_FILTER_PRESETS[meta.audioPreset || 'off']
-          : '';
-      const needsAmbientMusic = !sourceHasAudibleAudio;
-      const musicSpec = buildAmbientMusicSpec(safeDurationSec);
-
-      const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
-      let nextInputIdx = 0;
-      let audioSourceInputIdx = 0;
-
-      if (useCustomBg || useSolidColorCanvas) {
-        // Input 0: Visual track (uploaded image, looping uploaded video, or clean dark canvas)
-        if (useSolidColorCanvas) {
-          ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=30`);
-        } else if (meta.backgroundMediaType === 'image') {
-          ffmpegArgs.push('-loop', '1', '-framerate', '30', '-i', bgPath);
-        } else {
-          ffmpegArgs.push('-stream_loop', '-1', '-i', bgPath);
-        }
-        nextInputIdx = 1;
-
-        // Input 1: Audio source (MP3 / WAV / M4A / video audio track)
-        if (shouldLoopSource) {
-          ffmpegArgs.push('-stream_loop', '-1');
-        }
-        if (safeStartSec > 0) {
-          ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
-        }
-        ffmpegArgs.push('-i', sourcePath);
-        audioSourceInputIdx = 1;
-        nextInputIdx = 2;
-      } else {
-        if (shouldLoopSource) {
-          ffmpegArgs.push('-stream_loop', '-1');
-        }
-        if (safeStartSec > 0) {
-          ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
-        }
-        ffmpegArgs.push('-i', sourcePath);
-        audioSourceInputIdx = 0;
-        nextInputIdx = 1;
-      }
-
-      let voiceInputIdx = -1;
-      if (hasVoice) {
-        voiceInputIdx = nextInputIdx++;
-        ffmpegArgs.push('-i', voicePath);
-      }
-      let musicInputIdx = -1;
-      if (needsAmbientMusic) {
-        musicInputIdx = nextInputIdx++;
-        ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
-      }
-
-      if (sourceHasAudibleAudio && hasVoice) {
-        const bgVol = meta.overlayNoDuck ? '1.0' : '0.28';
-        filterParts.push(
-          `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=${bgVol}[srca]`,
-          `[${voiceInputIdx}:a]volume=1.0,apad[voa]`,
-          `[srca][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
-        );
-      } else if (sourceHasAudibleAudio) {
-        filterParts.push(
-          `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}anull[aout]`
-        );
-      } else if (hasVoice && musicInputIdx >= 0) {
-        const musicVol = meta.overlayNoDuck ? '1.0' : '0.32';
-        filterParts.push(
-          `[${musicInputIdx}:a]${musicSpec.audioFilter},volume=${musicVol}[bgmusic]`,
-          `[${voiceInputIdx}:a]volume=1.0,apad[voa]`,
-          `[bgmusic][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
-        );
-      } else if (musicInputIdx >= 0) {
-        filterParts.push(`[${musicInputIdx}:a]${musicSpec.audioFilter}[aout]`);
-      }
-
-      ffmpegArgs.push(
-        '-t',
-        safeDurationSec.toFixed(3),
-        '-filter_complex',
-        filterParts.join(';'),
-        '-map',
-        '[vout]',
-        '-map',
-        '[aout]',
-        '-vsync',
-        'cfr',
-        ...fmtCfg.videoArgs,
-        ...fmtCfg.audioArgs,
-        ...fmtCfg.extraArgs,
-        outputPath
-      );
-
-      await runFfmpeg(ffmpegArgs, 120000);
-
-      const outInfo = await probeMedia(outputPath);
-      const outStat = await fs.stat(outputPath);
-      if (outStat.size === 0) {
-        res.status(500).json({ error: 'Video render produced an empty file.' });
-        return;
-      }
-
-      const finalDur = outInfo.durationSec > 0 ? outInfo.durationSec : safeDurationSec;
-      if (shouldStage) {
-        const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
-        const rawFn = typeof req.query.filename === 'string' && req.query.filename ? req.query.filename : `reel-creator.${outExt}`;
-        const safeFn = rawFn.replace(/\.(mp4|webm|mov|mkv|avi)$/i, '') + `.${outExt}`;
-        const staged = await stageExistingFileForDownload(outputPath, safeFn, outMime);
-        res.status(200).json({
-          token: staged.token,
-          downloadUrl: `/api/downloads/${staged.token}`,
-          filename: staged.filename,
-          contentType: staged.contentType,
-          size: staged.size,
-          expiresAt: staged.expiresAt,
-          durationSec: finalDur,
-          hasAudio: outInfo.hasAudio,
-          audioMeanDb: outMeanDb,
-        });
-        return;
-      }
-
-      const outBuffer = await fs.readFile(outputPath);
-      res.setHeader('Content-Type', outMime);
-      res.setHeader('Content-Length', String(outBuffer.length));
-      res.setHeader('X-Render-Duration', finalDur.toFixed(2));
-      res.setHeader('X-Render-Width', String(outW));
-      res.setHeader('X-Render-Height', String(outH));
-      res.setHeader('X-Render-Has-Audio', outInfo.hasAudio ? 'true' : 'false');
-      res.status(200).send(outBuffer);
+      await executeReelRender({
+        meta,
+        sourcePath,
+        voicePath,
+        bgPath,
+        workDir,
+        outFormat,
+        shouldStage,
+        filenameParam,
+        res,
+      });
     } catch (error) {
       console.error('Server MP4 render error:', getErrorMessage(error));
-      res.status(500).json({ error: `Could not render video: ${getErrorMessage(error)}` });
+      if (!res.headersSent) {
+        res.status(500).json({ error: `Could not render video: ${getErrorMessage(error)}` });
+      }
     } finally {
-      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {
-        // Ignore cleanup errors
-      });
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 );
@@ -3273,7 +3661,7 @@ app.post(
     const voiceLen = rawBody.readUInt32BE(voiceLenOffset);
     const voiceStart = voiceLenOffset + 4;
     const voiceEnd = voiceStart + voiceLen;
-    if (voiceLen > 15 * 1024 * 1024 || voiceEnd > rawBody.length) {
+    if (voiceLen > MAX_UPLOAD_VOICE_BYTES || voiceEnd > rawBody.length) {
       res.status(400).json({ error: 'Invalid audio payload size.' });
       return;
     }
@@ -3432,20 +3820,46 @@ app.post(
         ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=25:d=${safeDurationSec.toFixed(2)}`);
       }
 
-      let musicIdx = 1;
+      const sfxPath = path.join(workDir, 'sfx.wav');
+      const sfxWav = renderSfxTrackWav(meta.sfxCues, safeDurationSec, meta.sfxVolume);
+      const hasSfx = Boolean(sfxWav && sfxWav.length > 44);
+      if (hasSfx && sfxWav) {
+        await fs.writeFile(sfxPath, sfxWav);
+      }
+
+      let nextAudioIdx = 1;
+      let voiceIdx = -1;
       if (validVoice) {
+        voiceIdx = nextAudioIdx++;
         ffmpegArgs.push('-i', voicePath);
-        musicIdx = 2;
-        ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
-        const musicVol = meta.overlayNoDuck ? '1.0' : '0.34';
-        filterParts.push(
-          `[${musicIdx}:a]${musicSpec.audioFilter},volume=${musicVol},asetpts=N/SR/TB[bgmusic]`,
-          `[1:a]aresample=async=1000:first_pts=0,volume=1.0,apad,asetpts=N/SR/TB[voa]`,
-          `[bgmusic][voa]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`
-        );
+      }
+      let sfxIdx = -1;
+      if (hasSfx) {
+        sfxIdx = nextAudioIdx++;
+        ffmpegArgs.push('-i', sfxPath);
+      }
+      const musicIdx = nextAudioIdx++;
+      ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+
+      const musicVol = validVoice && !meta.overlayNoDuck ? '0.34' : '1.0';
+      const cardMixInputs: string[] = ['[bgmusic]'];
+      filterParts.push(
+        `[${musicIdx}:a]${musicSpec.audioFilter},volume=${musicVol},asetpts=N/SR/TB[bgmusic]`
+      );
+      if (voiceIdx >= 0) {
+        filterParts.push(`[${voiceIdx}:a]aresample=async=1000:first_pts=0,volume=1.0,apad,asetpts=N/SR/TB[voa]`);
+        cardMixInputs.push('[voa]');
+      }
+      if (sfxIdx >= 0) {
+        filterParts.push(`[${sfxIdx}:a]volume=1.0,apad,asetpts=N/SR/TB[sfxa]`);
+        cardMixInputs.push('[sfxa]');
+      }
+      if (cardMixInputs.length === 1) {
+        filterParts.push(`[bgmusic]anull[aout]`);
       } else {
-        ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
-        filterParts.push(`[${musicIdx}:a]${musicSpec.audioFilter},asetpts=N/SR/TB[aout]`);
+        filterParts.push(
+          `${cardMixInputs.join('')}amix=inputs=${cardMixInputs.length}:duration=first:dropout_transition=2:normalize=0[aout]`
+        );
       }
 
       const cleanExtraArgs = fmtCfg.extraArgs.filter((arg, idx, arr) => arg !== '-avoid_negative_ts' && arr[idx - 1] !== '-avoid_negative_ts');

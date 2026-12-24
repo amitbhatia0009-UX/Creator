@@ -12,11 +12,17 @@ import { getExistingAudioChain, getOrCreateAudioChain } from '../lib/audioMaster
 import { isReelCaptionsVisible, setReelCaptionsVisible } from '../lib/captionPrefs';
 import {
   buildAutoSfxCues,
-  buildOverlayAudioWav,
+  isCustomSfxId,
   playSfxPreview,
   readReelSfxPrefs,
   type ReelSfxPrefs,
 } from '../lib/audioSfx';
+import {
+  buildCustomSfxMixWav,
+  playCustomSfxBlob,
+  readReelMixerPrefs,
+  type ReelMixerPrefs,
+} from '../lib/customSfxStore';
 import { getVideoExtension, type SavedVideoRecord } from '../lib/savedVideosStore';
 import {
   getExportFormatMeta,
@@ -105,6 +111,8 @@ interface ReelCanvasPreviewProps {
   onAttachVisualMedia?: (reelId: string, file: File) => Promise<void> | void;
   onRemoveVisualMedia?: (reelId: string) => Promise<void> | void;
   sfxPrefs?: ReelSfxPrefs;
+  mixerPrefs?: ReelMixerPrefs;
+  customSfxBlobs?: Record<string, Blob>;
 }
 
 export function ReelCanvasPreview({
@@ -126,6 +134,8 @@ export function ReelCanvasPreview({
   onAttachVisualMedia,
   onRemoveVisualMedia,
   sfxPrefs,
+  mixerPrefs,
+  customSfxBlobs,
 }: ReelCanvasPreviewProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -157,10 +167,22 @@ export function ReelCanvasPreview({
     () => sfxPrefs ?? readReelSfxPrefs(reel.id),
     [sfxPrefs, reel.id]
   );
+  const effectiveMixerPrefs = useMemo(
+    () => mixerPrefs ?? readReelMixerPrefs(reel.id),
+    [mixerPrefs, reel.id]
+  );
   const sfxCues = useMemo(
     () => buildAutoSfxCues(reel.captions, duration, effectiveSfxPrefs),
     [reel.captions, duration, effectiveSfxPrefs]
   );
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.volume = Math.max(0, Math.min(1, effectiveMixerPrefs.sourceVolume * volume));
+    }
+    if (dubAudioRef.current) {
+      dubAudioRef.current.volume = Math.max(0, Math.min(1, effectiveMixerPrefs.voiceVolume * volume));
+    }
+  }, [effectiveMixerPrefs.sourceVolume, effectiveMixerPrefs.voiceVolume, volume, isPlaying]);
   const firedSfxIdsRef = useRef<Set<string>>(new Set());
   const lastSfxTimeRef = useRef<number>(0);
 
@@ -381,7 +403,7 @@ export function ReelCanvasPreview({
     }
   }, [isPlaying, reel.id]);
 
-  // Live preview playback: fire synced riser, whoosh, and pop SFX right on caption highlights
+  // Live preview playback: fire synced built-in and custom uploaded SFX right on caption highlights
   useEffect(() => {
     if (!isPlaying || isMuted || !effectiveSfxPrefs.enabled || sfxCues.length === 0) {
       lastSfxTimeRef.current = currentTime;
@@ -390,16 +412,35 @@ export function ReelCanvasPreview({
     if (currentTime < lastSfxTimeRef.current - 0.5) {
       firedSfxIdsRef.current.clear();
     }
-    const effectiveVol = Math.max(0.05, Math.min(1, effectiveSfxPrefs.volume * volume));
+    const effectiveVol = Math.max(0, Math.min(1.5, effectiveMixerPrefs.sfxVolume * volume));
+    if (effectiveVol <= 0.01) {
+      lastSfxTimeRef.current = currentTime;
+      return;
+    }
     for (const cue of sfxCues) {
-      if (firedSfxIdsRef.current.has(cue.id)) continue;
+      if (cue.muted || firedSfxIdsRef.current.has(cue.id)) continue;
       if (currentTime >= cue.triggerSec && currentTime <= cue.triggerSec + 0.4) {
         firedSfxIdsRef.current.add(cue.id);
-        playSfxPreview(cue.sfxId, effectiveVol);
+        if (isCustomSfxId(cue.sfxId)) {
+          const rawId = cue.sfxId.replace(/^custom:/, '');
+          const blob = customSfxBlobs?.[rawId];
+          if (blob) void playCustomSfxBlob(rawId, blob, { volume: effectiveVol });
+        } else {
+          playSfxPreview(cue.sfxId, effectiveVol);
+        }
       }
     }
     lastSfxTimeRef.current = currentTime;
-  }, [isPlaying, isMuted, currentTime, sfxCues, effectiveSfxPrefs.enabled, effectiveSfxPrefs.volume, volume]);
+  }, [
+    isPlaying,
+    isMuted,
+    currentTime,
+    sfxCues,
+    effectiveSfxPrefs.enabled,
+    effectiveMixerPrefs.sfxVolume,
+    customSfxBlobs,
+    volume,
+  ]);
 
   useEffect(() => {
     if (externalSeekSec === null || externalSeekSec === undefined) return;
@@ -759,13 +800,19 @@ export function ReelCanvasPreview({
         }
 
         if (sourceBlob.size > 0 && sourceBlob.size <= 75 * 1024 * 1024) {
-          const overlayAudioBlob = await buildOverlayAudioWav({
-            voiceBlob,
-            cues: sfxCues,
-            durationSec: duration,
-            sfxVolume: effectiveSfxPrefs.volume,
-          });
-          const overlayNoDuck = !voiceBlob && sfxCues.length > 0;
+          const activeUnmutedCues = sfxCues.filter((c) => !c.muted);
+          const sfxCuePayload = activeUnmutedCues
+            .filter((c) => !isCustomSfxId(c.sfxId))
+            .map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }));
+          const customSfxBlob =
+            customSfxBlobs && activeUnmutedCues.some((c) => isCustomSfxId(c.sfxId))
+              ? await buildCustomSfxMixWav({
+                  cues: activeUnmutedCues,
+                  customBlobs: customSfxBlobs,
+                  durationSec: duration,
+                  sfxVolume: effectiveMixerPrefs.sfxVolume,
+                })
+              : null;
           let backgroundBlob: Blob | null = null;
           let backgroundMediaType: 'image' | 'video' | undefined;
           if (reel.visualMediaUrl && reel.visualMediaType) {
@@ -781,8 +828,14 @@ export function ReelCanvasPreview({
           }
           const serverOut = await renderReelViaServer({
             sourceBlob,
-            voiceBlob: overlayAudioBlob,
-            overlayNoDuck,
+            voiceBlob,
+            overlayNoDuck: !voiceBlob && (sfxCuePayload.length > 0 || Boolean(customSfxBlob)),
+            sourceVolume: effectiveMixerPrefs.sourceVolume,
+            voiceVolume: effectiveMixerPrefs.voiceVolume,
+            musicVolume: effectiveMixerPrefs.musicVolume,
+            customSfxBlob,
+            sfxCues: sfxCuePayload,
+            sfxVolume: effectiveMixerPrefs.sfxVolume,
             backgroundBlob,
             backgroundMediaType,
             width,
@@ -832,17 +885,14 @@ export function ReelCanvasPreview({
           voiceBlob = null;
         }
       }
-      const overlayAudioBlob = await buildOverlayAudioWav({
-        voiceBlob,
-        cues: sfxCues,
-        durationSec: duration,
-        sfxVolume: effectiveSfxPrefs.volume,
-      });
-      const overlayNoDuck = !voiceBlob && sfxCues.length > 0;
+      const activeCardCues = sfxCues.filter((c) => !c.muted && !isCustomSfxId(c.sfxId));
+      const sfxCuePayload = activeCardCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }));
       const cardOut = await renderCardViaServer({
         thumbnailUrl: reel.thumbnailUrl,
-        voiceBlob: overlayAudioBlob,
-        overlayNoDuck,
+        voiceBlob,
+        overlayNoDuck: !voiceBlob && sfxCuePayload.length > 0,
+        sfxCues: sfxCuePayload,
+        sfxVolume: effectiveMixerPrefs.sfxVolume,
         width,
         height,
         durationSec: duration,
@@ -1409,13 +1459,20 @@ export function ReelCanvasPreview({
         }
       }
 
-      const overlayAudioBlob = await buildOverlayAudioWav({
-        voiceBlob,
-        cues: sfxCues,
-        durationSec: duration,
-        sfxVolume: effectiveSfxPrefs.volume,
-      });
-      const overlayNoDuck = !voiceBlob && sfxCues.length > 0;
+      const activeExportCues = sfxCues.filter((c) => !c.muted);
+      const sfxCuePayload = activeExportCues
+        .filter((c) => !isCustomSfxId(c.sfxId))
+        .map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }));
+      const customSfxExportBlob =
+        reel.localVideoUrl && customSfxBlobs && activeExportCues.some((c) => isCustomSfxId(c.sfxId))
+          ? await buildCustomSfxMixWav({
+              cues: activeExportCues,
+              customBlobs: customSfxBlobs,
+              durationSec: duration,
+              sfxVolume: effectiveMixerPrefs.sfxVolume,
+            })
+          : null;
+      const overlayNoDuck = !voiceBlob && (sfxCuePayload.length > 0 || Boolean(customSfxExportBlob));
 
       // Direct staged path for YouTube/sample reels (zero browser re-upload, smooth zoompan motion + audio)
       if (!reel.localVideoUrl) {
@@ -1425,8 +1482,10 @@ export function ReelCanvasPreview({
         const staged = await stageCardRenderViaServer(
           {
             thumbnailUrl: reel.thumbnailUrl,
-            voiceBlob: overlayAudioBlob,
+            voiceBlob,
             overlayNoDuck,
+            sfxCues: sfxCuePayload,
+            sfxVolume: effectiveMixerPrefs.sfxVolume,
             width: targetDims.width,
             height: targetDims.height,
             durationSec: duration,
@@ -1492,8 +1551,14 @@ export function ReelCanvasPreview({
           const staged = await stageReelViaServer(
             {
               sourceBlob,
-              voiceBlob: overlayAudioBlob,
+              voiceBlob,
               overlayNoDuck,
+              sourceVolume: effectiveMixerPrefs.sourceVolume,
+              voiceVolume: effectiveMixerPrefs.voiceVolume,
+              musicVolume: effectiveMixerPrefs.musicVolume,
+              customSfxBlob: customSfxExportBlob,
+              sfxCues: sfxCuePayload,
+              sfxVolume: effectiveMixerPrefs.sfxVolume,
               backgroundBlob,
               backgroundMediaType,
               width: targetDims.width,

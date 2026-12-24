@@ -26,23 +26,33 @@ export interface SfxDefinition {
 
 export interface SfxCue {
   id: string;
-  sfxId: SfxId;
+  sfxId: SfxId | string;
   category: SfxCategory;
   triggerSec: number;
+  baseTriggerSec?: number;
   label: string;
   captionIndex: number;
+  muted?: boolean;
+  isCustom?: boolean;
+}
+
+export interface SfxCueOverride {
+  offsetSec?: number; // nudge delta relative to auto-synced time (-5s to +5s)
+  muted?: boolean;
+  deleted?: boolean;
 }
 
 export interface ReelSfxPrefs {
   enabled: boolean;
   autoSyncMode: SfxAutoSyncMode;
   riserEnabled: boolean;
-  riserId: SfxId;
+  riserId: SfxId | string;
   whooshEnabled: boolean;
-  whooshId: SfxId;
+  whooshId: SfxId | string;
   popEnabled: boolean;
-  popId: SfxId;
-  volume: number; // 0.1 to 1.0
+  popId: SfxId | string;
+  volume: number; // 0.0 to 1.5
+  cueOverrides?: Record<string, SfxCueOverride>;
 }
 
 export const SFX_LIBRARY: SfxDefinition[] = [
@@ -172,8 +182,12 @@ function readAllSfxPrefs(): Record<string, Partial<ReelSfxPrefs>> {
   }
 }
 
-export function getSfxDef(id: SfxId): SfxDefinition {
+export function getSfxDef(id: SfxId | string): SfxDefinition {
   return SFX_LIBRARY.find((item) => item.id === id) ?? SFX_LIBRARY[0];
+}
+
+export function isCustomSfxId(id?: string): boolean {
+  return typeof id === 'string' && id.startsWith('custom:');
 }
 
 export function readReelSfxPrefs(reelId: string): ReelSfxPrefs {
@@ -185,19 +199,27 @@ export function readReelSfxPrefs(reelId: string): ReelSfxPrefs {
     saved.autoSyncMode === 'every_caption' || saved.autoSyncMode === 'hook_only'
       ? saved.autoSyncMode
       : 'highlights';
-  const validRiser = SFX_LIBRARY.some((s) => s.id === saved.riserId && s.category === 'riser')
-    ? (saved.riserId as SfxId)
-    : DEFAULT_SFX_PREFS.riserId;
-  const validWhoosh = SFX_LIBRARY.some((s) => s.id === saved.whooshId && s.category === 'whoosh')
-    ? (saved.whooshId as SfxId)
-    : DEFAULT_SFX_PREFS.whooshId;
-  const validPop = SFX_LIBRARY.some((s) => s.id === saved.popId && s.category === 'pop')
-    ? (saved.popId as SfxId)
-    : DEFAULT_SFX_PREFS.popId;
+  const validRiser =
+    isCustomSfxId(saved.riserId) ||
+    SFX_LIBRARY.some((s) => s.id === saved.riserId && s.category === 'riser')
+      ? String(saved.riserId)
+      : DEFAULT_SFX_PREFS.riserId;
+  const validWhoosh =
+    isCustomSfxId(saved.whooshId) ||
+    SFX_LIBRARY.some((s) => s.id === saved.whooshId && s.category === 'whoosh')
+      ? String(saved.whooshId)
+      : DEFAULT_SFX_PREFS.whooshId;
+  const validPop =
+    isCustomSfxId(saved.popId) ||
+    SFX_LIBRARY.some((s) => s.id === saved.popId && s.category === 'pop')
+      ? String(saved.popId)
+      : DEFAULT_SFX_PREFS.popId;
   const safeVol =
     typeof saved.volume === 'number' && Number.isFinite(saved.volume)
-      ? Math.max(0.1, Math.min(1, saved.volume))
+      ? Math.max(0, Math.min(1.5, saved.volume))
       : DEFAULT_SFX_PREFS.volume;
+  const cueOverrides =
+    saved.cueOverrides && typeof saved.cueOverrides === 'object' ? saved.cueOverrides : {};
   return {
     enabled: Boolean(saved.enabled),
     autoSyncMode: validMode,
@@ -208,6 +230,7 @@ export function readReelSfxPrefs(reelId: string): ReelSfxPrefs {
     popEnabled: saved.popEnabled !== false,
     popId: validPop,
     volume: safeVol,
+    cueOverrides,
   };
 }
 
@@ -255,14 +278,30 @@ export function buildAutoSfxCues(
   const safeDur = Math.max(2, durationSec || 30);
   const cues: SfxCue[] = [];
   const riserDef = getSfxDef(prefs.riserId);
+  const overrides = prefs.cueOverrides ?? {};
 
   const pushCue = (cue: SfxCue) => {
-    if (cue.triggerSec < 0 || cue.triggerSec >= safeDur - 0.05) return;
+    const ov = overrides[cue.id];
+    if (ov?.deleted) return;
+    const baseTriggerSec = cue.triggerSec;
+    const adjusted = Math.max(
+      0,
+      Math.min(safeDur - 0.05, Number((baseTriggerSec + (ov?.offsetSec ?? 0)).toFixed(2)))
+    );
+    if (adjusted < 0 || adjusted >= safeDur - 0.05) return;
     // Prevent harsh stacking when two cues land within 160ms of the same category
     const duplicate = cues.some(
-      (c) => c.category === cue.category && Math.abs(c.triggerSec - cue.triggerSec) < 0.16
+      (c) => c.category === cue.category && Math.abs(c.triggerSec - adjusted) < 0.16
     );
-    if (!duplicate) cues.push(cue);
+    if (!duplicate) {
+      cues.push({
+        ...cue,
+        baseTriggerSec,
+        triggerSec: adjusted,
+        muted: Boolean(ov?.muted),
+        isCustom: isCustomSfxId(cue.sfxId),
+      });
+    }
   };
 
   captions.forEach((seg, idx) => {
@@ -520,7 +559,8 @@ function getSharedAudioContext(): AudioContext | null {
 /**
  * Plays a single royalty-free SFX asset immediately for auditioning or live preview sync.
  */
-export function playSfxPreview(sfxId: SfxId, volume = 0.6): void {
+export function playSfxPreview(sfxId: SfxId | string, volume = 0.6): void {
+  if (isCustomSfxId(sfxId)) return;
   const ctx = getSharedAudioContext();
   if (!ctx) return;
   if (ctx.state === 'suspended') {
@@ -529,7 +569,7 @@ export function playSfxPreview(sfxId: SfxId, volume = 0.6): void {
     });
   }
   const sr = ctx.sampleRate || 48000;
-  const [left, right] = synthesizeSfxStereo(sfxId, sr);
+  const [left, right] = synthesizeSfxStereo(sfxId as SfxId, sr);
   const buffer = ctx.createBuffer(2, left.length, sr);
   buffer.copyToChannel(left as Float32Array<ArrayBuffer>, 0);
   buffer.copyToChannel(right as Float32Array<ArrayBuffer>, 1);
@@ -537,10 +577,125 @@ export function playSfxPreview(sfxId: SfxId, volume = 0.6): void {
   const src = ctx.createBufferSource();
   src.buffer = buffer;
   const gain = ctx.createGain();
-  gain.gain.value = Math.max(0.05, Math.min(1, volume)) * 0.85;
+  gain.gain.value = Math.max(0.05, Math.min(1.5, volume)) * 0.85;
   src.connect(gain);
   gain.connect(ctx.destination);
   src.start();
+}
+
+export interface SfxAuditionHandle {
+  stop: () => void;
+  durationSec: number;
+  startCtxTime: number;
+  offsetSec: number;
+  loop: boolean;
+  ctx: AudioContext;
+}
+
+const waveformCache = new Map<string, number[]>();
+
+/**
+ * Extracts normalized peak amplitude bars (0..1) directly from the real synthesized
+ * stereo waveform for crisp high-DPI waveform previews.
+ */
+export function getSfxWaveformPeaks(sfxId: SfxId, barCount = 72): number[] {
+  const key = `${sfxId}:${barCount}`;
+  const cached = waveformCache.get(key);
+  if (cached) return cached;
+
+  const [left, right] = synthesizeSfxStereo(sfxId, 24000);
+  const total = left.length;
+  const count = Math.max(12, Math.min(240, Math.round(barCount)));
+  const blockSize = Math.max(1, Math.floor(total / count));
+  const raw: number[] = [];
+  let maxPeak = 0.001;
+
+  for (let b = 0; b < count; b += 1) {
+    const start = b * blockSize;
+    const end = b === count - 1 ? total : Math.min(total, start + blockSize);
+    let peak = 0;
+    for (let i = start; i < end; i += 1) {
+      const amp = Math.max(Math.abs(left[i]), Math.abs(right[i]));
+      if (amp > peak) peak = amp;
+    }
+    raw.push(peak);
+    if (peak > maxPeak) maxPeak = peak;
+  }
+
+  const normalized = raw.map((v) => Math.max(0.06, Math.min(1, v / maxPeak)));
+  waveformCache.set(key, normalized);
+  return normalized;
+}
+
+/**
+ * Plays an SFX asset with exact offset seeking, optional looping, and a live stop handle
+ * so the waveform preview modal can animate a real-time playhead.
+ */
+export function playSfxAudition(
+  sfxId: SfxId,
+  options: {
+    volume?: number;
+    offsetSec?: number;
+    loop?: boolean;
+    onEnded?: () => void;
+  } = {}
+): SfxAuditionHandle | null {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return null;
+  if (ctx.state === 'suspended') {
+    void ctx.resume().catch(() => {
+      // ignore autoplay block
+    });
+  }
+
+  const sr = ctx.sampleRate || 48000;
+  const [left, right] = synthesizeSfxStereo(sfxId, sr);
+  const buffer = ctx.createBuffer(2, left.length, sr);
+  buffer.copyToChannel(left as Float32Array<ArrayBuffer>, 0);
+  buffer.copyToChannel(right as Float32Array<ArrayBuffer>, 1);
+
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  const loop = Boolean(options.loop);
+  src.loop = loop;
+
+  const gain = ctx.createGain();
+  gain.gain.value = Math.max(0.05, Math.min(1, options.volume ?? 0.6)) * 0.85;
+  src.connect(gain);
+  gain.connect(ctx.destination);
+
+  const durationSec = buffer.duration;
+  const safeOffset = Math.max(0, Math.min(Math.max(0, durationSec - 0.02), options.offsetSec ?? 0));
+
+  let stopped = false;
+  src.onended = () => {
+    if (!stopped && !loop) {
+      stopped = true;
+      options.onEnded?.();
+    }
+  };
+
+  const startCtxTime = ctx.currentTime;
+  src.start(startCtxTime, safeOffset);
+
+  return {
+    durationSec,
+    startCtxTime,
+    offsetSec: safeOffset,
+    loop,
+    ctx,
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      try {
+        src.stop();
+        src.disconnect();
+        gain.disconnect();
+      } catch {
+        // already stopped
+      }
+    },
+  };
 }
 
 function encodeStereoWav(
@@ -635,9 +790,10 @@ export async function buildOverlayAudioWav(options: {
   // Layer every synced riser, whoosh, and pop cue at its exact timestamp
   const safeVol = Math.max(0.05, Math.min(1, sfxVolume)) * 0.85;
   for (const cue of cues) {
+    if (cue.muted || isCustomSfxId(cue.sfxId)) continue;
     const startIdx = Math.max(0, Math.round(cue.triggerSec * sampleRate));
     if (startIdx >= totalSamples) continue;
-    const [sL, sR] = synthesizeSfxStereo(cue.sfxId, sampleRate);
+    const [sL, sR] = synthesizeSfxStereo(cue.sfxId as SfxId, sampleRate);
     const endIdx = Math.min(totalSamples, startIdx + sL.length);
     for (let i = startIdx; i < endIdx; i += 1) {
       mixL[i] += sL[i - startIdx] * safeVol;

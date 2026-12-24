@@ -70,6 +70,12 @@ export interface ServerRenderOptions {
   sourceBlob: Blob;
   voiceBlob?: Blob | null;
   overlayNoDuck?: boolean;
+  sourceVolume?: number;
+  voiceVolume?: number;
+  musicVolume?: number;
+  customSfxBlob?: Blob | null;
+  sfxCues?: Array<{ sfxId: string; triggerSec: number }>;
+  sfxVolume?: number;
   backgroundBlob?: Blob | null;
   backgroundMediaType?: 'image' | 'video';
   width: number;
@@ -102,25 +108,16 @@ export interface ServerRenderResult {
 const MAX_SOURCE_BYTES = 75 * 1024 * 1024;
 const MAX_VOICE_BYTES = 25 * 1024 * 1024;
 const MAX_BG_BYTES = 60 * 1024 * 1024;
+const DIRECT_UPLOAD_LIMIT_BYTES = 12 * 1024 * 1024;
+const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 
-async function buildReelPayload(
+function buildReelMetaObject(
   options: ServerRenderOptions,
-  fmt: ExportVideoFormat
-): Promise<Uint8Array<ArrayBuffer>> {
-  const bgBytes =
-    options.backgroundBlob &&
-    options.backgroundBlob.size > 0 &&
-    options.backgroundBlob.size <= MAX_BG_BYTES
-      ? new Uint8Array(await options.backgroundBlob.arrayBuffer())
-      : new Uint8Array(0);
-  const bgMediaType =
-    options.backgroundMediaType === 'image' || options.backgroundMediaType === 'video'
-      ? options.backgroundMediaType
-      : options.backgroundBlob?.type?.startsWith('image/')
-        ? 'image'
-        : 'video';
-
-  const metaPayload = {
+  fmt: ExportVideoFormat,
+  hasBackgroundMedia: boolean,
+  bgMediaType: 'image' | 'video'
+) {
+  return {
     width: options.width,
     height: options.height,
     startSec: Math.max(0, options.startSec || 0),
@@ -133,8 +130,28 @@ async function buildReelPayload(
     burnCaptions: Boolean(options.burnCaptions),
     format: fmt,
     overlayNoDuck: Boolean(options.overlayNoDuck),
-    hasBackgroundMedia: bgBytes.byteLength > 0,
-    backgroundMediaType: bgBytes.byteLength > 0 ? bgMediaType : undefined,
+    sourceVolume:
+      typeof options.sourceVolume === 'number' && Number.isFinite(options.sourceVolume)
+        ? Math.max(0, Math.min(1.5, options.sourceVolume))
+        : undefined,
+    voiceVolume:
+      typeof options.voiceVolume === 'number' && Number.isFinite(options.voiceVolume)
+        ? Math.max(0, Math.min(1.5, options.voiceVolume))
+        : undefined,
+    musicVolume:
+      typeof options.musicVolume === 'number' && Number.isFinite(options.musicVolume)
+        ? Math.max(0, Math.min(1.5, options.musicVolume))
+        : undefined,
+    sfxCues:
+      Array.isArray(options.sfxCues) && options.sfxCues.length > 0
+        ? options.sfxCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }))
+        : undefined,
+    sfxVolume:
+      typeof options.sfxVolume === 'number' && Number.isFinite(options.sfxVolume)
+        ? Math.max(0, Math.min(1.5, options.sfxVolume))
+        : undefined,
+    hasBackgroundMedia,
+    backgroundMediaType: hasBackgroundMedia ? bgMediaType : undefined,
     captionStyle: options.captionStyle
       ? {
           fontSize: options.captionStyle.fontSize,
@@ -156,6 +173,100 @@ async function buildReelPayload(
           }))
         : [],
   };
+}
+
+async function uploadBlobInChunks(
+  uploadId: string,
+  field: 'source' | 'voice' | 'background' | 'customSfx',
+  blob: Blob
+): Promise<void> {
+  let offset = 0;
+  while (offset < blob.size) {
+    const end = Math.min(blob.size, offset + UPLOAD_CHUNK_BYTES);
+    const slice = blob.slice(offset, end);
+    const chunkRes = await fetch(
+      `/api/video/upload-chunk?uploadId=${encodeURIComponent(uploadId)}&field=${field}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: slice,
+      }
+    );
+    if (!chunkRes.ok) {
+      let errMsg = `Upload failed (${chunkRes.status})`;
+      try {
+        const errJson = (await chunkRes.json()) as { error?: string };
+        if (errJson?.error) errMsg = errJson.error;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(errMsg);
+    }
+    offset = end;
+  }
+}
+
+async function uploadReelSession(
+  options: ServerRenderOptions,
+  fmt: ExportVideoFormat
+): Promise<{ uploadId: string; meta: ReturnType<typeof buildReelMetaObject> }> {
+  const initRes = await fetch('/api/video/upload-init', { method: 'POST' });
+  if (!initRes.ok) {
+    throw new Error(`Could not start video upload (${initRes.status}).`);
+  }
+  const initData = (await initRes.json()) as { uploadId?: string };
+  if (!initData?.uploadId) {
+    throw new Error('Server did not return an upload session ID.');
+  }
+  const uploadId = initData.uploadId;
+
+  const hasBg = Boolean(
+    options.backgroundBlob &&
+      options.backgroundBlob.size > 0 &&
+      options.backgroundBlob.size <= MAX_BG_BYTES
+  );
+  const bgMediaType: 'image' | 'video' =
+    options.backgroundMediaType === 'image' || options.backgroundMediaType === 'video'
+      ? options.backgroundMediaType
+      : options.backgroundBlob?.type?.startsWith('image/')
+        ? 'image'
+        : 'video';
+
+  await uploadBlobInChunks(uploadId, 'source', options.sourceBlob);
+  if (options.voiceBlob && options.voiceBlob.size > 0 && options.voiceBlob.size <= MAX_VOICE_BYTES) {
+    await uploadBlobInChunks(uploadId, 'voice', options.voiceBlob);
+  }
+  if (hasBg && options.backgroundBlob) {
+    await uploadBlobInChunks(uploadId, 'background', options.backgroundBlob);
+  }
+  if (options.customSfxBlob && options.customSfxBlob.size > 0 && options.customSfxBlob.size <= MAX_VOICE_BYTES) {
+    await uploadBlobInChunks(uploadId, 'customSfx', options.customSfxBlob);
+  }
+
+  return {
+    uploadId,
+    meta: buildReelMetaObject(options, fmt, hasBg, bgMediaType),
+  };
+}
+
+async function buildReelPayload(
+  options: ServerRenderOptions,
+  fmt: ExportVideoFormat
+): Promise<Uint8Array<ArrayBuffer>> {
+  const bgBytes =
+    options.backgroundBlob &&
+    options.backgroundBlob.size > 0 &&
+    options.backgroundBlob.size <= MAX_BG_BYTES
+      ? new Uint8Array(await options.backgroundBlob.arrayBuffer())
+      : new Uint8Array(0);
+  const bgMediaType =
+    options.backgroundMediaType === 'image' || options.backgroundMediaType === 'video'
+      ? options.backgroundMediaType
+      : options.backgroundBlob?.type?.startsWith('image/')
+        ? 'image'
+        : 'video';
+
+  const metaPayload = buildReelMetaObject(options, fmt, bgBytes.byteLength > 0, bgMediaType);
 
   const metaBytes = new TextEncoder().encode(JSON.stringify(metaPayload));
   const voiceBytes =
@@ -218,13 +329,28 @@ export async function renderReelViaServer(options: ServerRenderOptions): Promise
 
   const fmt = normalizeExportFormat(options.format);
   const fmtMeta = getExportFormatMeta(fmt);
-  const payload = await buildReelPayload(options, fmt);
+  const estimatedBytes =
+    options.sourceBlob.size +
+    (options.voiceBlob?.size || 0) +
+    (options.backgroundBlob?.size || 0) +
+    (options.customSfxBlob?.size || 0);
 
-  const res = await fetch(`/api/video/render?format=${fmt}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: payload,
-  });
+  let res: Response;
+  if (estimatedBytes > DIRECT_UPLOAD_LIMIT_BYTES || Boolean(options.customSfxBlob?.size)) {
+    const { uploadId, meta } = await uploadReelSession(options, fmt);
+    res = await fetch(`/api/video/render-session?format=${fmt}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId, meta }),
+    });
+  } else {
+    const payload = await buildReelPayload(options, fmt);
+    res = await fetch(`/api/video/render?format=${fmt}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    });
+  }
 
   if (!res.ok) {
     let errMsg = `Server render failed (${res.status})`;
@@ -276,14 +402,29 @@ export async function stageReelViaServer(
 
   const fmt = normalizeExportFormat(options.format);
   const safeFilename = filename.replace(/\.(mp4|webm|mov|mkv|avi)$/i, '') + `.${fmt}`;
-  const payload = await buildReelPayload(options, fmt);
   const params = new URLSearchParams({ stage: '1', filename: safeFilename, format: fmt });
+  const estimatedBytes =
+    options.sourceBlob.size +
+    (options.voiceBlob?.size || 0) +
+    (options.backgroundBlob?.size || 0) +
+    (options.customSfxBlob?.size || 0);
 
-  const res = await fetch(`/api/video/render?${params.toString()}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: payload,
-  });
+  let res: Response;
+  if (estimatedBytes > DIRECT_UPLOAD_LIMIT_BYTES || Boolean(options.customSfxBlob?.size)) {
+    const { uploadId, meta } = await uploadReelSession(options, fmt);
+    res = await fetch(`/api/video/render-session?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId, meta }),
+    });
+  } else {
+    const payload = await buildReelPayload(options, fmt);
+    res = await fetch(`/api/video/render?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    });
+  }
 
   if (!res.ok) {
     let errMsg = `Server render failed (${res.status})`;
@@ -307,6 +448,8 @@ export interface ServerCardRenderOptions {
   thumbnailUrl?: string;
   voiceBlob?: Blob | null;
   overlayNoDuck?: boolean;
+  sfxCues?: Array<{ sfxId: string; triggerSec: number }>;
+  sfxVolume?: number;
   width: number;
   height: number;
   durationSec: number;
@@ -338,6 +481,14 @@ async function buildCardPayload(
     fitMode: options.fitMode || 'contain_blur',
     burnCaptions: Boolean(options.burnCaptions),
     overlayNoDuck: Boolean(options.overlayNoDuck),
+    sfxCues:
+      Array.isArray(options.sfxCues) && options.sfxCues.length > 0
+        ? options.sfxCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }))
+        : undefined,
+    sfxVolume:
+      typeof options.sfxVolume === 'number' && Number.isFinite(options.sfxVolume)
+        ? Math.max(0.05, Math.min(1, options.sfxVolume))
+        : undefined,
     format: fmt,
     captionStyle: options.captionStyle
       ? {

@@ -27,7 +27,7 @@ type Listener = (items: ReadyDownloadItem[]) => void;
 
 const MAX_STAGE_BYTES = 48 * 1024 * 1024;
 const BLOB_REVOKE_DELAY_MS = 5 * 60 * 1000;
-const MAX_VISIBLE_ITEMS = 3;
+const MAX_VISIBLE_ITEMS = 10;
 
 let readyItems: ReadyDownloadItem[] = [];
 const listeners = new Set<Listener>();

@@ -17,6 +17,7 @@ import {
   ImagePlus,
   Languages,
   Link2,
+  ListTree,
   Loader2,
   Maximize2,
   Mic,
@@ -33,7 +34,12 @@ import {
   Undo2,
   Upload,
   Volume2,
+  VolumeX,
   Wand2,
+  Waves,
+  ChevronLeft,
+  ChevronRight,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -67,6 +73,7 @@ import { readHiddenCaptionIds, setReelCaptionsVisible } from '../lib/captionPref
 import {
   buildAutoSfxCues,
   DEFAULT_SFX_PREFS,
+  isCustomSfxId,
   playSfxPreview,
   readReelSfxPrefs,
   SFX_CATEGORY_META,
@@ -75,7 +82,30 @@ import {
   type ReelSfxPrefs,
   type SfxAutoSyncMode,
   type SfxCategory,
+  type SfxCue,
+  type SfxId,
 } from '../lib/audioSfx';
+import {
+  buildCustomSfxMixWav,
+  DEFAULT_MIXER_PREFS,
+  deleteCustomSfx,
+  getCustomSfxBlob,
+  listCustomSfx,
+  playCustomSfxBlob,
+  readReelMixerPrefs,
+  saveCustomSfxFile,
+  writeReelMixerPrefs,
+  type CustomSfxRecord,
+  type ReelMixerPrefs,
+} from '../lib/customSfxStore';
+import {
+  deleteBrandKit,
+  readBrandKits,
+  saveBrandKit,
+  type BrandKit,
+} from '../lib/brandKitsStore';
+import { SfxWaveformModal } from './SfxWaveformModal';
+import { StudioTimeline } from './StudioTimeline';
 import {
   captureVideoMetadataAndThumbnail,
   isAudioFileOrMime,
@@ -84,8 +114,16 @@ import {
   type DownloadedVideoRecord,
   type SavedVideoRecord,
 } from '../lib/savedVideosStore';
-import { renderCardViaServer } from '../lib/videoRender';
-import { stageAndDownloadBlob } from '../lib/download';
+import { renderCardViaServer, stageCardRenderViaServer, stageReelViaServer } from '../lib/videoRender';
+import { registerStagedDownload, stageAndDownloadBlob } from '../lib/download';
+import {
+  formatChapterDuration,
+  formatChaptersForYouTube,
+  formatYouTubeTimestamp,
+  readStoredChapters,
+  writeStoredChapters,
+  type VideoChapter,
+} from '../lib/chaptersStore';
 
 export interface IncomingDownloadedSource {
   nonce: number;
@@ -253,6 +291,123 @@ export function StudioView({
     Record<string, { label?: string; reason: string }>
   >({});
 
+  // AI Auto-Chapters state
+  const [chaptersOpen, setChaptersOpen] = useState(false);
+  const [targetChapterCount, setTargetChapterCount] = useState<number>(0); // 0 = Auto
+  const [isGeneratingChapters, setIsGeneratingChapters] = useState(false);
+  const [chapterError, setChapterError] = useState('');
+  const [chapterNotice, setChapterNotice] = useState('');
+  const [selectedChapterId, setSelectedChapterId] = useState<string | null>(null);
+  const [copiedChapters, setCopiedChapters] = useState(false);
+  const activeChapterSource = useMemo(() => {
+    const hasImporterTranscript = sourceTranscript.trim().length >= 15;
+    if (hasImporterTranscript) {
+      return {
+        key: youtubeMeta?.videoId || sourceTitle || uploadedFileName || 'importer_video',
+        title: sourceTitle.trim() || uploadedFileName || youtubeMeta?.title || 'Current source video',
+        transcript: sourceTranscript.trim(),
+        durationSec: Math.max(10, Math.round(sourceDuration || 600)),
+        hasTranscript: true,
+      };
+    }
+    const latestProject = projects[0];
+    if (latestProject && (latestProject.transcript || '').trim().length >= 15) {
+      return {
+        key: latestProject.id,
+        title: latestProject.title,
+        transcript: latestProject.transcript.trim(),
+        durationSec: Math.max(10, Math.round(latestProject.durationSec || 600)),
+        hasTranscript: true,
+      };
+    }
+    return {
+      key: latestProject?.id || 'empty',
+      title: sourceTitle.trim() || latestProject?.title || 'No source video loaded',
+      transcript: '',
+      durationSec: Math.max(10, Math.round(sourceDuration || latestProject?.durationSec || 600)),
+      hasTranscript: false,
+    };
+  }, [sourceTranscript, sourceTitle, sourceDuration, uploadedFileName, youtubeMeta, projects]);
+  const [autoChapters, setAutoChapters] = useState<VideoChapter[]>([]);
+
+  useEffect(() => {
+    if (!activeChapterSource.key || activeChapterSource.key === 'empty') {
+      setAutoChapters([]);
+      return;
+    }
+    setAutoChapters(readStoredChapters(activeChapterSource.key));
+  }, [activeChapterSource.key]);
+
+  const handleGenerateChapters = async () => {
+    if (!activeChapterSource.hasTranscript) {
+      setChapterError('Import a long video or paste a transcript first.');
+      return;
+    }
+    setChapterError('');
+    setChapterNotice('');
+    setIsGeneratingChapters(true);
+    try {
+      const res = await fetch('/api/ai/generate-chapters', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: activeChapterSource.title,
+          transcript: activeChapterSource.transcript,
+          durationSec: activeChapterSource.durationSec,
+          targetChapters: targetChapterCount,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        chapters?: VideoChapter[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Could not generate chapters (${res.status})`);
+      }
+      const next = Array.isArray(data.chapters) ? data.chapters : [];
+      setAutoChapters(next);
+      writeStoredChapters(activeChapterSource.key, next);
+      setSelectedChapterId(next[0]?.id ?? null);
+      setChapterNotice(`Generated ${next.length} thematic chapters across ${formatTimecode(activeChapterSource.durationSec)}.`);
+    } catch (err) {
+      setChapterError(err instanceof Error ? err.message : 'Could not generate chapters.');
+    } finally {
+      setIsGeneratingChapters(false);
+    }
+  };
+
+  const handleCopyChapterTimestamps = async () => {
+    if (autoChapters.length === 0) return;
+    const text = formatChaptersForYouTube(autoChapters);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedChapters(true);
+      setChapterNotice('Copied YouTube chapter timestamps to clipboard.');
+      window.setTimeout(() => setCopiedChapters(false), 2000);
+    } catch {
+      setChapterError('Could not copy automatically. Select and copy manually.');
+    }
+  };
+
+  const handleUseChapterInImporter = (chapter: VideoChapter) => {
+    const chDuration = Math.max(5, Math.min(120, Math.round(chapter.endSec - chapter.startSec)));
+    if (!sourceTranscript.trim() && activeChapterSource.hasTranscript) {
+      setSourceTitle(activeChapterSource.title);
+      setSourceTranscript(activeChapterSource.transcript);
+      setSourceDuration(activeChapterSource.durationSec);
+    }
+    setTargetStartSec(chapter.startSec);
+    setTargetStartDraft(formatTimecode(chapter.startSec));
+    setTargetReelDurationSec(chDuration);
+    setCustomDurationDraft(String(chDuration));
+    setChaptersOpen(false);
+    setVariationsOpen(false);
+    setSourceOpen(true);
+    setStudioNotice(
+      `Loaded chapter "${chapter.title}" (${formatYouTubeTimestamp(chapter.startSec)} – ${formatYouTubeTimestamp(chapter.endSec)}). Click Generate reels when ready.`
+    );
+  };
+
   // Multi-select & delete state
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -337,6 +492,40 @@ export function StudioView({
       return next;
     });
   };
+  const [sfxModalOpen, setSfxModalOpen] = useState(false);
+  const [sfxModalInitialId, setSfxModalInitialId] = useState<string>('riser_cinematic');
+
+  // Custom uploaded SFX library (persisted locally in IndexedDB)
+  const [customSfxList, setCustomSfxList] = useState<CustomSfxRecord[]>(() =>
+    listCustomSfx(ownerId || 'local')
+  );
+  const [customSfxBlobs, setCustomSfxBlobs] = useState<Record<string, Blob>>({});
+  const [isUploadingCustomSfx, setIsUploadingCustomSfx] = useState(false);
+  const [customSfxTargetCat, setCustomSfxTargetCat] = useState<SfxCategory>('whoosh');
+  const customSfxInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Per-reel independent audio mixer prefs
+  const [activeMixerPrefs, setActiveMixerPrefs] = useState<ReelMixerPrefs>(() =>
+    activeReel ? readReelMixerPrefs(activeReel.id) : { ...DEFAULT_MIXER_PREFS }
+  );
+  const updateActiveMixerPrefs = (patch: Partial<ReelMixerPrefs>) => {
+    if (!activeReel) return;
+    setActiveMixerPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      writeReelMixerPrefs(activeReel.id, next);
+      return next;
+    });
+  };
+
+  // Custom Brand Kits (persisted locally in localStorage)
+  const [brandKits, setBrandKits] = useState<BrandKit[]>(() => readBrandKits());
+  const [kitNameDraft, setKitNameDraft] = useState('');
+  const [kitOutroDraft, setKitOutroDraft] = useState('');
+
+  // Batch export queue state
+  const [isBatchExporting, setIsBatchExporting] = useState(false);
+  const [batchExportStatus, setBatchExportStatus] = useState('');
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -344,6 +533,29 @@ export function StudioView({
     setSaveMessage(msg);
     window.setTimeout(() => setSaveMessage(''), 2600);
   };
+
+  // Hydrate custom uploaded SFX records and blobs from IndexedDB
+  useEffect(() => {
+    const safeOwner = ownerId || 'local';
+    const records = listCustomSfx(safeOwner);
+    setCustomSfxList(records);
+    let cancelled = false;
+    void (async () => {
+      const loaded: Record<string, Blob> = {};
+      for (const rec of records) {
+        try {
+          const blob = await getCustomSfxBlob(rec.id);
+          if (blob && !cancelled) loaded[rec.id] = blob;
+        } catch {
+          // ignore unreadable blob
+        }
+      }
+      if (!cancelled) setCustomSfxBlobs(loaded);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ownerId]);
 
   useEffect(() => {
     setHookOptions([]);
@@ -355,7 +567,423 @@ export function StudioView({
     setActiveDurationDraft(activeReel ? String(Math.round(activeReel.durationSec || 30)) : '');
     setActiveStartDraft(activeReel ? formatTimecode(activeReel.startSec || 0) : '00:00');
     setActiveSfxPrefs(activeReel ? readReelSfxPrefs(activeReel.id) : { ...DEFAULT_SFX_PREFS });
+    setActiveMixerPrefs(activeReel ? readReelMixerPrefs(activeReel.id) : { ...DEFAULT_MIXER_PREFS });
   }, [activeReel?.id, activeReel?.startSec, activeReel?.durationSec]);
+
+  const handleUploadCustomSfx = async (file: File, category: SfxCategory) => {
+    setIsUploadingCustomSfx(true);
+    try {
+      const rec = await saveCustomSfxFile(ownerId || 'local', file, category);
+      const fullId = `custom:${rec.id}`;
+      setCustomSfxList((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)]);
+      setCustomSfxBlobs((prev) => ({ ...prev, [rec.id]: file }));
+      if (activeReel) {
+        if (category === 'riser') {
+          updateActiveSfxPrefs({ enabled: true, riserEnabled: true, riserId: fullId });
+        } else if (category === 'whoosh') {
+          updateActiveSfxPrefs({ enabled: true, whooshEnabled: true, whooshId: fullId });
+        } else {
+          updateActiveSfxPrefs({ enabled: true, popEnabled: true, popId: fullId });
+        }
+      }
+      notify(`Saved "${rec.name}" to your ${category} SFX slot`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not upload sound effect.');
+    } finally {
+      setIsUploadingCustomSfx(false);
+    }
+  };
+
+  const handleDeleteCustomSfx = async (id: string) => {
+    const fullId = `custom:${id}`;
+    try {
+      await deleteCustomSfx(ownerId || 'local', id);
+    } catch {
+      // still update local UI state
+    }
+    setCustomSfxList((prev) => prev.filter((r) => r.id !== id));
+    setCustomSfxBlobs((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (activeReel) {
+      const patch: Partial<ReelSfxPrefs> = {};
+      if (activeSfxPrefs.riserId === fullId) patch.riserId = 'riser_cinematic';
+      if (activeSfxPrefs.whooshId === fullId) patch.whooshId = 'whoosh_soft';
+      if (activeSfxPrefs.popId === fullId) patch.popId = 'pop_crisp';
+      if (Object.keys(patch).length > 0) updateActiveSfxPrefs(patch);
+    }
+    notify('Removed custom sound effect');
+  };
+
+  const auditionCueNow = (cue: SfxCue) => {
+    const vol = Math.max(0.05, Math.min(1.5, activeMixerPrefs.sfxVolume));
+    if (isCustomSfxId(cue.sfxId)) {
+      const rawId = cue.sfxId.replace(/^custom:/, '');
+      const blob = customSfxBlobs[rawId];
+      if (blob) void playCustomSfxBlob(rawId, blob, { volume: vol });
+      return;
+    }
+    playSfxPreview(cue.sfxId as SfxId, vol);
+  };
+
+  const nudgeSfxCue = (cueId: string, deltaSec: number) => {
+    if (!activeReel) return;
+    const prevOverrides = { ...(activeSfxPrefs.cueOverrides ?? {}) };
+    const existing = prevOverrides[cueId] ?? {};
+    const nextOffset = Number(((existing.offsetSec ?? 0) + deltaSec).toFixed(2));
+    prevOverrides[cueId] = { ...existing, offsetSec: Math.max(-10, Math.min(10, nextOffset)) };
+    updateActiveSfxPrefs({ cueOverrides: prevOverrides });
+  };
+
+  const toggleMuteSfxCue = (cueId: string) => {
+    if (!activeReel) return;
+    const prevOverrides = { ...(activeSfxPrefs.cueOverrides ?? {}) };
+    const existing = prevOverrides[cueId] ?? {};
+    prevOverrides[cueId] = { ...existing, muted: !existing.muted };
+    updateActiveSfxPrefs({ cueOverrides: prevOverrides });
+  };
+
+  const deleteSfxCue = (cueId: string) => {
+    if (!activeReel) return;
+    const prevOverrides = { ...(activeSfxPrefs.cueOverrides ?? {}) };
+    prevOverrides[cueId] = { ...(prevOverrides[cueId] ?? {}), deleted: true };
+    updateActiveSfxPrefs({ cueOverrides: prevOverrides });
+  };
+
+  const resetSfxCueOverrides = () => {
+    if (!activeReel) return;
+    updateActiveSfxPrefs({ cueOverrides: {} });
+    notify('Reset SFX cues to auto-sync');
+  };
+
+  const handleSaveBrandKit = () => {
+    if (!activeReel || !kitNameDraft.trim()) return;
+    const s = activeReel.captionStyle;
+    const next = saveBrandKit({
+      name: kitNameDraft.trim().slice(0, 48),
+      fontFamily: s.fontFamily,
+      textColor: s.textColor,
+      accentColor: s.accentColor,
+      preset: s.preset,
+      alignment: s.alignment,
+      placement: s.placement,
+      animation: s.animation || 'pop',
+      brandWatermark: s.brandWatermark || '',
+      outroText: kitOutroDraft.trim().slice(0, 120),
+    });
+    setBrandKits(next);
+    setKitNameDraft('');
+    setKitOutroDraft('');
+    notify('Saved Brand Kit');
+  };
+
+  const handleApplyBrandKit = (kit: BrandKit) => {
+    if (!activeReel) return;
+    const verticalOffset =
+      kit.placement === 'top' ? 18 : kit.placement === 'center' ? 50 : 76;
+    const nextStyle = {
+      ...activeReel.captionStyle,
+      fontFamily: kit.fontFamily,
+      textColor: kit.textColor,
+      accentColor: kit.accentColor,
+      preset: kit.preset,
+      alignment: kit.alignment,
+      placement: kit.placement,
+      verticalOffset,
+      animation: kit.animation,
+      brandWatermark: kit.brandWatermark,
+    };
+    let nextCaptions = activeReel.captions;
+    const trimmedOutro = (kit.outroText || '').trim();
+    if (trimmedOutro) {
+      const dur = Math.max(5, activeReel.durationSec || 30);
+      const lastCap = nextCaptions[nextCaptions.length - 1];
+      if (!lastCap || lastCap.text.trim().toLowerCase() !== trimmedOutro.toLowerCase()) {
+        const outroStart = Number(Math.max(0, dur - 2.5).toFixed(1));
+        nextCaptions = [
+          ...nextCaptions.slice(0, 39),
+          {
+            startSec: outroStart,
+            endSec: dur,
+            text: trimmedOutro,
+            emphasisWord: trimmedOutro.split(/\s+/)[0] || '',
+          },
+        ];
+      }
+    }
+    void onUpdateReel({
+      ...activeReel,
+      captionStyle: nextStyle,
+      captions: nextCaptions,
+    });
+    notify(`Applied "${kit.name}" brand kit`);
+  };
+
+  const handleBatchGenerateFromChapters = async () => {
+    if (autoChapters.length === 0) {
+      notify('Generate chapters first before creating reels.');
+      return;
+    }
+    const baseTs = Date.now();
+    const projectId = `proj_chapters_${baseTs}`;
+    const thumbPool = [
+      sourceThumbnailUrl,
+      activeReel?.thumbnailUrl,
+      STUDIO_MEDIA.founderReel,
+      STUDIO_MEDIA.workshopReel,
+      STUDIO_MEDIA.deskReel,
+      STUDIO_MEDIA.keynoteReel,
+    ].filter((u): u is string => Boolean(u));
+
+    const projectRecord: LongVideoProject = {
+      id: projectId,
+      ownerId,
+      title: activeChapterSource.title || 'Chaptered video',
+      sourceType: uploadedVideoUrl ? 'upload' : 'transcript',
+      durationSec: Math.max(10, activeChapterSource.durationSec || 600),
+      transcript: activeChapterSource.transcript.slice(0, 14000),
+      thumbnailUrl: thumbPool[0] || STUDIO_MEDIA.longVideoThumb,
+      reelCount: autoChapters.length,
+      localVideoUrl: uploadedVideoUrl || undefined,
+      sourceIsAudio: uploadedSourceIsAudio || undefined,
+    };
+
+    const [yearStr, monthStr] = activeMonthKey.split('-');
+    const maxDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
+
+    const batchReels: ReelRecord[] = autoChapters.slice(0, 12).map((ch, idx) => {
+      const start = Math.max(0, Math.round(ch.startSec || 0));
+      const rawDur = Math.round((ch.endSec || start + 30) - start);
+      const dur = Math.max(10, Math.min(90, rawDur));
+      const end = start + dur;
+      const day = String(clampNumber(2 + ((idx * 2) % Math.max(1, maxDay - 2)), 1, maxDay)).padStart(2, '0');
+      const hookText = ch.hookIdea?.trim() || ch.title;
+      const summaryText = ch.summary?.trim() || hookText;
+      const baseStyle = activeReel?.captionStyle
+        ? { ...activeReel.captionStyle }
+        : {
+            fontFamily: '"Bebas Neue", sans-serif',
+            fontSize: 32,
+            placement: 'bottom' as CaptionPlacement,
+            verticalOffset: 76,
+            alignment: 'center' as CaptionAlignment,
+            preset: 'highlight_active' as CaptionPreset,
+            textColor: '#FFFFFF',
+            accentColor: '#3B82F6',
+            animation: 'pop' as CaptionAnimation,
+            aspectRatio: '9:16' as const,
+            fitMode: 'contain_blur' as VideoFitMode,
+            focalX: 50,
+            focalY: 45,
+            videoScale: 100,
+            brandWatermark: '',
+            audioPreset: 'studio_voice' as AudioPreset,
+          };
+
+      return {
+        id: `reel_ch_${baseTs}_${idx}`,
+        ownerId,
+        projectId,
+        title: ch.title.slice(0, 140),
+        hook: hookText.slice(0, 240),
+        description: summaryText.slice(0, 1000),
+        startSec: start,
+        endSec: end,
+        durationSec: dur,
+        thumbnailUrl: thumbPool[idx % thumbPool.length] || STUDIO_MEDIA.founderReel,
+        status: 'draft',
+        scheduledDate: `${activeMonthKey}-${day}`,
+        scheduledTime: '12:00',
+        platforms: ['instagram', 'youtube'],
+        approvalGranted: false,
+        reviewNote: '',
+        captionStyle: baseStyle,
+        captions: [
+          {
+            startSec: 0,
+            endSec: Math.min(4.5, dur * 0.45),
+            text: hookText.slice(0, 180),
+            emphasisWord: hookText.split(/\s+/)[0] || '',
+          },
+          {
+            startSec: Number(Math.min(4.5, dur * 0.45).toFixed(1)),
+            endSec: dur,
+            text: summaryText.slice(0, 200),
+            emphasisWord: ch.title.split(/\s+/)[0] || '',
+          },
+        ],
+        views: 0,
+        likes: 0,
+        comments: 0,
+        shares: 0,
+        watchRate: 0,
+        localVideoUrl: uploadedVideoUrl || undefined,
+        sourceIsAudio: uploadedSourceIsAudio || undefined,
+      };
+    });
+
+    if (uploadedVideoUrl && uploadedSourceFileRef.current) {
+      void saveSourceVideoBlob(
+        projectId,
+        ownerId,
+        uploadedSourceFileRef.current.name || uploadedFileName || 'source.mp4',
+        uploadedSourceFileRef.current
+      ).catch(() => {});
+    }
+
+    await onCreateGeneratedBatch(projectRecord, batchReels);
+    if (batchReels[0]) onSelectReel(batchReels[0].id);
+    notify(`Created ${batchReels.length} draft reels from chapters`);
+  };
+
+  const handleBatchExportSelected = async () => {
+    const targets = reels.filter((r) => selectedIds.has(r.id));
+    if (targets.length === 0 || isBatchExporting) return;
+
+    setIsBatchExporting(true);
+    let succeeded = 0;
+    let failed = 0;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const reel = targets[i];
+      setBatchExportStatus(`Exporting ${i + 1} of ${targets.length}: ${reel.title}...`);
+      try {
+        const sfxPrefs = readReelSfxPrefs(reel.id);
+        const mixer = readReelMixerPrefs(reel.id);
+        const cues = sfxPrefs.enabled
+          ? buildAutoSfxCues(reel.captions, reel.durationSec || 30, sfxPrefs).filter((c) => !c.muted)
+          : [];
+        const activeCustomCues = cues.filter((c) => isCustomSfxId(c.sfxId));
+        const customSfxBlob =
+          activeCustomCues.length > 0
+            ? await buildCustomSfxMixWav({
+                cues: activeCustomCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec })),
+                customBlobs: customSfxBlobs,
+                durationSec: reel.durationSec || 30,
+                sfxVolume: mixer.sfxVolume,
+              })
+            : null;
+        const builtInCues = cues
+          .filter((c) => !isCustomSfxId(c.sfxId))
+          .map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }));
+
+        const ratio = reel.captionStyle.aspectRatio || '9:16';
+        const dims =
+          ratio === '16:9'
+            ? { width: 1280, height: 720 }
+            : ratio === '1:1'
+              ? { width: 1080, height: 1080 }
+              : ratio === '4:5'
+                ? { width: 1080, height: 1350 }
+                : { width: 1080, height: 1920 };
+        const safeName =
+          `${reel.title || 'reel'}`
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '')
+            .slice(0, 48) || `reel-${i + 1}`;
+        const filename = `${safeName}.mp4`;
+
+        let sourceBlob: Blob | null = null;
+        if (reel.localVideoUrl) {
+          try {
+            const resp = await fetch(reel.localVideoUrl);
+            if (resp.ok) sourceBlob = await resp.blob();
+          } catch {
+            sourceBlob = null;
+          }
+        }
+
+        const staged = sourceBlob
+          ? await stageReelViaServer(
+              {
+                sourceBlob,
+                sourceVolume: mixer.sourceVolume,
+                voiceVolume: mixer.voiceVolume,
+                musicVolume: mixer.musicVolume,
+                customSfxBlob,
+                sfxCues: builtInCues,
+                sfxVolume: mixer.sfxVolume,
+                width: dims.width,
+                height: dims.height,
+                startSec: reel.startSec || 0,
+                durationSec: reel.durationSec || 30,
+                focalX: reel.captionStyle.focalX ?? 50,
+                focalY: reel.captionStyle.focalY ?? 45,
+                videoScale: reel.captionStyle.videoScale ?? 100,
+                fitMode: reel.captionStyle.fitMode || 'contain_blur',
+                audioPreset: reel.captionStyle.audioPreset || 'studio_voice',
+                burnCaptions: !hiddenCaptionIds.has(reel.id),
+                format: 'mp4',
+                captionStyle: {
+                  fontSize: reel.captionStyle.fontSize,
+                  textColor: reel.captionStyle.textColor,
+                  accentColor: reel.captionStyle.accentColor,
+                  preset: reel.captionStyle.preset,
+                  alignment: reel.captionStyle.alignment,
+                  verticalOffset: reel.captionStyle.verticalOffset,
+                  brandWatermark: reel.captionStyle.brandWatermark || '',
+                },
+                captions: reel.captions,
+              },
+              filename
+            )
+          : await stageCardRenderViaServer(
+              {
+                thumbnailUrl: reel.thumbnailUrl,
+                sfxCues: builtInCues,
+                sfxVolume: mixer.sfxVolume,
+                width: dims.width,
+                height: dims.height,
+                durationSec: Math.min(45, Math.max(3, reel.durationSec || 15)),
+                focalX: reel.captionStyle.focalX ?? 50,
+                focalY: reel.captionStyle.focalY ?? 45,
+                videoScale: reel.captionStyle.videoScale ?? 100,
+                fitMode: reel.captionStyle.fitMode || 'contain_blur',
+                burnCaptions: !hiddenCaptionIds.has(reel.id),
+                format: 'mp4',
+                captionStyle: {
+                  fontSize: reel.captionStyle.fontSize,
+                  textColor: reel.captionStyle.textColor,
+                  accentColor: reel.captionStyle.accentColor,
+                  preset: reel.captionStyle.preset,
+                  alignment: reel.captionStyle.alignment,
+                  verticalOffset: reel.captionStyle.verticalOffset,
+                  brandWatermark: reel.captionStyle.brandWatermark || '',
+                },
+                captions: reel.captions,
+              },
+              filename
+            );
+
+        registerStagedDownload({
+          id: staged.token,
+          filename: staged.filename || filename,
+          url: staged.downloadUrl,
+          sizeBytes: staged.size || 0,
+          contentType: staged.contentType || 'video/mp4',
+          durationSec: staged.durationSec,
+          hasAudio: staged.hasAudio,
+          expiresAt: staged.expiresAt,
+          autoTrigger: false,
+        });
+        succeeded += 1;
+      } catch (err) {
+        console.error('Batch export item failed:', reel.title, err);
+        failed += 1;
+      }
+    }
+
+    setIsBatchExporting(false);
+    setBatchExportStatus(
+      failed > 0
+        ? `Ready: ${succeeded} staged in Downloads (${failed} failed).`
+        : `Ready: ${succeeded} reel${succeeded === 1 ? '' : 's'} queued in Downloads tray.`
+    );
+    window.setTimeout(() => setBatchExportStatus(''), 6000);
+  };
 
   // Load a video selected from the "Downloaded videos" page straight into Studio's importer
   useEffect(() => {
@@ -1831,7 +2459,10 @@ export function StudioView({
             onClick={() => {
               setSourceOpen((o) => {
                 const next = !o;
-                if (next) setVariationsOpen(false);
+                if (next) {
+                  setVariationsOpen(false);
+                  setChaptersOpen(false);
+                }
                 return next;
               });
             }}
@@ -1843,9 +2474,38 @@ export function StudioView({
           <button
             type="button"
             onClick={() => {
+              setChaptersOpen((o) => {
+                const next = !o;
+                if (next) {
+                  setSourceOpen(false);
+                  setVariationsOpen(false);
+                }
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              chaptersOpen
+                ? 'border-blue-600 bg-blue-50 text-blue-700'
+                : 'border-slate-200/90 bg-white text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+            }`}
+          >
+            <ListTree className="w-4 h-4" />
+            Auto chapters
+            {autoChapters.length > 0 && (
+              <span className="ml-0.5 text-[11px] font-mono tabular-nums text-blue-600">
+                {autoChapters.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               setVariationsOpen((o) => {
                 const next = !o;
-                if (next) setSourceOpen(false);
+                if (next) {
+                  setSourceOpen(false);
+                  setChaptersOpen(false);
+                }
                 return next;
               });
             }}
@@ -1877,6 +2537,249 @@ export function StudioView({
           )}
         </div>
       </div>
+
+      {/* AI Auto-Chapters Generator Panel */}
+      {chaptersOpen && (
+        <section className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">AI auto-chapter generator</h2>
+              <p className="text-sm text-slate-500 mt-0.5">
+                Automatically splits long videos into sequential thematic highlights with ready-to-copy timestamps and one-click reel cut points.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setChaptersOpen(false)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-50 border border-slate-200/80 rounded-xl p-4">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-slate-900 truncate max-w-md">
+                  {activeChapterSource.title}
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 bg-white border border-slate-200 rounded px-1.5 py-0.5">
+                  {formatYouTubeTimestamp(activeChapterSource.durationSec)}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                {activeChapterSource.hasTranscript
+                  ? `${activeChapterSource.transcript.split(/\s+/).length.toLocaleString()} words ready for chapter analysis`
+                  : 'Import a YouTube link, upload a video, or paste a transcript first to generate chapters.'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg">
+                {[
+                  { value: 0, label: 'Auto' },
+                  { value: 4, label: '4' },
+                  { value: 6, label: '6' },
+                  { value: 8, label: '8' },
+                  { value: 10, label: '10' },
+                ].map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setTargetChapterCount(opt.value)}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                      targetChapterCount === opt.value
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {activeChapterSource.hasTranscript ? (
+                <button
+                  type="button"
+                  disabled={isGeneratingChapters}
+                  onClick={() => void handleGenerateChapters()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  {isGeneratingChapters ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  {isGeneratingChapters
+                    ? 'Splitting video...'
+                    : autoChapters.length > 0
+                      ? 'Regenerate chapters'
+                      : 'Generate chapters'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChaptersOpen(false);
+                    setSourceOpen(true);
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  Open importer
+                </button>
+              )}
+            </div>
+          </div>
+
+          {(chapterError || chapterNotice) && (
+            <div className="text-xs">
+              {chapterError && <span className="text-red-600 font-medium">{chapterError}</span>}
+              {!chapterError && chapterNotice && (
+                <span className="text-blue-700 font-medium">{chapterNotice}</span>
+              )}
+            </div>
+          )}
+
+          {autoChapters.length > 0 && (
+            <div className="space-y-4">
+              {/* Proportional visual chapter timeline */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <span className="font-semibold text-slate-700">Chapter timeline</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleBatchGenerateFromChapters()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-white bg-blue-600 rounded-md hover:bg-blue-700 cursor-pointer"
+                    >
+                      <Scissors className="w-3.5 h-3.5" />
+                      Create reels from all chapters
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyChapterTimestamps()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                    >
+                      {copiedChapters ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy YouTube timestamps
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoChapters([]);
+                        writeStoredChapters(activeChapterSource.key, []);
+                        setSelectedChapterId(null);
+                        setChapterNotice('');
+                      }}
+                      className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-red-600 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div className="flex w-full h-3 rounded-full overflow-hidden gap-0.5 bg-slate-100">
+                  {autoChapters.map((ch, idx) => {
+                    const total = Math.max(1, autoChapters[autoChapters.length - 1]?.endSec || activeChapterSource.durationSec);
+                    const pct = Math.max(3, ((ch.endSec - ch.startSec) / total) * 100);
+                    const palette = [
+                      'bg-blue-600',
+                      'bg-emerald-500',
+                      'bg-amber-500',
+                      'bg-slate-700',
+                      'bg-sky-500',
+                      'bg-teal-600',
+                    ];
+                    const isSelected = selectedChapterId === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        title={`${formatYouTubeTimestamp(ch.startSec)} ${ch.title}`}
+                        onClick={() => setSelectedChapterId(ch.id)}
+                        style={{ width: `${pct}%` }}
+                        className={`h-full transition-opacity cursor-pointer ${palette[idx % palette.length]} ${
+                          selectedChapterId && !isSelected ? 'opacity-45 hover:opacity-80' : 'opacity-100'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Chapter cards */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {autoChapters.map((ch, idx) => {
+                  const isSelected = selectedChapterId === ch.id;
+                  return (
+                    <div
+                      key={ch.id}
+                      onClick={() => setSelectedChapterId(ch.id)}
+                      className={`rounded-xl border p-3.5 transition-colors cursor-pointer space-y-2 ${
+                        isSelected
+                          ? 'border-blue-500 bg-blue-50/40'
+                          : 'border-slate-200/90 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[11px] font-mono font-semibold tabular-nums px-1.5 py-0.5 rounded bg-slate-900 text-white shrink-0">
+                            {formatYouTubeTimestamp(ch.startSec)}
+                          </span>
+                          <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                            – {formatYouTubeTimestamp(ch.endSec)}
+                          </span>
+                          <span className="text-[10px] font-medium text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                            {formatChapterDuration(ch.startSec, ch.endSec)}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded shrink-0">
+                          {ch.theme || `Part ${idx + 1}`}
+                        </span>
+                      </div>
+
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900 leading-snug">{ch.title}</h3>
+                        {ch.summary && (
+                          <p className="text-xs text-slate-600 mt-1 leading-relaxed">{ch.summary}</p>
+                        )}
+                      </div>
+
+                      {ch.hookIdea && (
+                        <p className="text-[11px] text-slate-500 italic border-l-2 border-blue-300 pl-2">
+                          Hook: “{ch.hookIdea}”
+                        </p>
+                      )}
+
+                      <div className="flex items-center justify-end pt-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleUseChapterInImporter(ch);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-white border border-blue-200 rounded-md hover:bg-blue-50 cursor-pointer"
+                        >
+                          <Scissors className="w-3.5 h-3.5" />
+                          Cut into reel
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Long Video Importer */}
       {sourceOpen && (
@@ -2670,38 +3573,54 @@ export function StudioView({
             </div>
 
             {selectMode && (
-              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-white">
-                <span className="text-xs font-medium text-slate-700 tabular-nums">
-                  {selectedIds.size} selected
-                </span>
-                {selectedIds.size > 0 && (
-                  confirmBulkDelete ? (
+              <div className="space-y-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-medium text-slate-700 tabular-nums">
+                    {selectedIds.size} selected
+                  </span>
+                  {selectedIds.size > 0 && (
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => void handleConfirmBulkDelete()}
-                        className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 rounded-md hover:bg-red-700 cursor-pointer"
+                        disabled={isBatchExporting}
+                        onClick={() => void handleBatchExportSelected()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md cursor-pointer"
                       >
-                        Confirm
+                        <Download className="w-3.5 h-3.5" />
+                        {isBatchExporting ? 'Exporting...' : 'Export'}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmBulkDelete(false)}
-                        className="px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
-                      >
-                        No
-                      </button>
+                      {confirmBulkDelete ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleConfirmBulkDelete()}
+                            className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 rounded-md hover:bg-red-700 cursor-pointer"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkDelete(false)}
+                            className="px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            No
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkDelete(true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
+                      )}
                     </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmBulkDelete(true)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Delete
-                    </button>
-                  )
+                  )}
+                </div>
+                {batchExportStatus && (
+                  <p className="text-[11px] font-medium text-blue-700 truncate">{batchExportStatus}</p>
                 )}
               </div>
             )}
@@ -3011,7 +3930,22 @@ export function StudioView({
               onAttachVisualMedia={onAttachVisualMedia}
               onRemoveVisualMedia={onRemoveVisualMedia}
               sfxPrefs={activeSfxPrefs}
+              mixerPrefs={activeMixerPrefs}
+              customSfxBlobs={customSfxBlobs}
             />
+
+            <div className="w-full mt-4">
+              <StudioTimeline
+                startSec={activeReel.startSec || 0}
+                durationSec={activeReel.durationSec || 30}
+                currentTimeSec={currentPlaySec}
+                captions={activeReel.captions}
+                sfxCues={activeSfxCues}
+                sfxEnabled={activeSfxPrefs.enabled}
+                onSeek={(sec) => setSeekSec(sec)}
+                onAuditionCue={auditionCueNow}
+              />
+            </div>
 
             {engagementInsights[activeReel.id] && (
               <div className="w-full mt-4 pt-3.5 border-t border-white/[0.08] text-xs text-slate-300 leading-relaxed">
@@ -3074,6 +4008,69 @@ export function StudioView({
               {/* TAB 1: Font, Size, Placement, Animation, Watermark */}
               {rightTab === 'style' && (
                 <>
+                  {/* Custom Brand Kits */}
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-800">Brand kits</span>
+                      <span className="text-[10px] text-slate-500">One-click style & outro</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {brandKits.map((kit) => (
+                        <div
+                          key={kit.id}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleApplyBrandKit(kit)}
+                            className="inline-flex items-center gap-1.5 font-semibold text-slate-800 hover:text-blue-600 cursor-pointer"
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-slate-200 shrink-0"
+                              style={{ backgroundColor: kit.accentColor }}
+                            />
+                            {kit.name}
+                          </button>
+                          {!kit.id.startsWith('kit_editorial_clean') && !kit.id.startsWith('kit_creator_bold') && (
+                            <button
+                              type="button"
+                              aria-label={`Delete ${kit.name}`}
+                              onClick={() => setBrandKits(deleteBrandKit(kit.id))}
+                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      <input
+                        type="text"
+                        value={kitNameDraft}
+                        onChange={(e) => setKitNameDraft(e.target.value)}
+                        placeholder="Kit name (e.g. Main Channel)"
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                      <input
+                        type="text"
+                        value={kitOutroDraft}
+                        onChange={(e) => setKitOutroDraft(e.target.value)}
+                        placeholder="Outro CTA text (optional)"
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!kitNameDraft.trim()}
+                      onClick={handleSaveBrandKit}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                    >
+                      <BookmarkPlus className="w-3.5 h-3.5" />
+                      Save current style as kit
+                    </button>
+                  </div>
+
                   {/* Caption Animation Picker */}
                   <div>
                     <div className="flex items-center justify-between mb-2">
@@ -4143,6 +5140,162 @@ export function StudioView({
                       Royalty-free risers, whooshes, and pops that play live in preview and mix cleanly into exported reels.
                     </p>
 
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSfxModalInitialId(activeSfxPrefs.riserId);
+                        setSfxModalOpen(true);
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 hover:border-blue-400 transition-colors cursor-pointer"
+                    >
+                      <Waves className="w-3.5 h-3.5 text-blue-600" />
+                      Open waveform preview player
+                    </button>
+
+                    {/* Upload Your Own Custom SFX File */}
+                    <div className="p-3 rounded-xl border border-fuchsia-200 bg-fuchsia-50/50 space-y-2">
+                      <input
+                        ref={customSfxInputRef}
+                        type="file"
+                        accept="audio/*,.mp3,.wav,.m4a,.ogg,.aac"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (file) void handleUploadCustomSfx(file, customSfxTargetCat);
+                        }}
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-fuchsia-900">
+                          Upload your own sound effect
+                        </span>
+                        <select
+                          aria-label="Category for uploaded sound effect"
+                          value={customSfxTargetCat}
+                          onChange={(e) => setCustomSfxTargetCat(e.target.value as SfxCategory)}
+                          className="text-[11px] px-1.5 py-0.5 border border-fuchsia-200 rounded bg-white text-slate-700"
+                        >
+                          <option value="riser">Riser slot</option>
+                          <option value="whoosh">Whoosh slot</option>
+                          <option value="pop">Pop slot</option>
+                        </select>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isUploadingCustomSfx}
+                        onClick={() => customSfxInputRef.current?.click()}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-700 disabled:opacity-50 rounded-lg cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        {isUploadingCustomSfx ? 'Saving sound...' : 'Upload MP3 / WAV / M4A'}
+                      </button>
+                      {customSfxList.length > 0 && (
+                        <div className="space-y-1 pt-1">
+                          {customSfxList.map((rec) => {
+                            const fullId = `custom:${rec.id}`;
+                            const active =
+                              activeSfxPrefs.riserId === fullId ||
+                              activeSfxPrefs.whooshId === fullId ||
+                              activeSfxPrefs.popId === fullId;
+                            return (
+                              <div
+                                key={rec.id}
+                                className={`flex items-center gap-2 p-1.5 rounded-lg border text-[11px] ${
+                                  active ? 'border-fuchsia-500 bg-white' : 'border-fuchsia-100 bg-white/80'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  aria-label={`Play ${rec.name}`}
+                                  onClick={() => {
+                                    const blob = customSfxBlobs[rec.id];
+                                    if (blob) void playCustomSfxBlob(rec.id, blob, { volume: activeMixerPrefs.sfxVolume });
+                                  }}
+                                  className="w-6 h-6 rounded bg-fuchsia-600 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                                >
+                                  <Play className="w-2.5 h-2.5 fill-current ml-0.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const slot = rec.category === 'custom' ? customSfxTargetCat : rec.category;
+                                    if (slot === 'riser') updateActiveSfxPrefs({ enabled: true, riserEnabled: true, riserId: fullId });
+                                    else if (slot === 'whoosh') updateActiveSfxPrefs({ enabled: true, whooshEnabled: true, whooshId: fullId });
+                                    else updateActiveSfxPrefs({ enabled: true, popEnabled: true, popId: fullId });
+                                    notify(`"${rec.name}" synced to ${slot}s`);
+                                  }}
+                                  className="min-w-0 flex-1 text-left truncate font-medium text-slate-800 cursor-pointer"
+                                >
+                                  {rec.name}
+                                </button>
+                                <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                                  {rec.durationSec.toFixed(1)}s
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`Inspect ${rec.name} waveform`}
+                                  onClick={() => {
+                                    setSfxModalInitialId(fullId);
+                                    setSfxModalOpen(true);
+                                  }}
+                                  className="p-1 text-slate-400 hover:text-fuchsia-700 cursor-pointer"
+                                >
+                                  <Waves className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Delete ${rec.name}`}
+                                  onClick={() => void handleDeleteCustomSfx(rec.id)}
+                                  className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Independent Audio Mixer Sliders */}
+                    <div className="p-3 rounded-xl border border-slate-200 bg-white space-y-2.5">
+                      <span className="text-[11px] font-semibold text-slate-800 flex items-center gap-1.5">
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
+                        Audio mixer
+                      </span>
+                      {(
+                        [
+                          { key: 'sourceVolume', label: 'Original audio' },
+                          { key: 'voiceVolume', label: 'Voiceover' },
+                          { key: 'musicVolume', label: 'Ambient music' },
+                          { key: 'sfxVolume', label: 'Sound effects' },
+                        ] as Array<{ key: keyof ReelMixerPrefs; label: string }>
+                      ).map((row) => (
+                        <div key={row.key} className="space-y-0.5">
+                          <div className="flex items-center justify-between text-[10.5px]">
+                            <span className="text-slate-600">{row.label}</span>
+                            <span className="font-mono tabular-nums text-slate-700 font-semibold">
+                              {Math.round(activeMixerPrefs[row.key] * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={150}
+                            step={5}
+                            aria-label={`${row.label} volume`}
+                            value={Math.round(activeMixerPrefs[row.key] * 100)}
+                            onChange={(e) => {
+                              const nextVal = Math.max(0, Math.min(1.5, Number(e.target.value) / 100));
+                              updateActiveMixerPrefs({ [row.key]: nextVal });
+                              if (row.key === 'sfxVolume') updateActiveSfxPrefs({ volume: nextVal });
+                            }}
+                            className="w-full accent-blue-600 cursor-pointer"
+                          />
+                        </div>
+                      ))}
+                    </div>
+
                     <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
                       <div className="space-y-1.5">
                         <span className="block text-[11px] font-medium text-slate-600">
@@ -4303,6 +5456,18 @@ export function StudioView({
                                       {sfx.description}
                                     </span>
                                   </button>
+                                  <button
+                                    type="button"
+                                    title={`Inspect ${sfx.name} waveform`}
+                                    aria-label={`Inspect ${sfx.name} waveform`}
+                                    onClick={() => {
+                                      setSfxModalInitialId(sfx.id);
+                                      setSfxModalOpen(true);
+                                    }}
+                                    className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition-colors shrink-0 cursor-pointer"
+                                  >
+                                    <Waves className="w-3.5 h-3.5" />
+                                  </button>
                                 </div>
                               );
                             })}
@@ -4311,29 +5476,37 @@ export function StudioView({
                       );
                     })}
 
-                    {/* Live synced highlight cues list */}
+                    {/* Live synced highlight cues list with manual nudge, mute & delete */}
                     {activeSfxPrefs.enabled && (
                       <div className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] font-semibold text-slate-800">
                             Synced highlight cues ({activeSfxCues.length})
                           </span>
-                          <span className="text-[10px] text-slate-500">
-                            Click time to jump
-                          </span>
+                          {Object.keys(activeSfxPrefs.cueOverrides ?? {}).length > 0 && (
+                            <button
+                              type="button"
+                              onClick={resetSfxCueOverrides}
+                              className="text-[10px] font-medium text-blue-600 hover:underline cursor-pointer"
+                            >
+                              Reset auto
+                            </button>
+                          )}
                         </div>
                         {activeSfxCues.length === 0 ? (
                           <p className="text-[11px] text-slate-500">
                             Add highlight words in the Captions tab or enable a sound category above.
                           </p>
                         ) : (
-                          <div className="max-h-40 overflow-y-auto studio-scroll space-y-1 pr-0.5">
+                          <div className="max-h-52 overflow-y-auto studio-scroll space-y-1 pr-0.5">
                             {activeSfxCues.map((cue) => {
                               const catMeta = SFX_CATEGORY_META[cue.category];
                               return (
                                 <div
                                   key={cue.id}
-                                  className="flex items-center gap-2 py-1 px-1.5 rounded-md hover:bg-slate-50 text-[11px]"
+                                  className={`flex items-center gap-1.5 py-1 px-1.5 rounded-md hover:bg-slate-50 text-[11px] ${
+                                    cue.muted ? 'opacity-50' : ''
+                                  }`}
                                 >
                                   <button
                                     type="button"
@@ -4342,19 +5515,59 @@ export function StudioView({
                                   >
                                     {formatTimecode(cue.triggerSec)}
                                   </button>
-                                  <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${catMeta.badgeClass}`}>
-                                    {catMeta.shortLabel}
+                                  <span className={`px-1 py-0.5 rounded border text-[9.5px] font-semibold shrink-0 ${
+                                    cue.isCustom
+                                      ? 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200'
+                                      : catMeta.badgeClass
+                                  }`}>
+                                    {cue.isCustom ? 'Custom' : catMeta.shortLabel}
                                   </span>
                                   <span className="min-w-0 flex-1 truncate text-slate-700">
                                     {cue.label}
                                   </span>
                                   <button
                                     type="button"
+                                    title="Nudge -0.25s"
+                                    aria-label="Nudge cue earlier"
+                                    onClick={() => nudgeSfxCue(cue.id, -0.25)}
+                                    className="p-0.5 text-slate-400 hover:text-slate-900 cursor-pointer shrink-0"
+                                  >
+                                    <ChevronLeft className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Nudge +0.25s"
+                                    aria-label="Nudge cue later"
+                                    onClick={() => nudgeSfxCue(cue.id, 0.25)}
+                                    className="p-0.5 text-slate-400 hover:text-slate-900 cursor-pointer shrink-0"
+                                  >
+                                    <ChevronRight className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title={cue.muted ? 'Unmute cue' : 'Mute cue'}
+                                    aria-label={cue.muted ? 'Unmute cue' : 'Mute cue'}
+                                    onClick={() => toggleMuteSfxCue(cue.id)}
+                                    className="p-0.5 text-slate-400 hover:text-amber-600 cursor-pointer shrink-0"
+                                  >
+                                    {cue.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                                  </button>
+                                  <button
+                                    type="button"
                                     aria-label={`Play ${cue.label}`}
-                                    onClick={() => playSfxPreview(cue.sfxId, activeSfxPrefs.volume)}
-                                    className="p-1 text-slate-500 hover:text-blue-600 cursor-pointer shrink-0"
+                                    onClick={() => auditionCueNow(cue)}
+                                    className="p-0.5 text-slate-500 hover:text-blue-600 cursor-pointer shrink-0"
                                   >
                                     <Play className="w-3 h-3 fill-current" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Delete cue"
+                                    aria-label={`Delete ${cue.label}`}
+                                    onClick={() => deleteSfxCue(cue.id)}
+                                    className="p-0.5 text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
                                   </button>
                                 </div>
                               );
@@ -4844,6 +6057,19 @@ export function StudioView({
           </section>
         </div>
       )}
+
+      <SfxWaveformModal
+        open={sfxModalOpen}
+        initialSfxId={sfxModalInitialId}
+        prefs={activeSfxPrefs}
+        customSfxList={customSfxList}
+        customSfxBlobs={customSfxBlobs}
+        onUploadCustomSfx={handleUploadCustomSfx}
+        onDeleteCustomSfx={handleDeleteCustomSfx}
+        onClose={() => setSfxModalOpen(false)}
+        onUpdatePrefs={updateActiveSfxPrefs}
+        onNotify={notify}
+      />
     </div>
   );
 }
