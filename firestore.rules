@@ -51,7 +51,7 @@ service cloud.firestore {
         && data.ownerId == userId
         && data.ownerId == request.auth.uid
         && data.platform is string
-        && data.platform in ['instagram', 'youtube', 'tiktok', 'linkedin']
+        && data.platform in ['facebook', 'mojo', 'instagram', 'youtube', 'tiktok', 'linkedin', 'snapchat']
         && data.handle is string
         && data.handle.size() >= 1
         && data.handle.size() <= 80
@@ -134,7 +134,7 @@ service cloud.firestore {
         && style.textColor.matches('^#[0-9a-fA-F]{6}$')
         && style.accentColor is string
         && style.accentColor.matches('^#[0-9a-fA-F]{6}$')
-        && (!('animation' in style) || (style.animation is string && style.animation in ['none', 'pop', 'slide_up', 'bounce', 'typewriter', 'karaoke', 'fade']))
+        && (!('animation' in style) || (style.animation is string && style.animation in ['none', 'pop', 'slide_up', 'slide_left', 'bounce', 'zoom_out', 'blur_in', 'flip', 'glow', 'shake', 'wave', 'typewriter', 'karaoke', 'fade']))
         && (!('aspectRatio' in style) || (style.aspectRatio is string && style.aspectRatio in ['9:16', '16:9', '1:1', '4:5']))
         && (!('fitMode' in style) || (style.fitMode is string && style.fitMode in ['cover', 'contain_blur']))
         && (!('focalX' in style) || (style.focalX is number && style.focalX >= 0 && style.focalX <= 100))
@@ -191,8 +191,8 @@ service cloud.firestore {
         && data.scheduledTime.size() == 5
         && data.scheduledTime.matches('^[0-9]{2}:[0-9]{2}$')
         && data.platforms is list
-        && data.platforms.size() <= 4
-        && data.platforms.hasOnly(['instagram', 'youtube', 'tiktok', 'linkedin'])
+        && data.platforms.size() <= 7
+        && data.platforms.hasOnly(['facebook', 'mojo', 'instagram', 'youtube', 'tiktok', 'linkedin', 'snapchat'])
         && data.approvalGranted is bool
         && (data.status in ['draft', 'pending_approval'] || data.approvalGranted == true)
         && data.reviewNote is string

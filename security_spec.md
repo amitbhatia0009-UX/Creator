@@ -6,7 +6,7 @@
 - PII (`email`, `displayName`, `photoURL`) resides exclusively in `/users/{userId}/profile/{docId}` and is unreadable by any other user.
 - Document IDs are strictly validated with `^[a-zA-Z0-9_\-]+$` and bounded to `<= 128` chars.
 - Timestamps (`createdAt`, `updatedAt`) MUST equal `request.time` on creation/update; `createdAt` is immutable on update.
-- `platforms` array on reels is strictly bounded to `<= 4` items and checked against the explicit allowlist `['instagram', 'youtube', 'tiktok', 'linkedin']`.
+- `platforms` array on reels is strictly bounded to `<= 7` items and checked against the explicit allowlist `['facebook', 'mojo', 'instagram', 'youtube', 'tiktok', 'linkedin', 'snapchat']`.
 - `captions` array on reels is strictly bounded to `<= 40` items.
 - Reel status follows explicit values `['draft', 'pending_approval', 'approved', 'published']`, and `approvalGranted` MUST be `true` when transitioning to `approved` or `published`.
 - Once a reel reaches terminal state `published`, its core media/schedule/approval state cannot be rewritten by client mutations (only metric updates? Actually keep published reels locked against status regression and content alteration).

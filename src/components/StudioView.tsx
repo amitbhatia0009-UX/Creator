@@ -14,7 +14,10 @@ import {
   ExternalLink,
   FileAudio,
   Film,
+  GripHorizontal,
+  Image as ImageIcon,
   ImagePlus,
+  Keyboard,
   Languages,
   Link2,
   ListTree,
@@ -26,13 +29,16 @@ import {
   Plus,
   RotateCcw,
   Scissors,
+  Search,
   Send,
+  Shapes,
   Sparkles,
   Square,
   Trash2,
   Type,
   Undo2,
   Upload,
+  Video as VideoIcon,
   Volume2,
   VolumeX,
   Wand2,
@@ -104,10 +110,18 @@ import {
   type BrandKit,
 } from '../lib/brandKitsStore';
 import { SfxWaveformModal } from './SfxWaveformModal';
-import { StudioTimeline } from './StudioTimeline';
+import { KeyboardShortcutsModal } from './KeyboardShortcutsModal';
+import { StudioTimeline, type TimelineSfxOption } from './StudioTimeline';
 import { AudioMixerPanel } from './AudioMixerPanel';
 import { FeatureHelpBanner } from './FeatureHelpBanner';
 import type { FeatureGuideId } from '../lib/featureGuides';
+import {
+  readReelBroll,
+  writeReelBroll,
+  type BrollCandidate,
+  type BrollClip,
+  type BrollPreference,
+} from '../lib/brollStore';
 import {
   captureVideoMetadataAndThumbnail,
   isAudioFileOrMime,
@@ -530,6 +544,189 @@ export function StudioView({
   const [isBatchExporting, setIsBatchExporting] = useState(false);
   const [batchExportStatus, setBatchExportStatus] = useState('');
 
+  // Timeline selected sound effect state
+  const [selectedTimelineCueId, setSelectedTimelineCueId] = useState<string | null>(null);
+
+  // Timeline hide & height scale (persisted locally)
+  const [timelineHidden, setTimelineHidden] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('reel_creator_timeline_hidden_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [timelineHeightScale, setTimelineHeightScale] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('reel_creator_timeline_height_v1'));
+      return Number.isFinite(saved) && saved >= 0.75 && saved <= 2.6 ? saved : 1;
+    } catch {
+      return 1;
+    }
+  });
+
+  // Right-side panel height (px or 'auto', persisted locally)
+  const [rightPanelHeight, setRightPanelHeight] = useState<number | 'auto'>(() => {
+    try {
+      const raw = window.localStorage.getItem('reel_creator_right_panel_height_v1');
+      if (raw === 'auto') return 'auto';
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 360 && n <= 1200 ? n : 660;
+    } catch {
+      return 660;
+    }
+  });
+  const rightPanelDragRef = useRef<{ y: number; height: number } | null>(null);
+
+  const toggleTimelineHidden = () => {
+    setTimelineHidden((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('reel_creator_timeline_hidden_v1', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const changeTimelineHeightScale = (nextScale: number) => {
+    const clamped = Math.max(0.75, Math.min(2.6, Number(nextScale) || 1));
+    setTimelineHeightScale(clamped);
+    try {
+      window.localStorage.setItem('reel_creator_timeline_height_v1', String(clamped));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const changeRightPanelHeight = (nextHeight: number | 'auto') => {
+    const value =
+      nextHeight === 'auto'
+        ? 'auto'
+        : Math.max(360, Math.min(1200, Math.round(Number(nextHeight) || 660)));
+    setRightPanelHeight(value);
+    try {
+      window.localStorage.setItem('reel_creator_right_panel_height_v1', String(value));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  // Keyboard shortcuts modal, play toggle signal, and Undo/Redo edit history
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [playToggleSeq, setPlayToggleSeq] = useState(0);
+  const undoStackRef = useRef<ReelRecord[]>([]);
+  const redoStackRef = useRef<ReelRecord[]>([]);
+  const lastHistoryReelRef = useRef<ReelRecord | null>(null);
+  const lastHistorySigRef = useRef<string>('');
+  const skipNextHistoryRef = useRef<boolean>(false);
+  const [historyTick, setHistoryTick] = useState(0);
+
+  const getReelHistorySig = (reel: ReelRecord): string =>
+    JSON.stringify({
+      title: reel.title,
+      startSec: reel.startSec,
+      endSec: reel.endSec,
+      durationSec: reel.durationSec,
+      captions: reel.captions,
+      captionStyle: reel.captionStyle,
+      platforms: reel.platforms,
+      description: reel.description,
+    });
+
+  useEffect(() => {
+    if (!activeReel) {
+      lastHistoryReelRef.current = null;
+      lastHistorySigRef.current = '';
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      return;
+    }
+    const sig = getReelHistorySig(activeReel);
+    if (!lastHistoryReelRef.current || lastHistoryReelRef.current.id !== activeReel.id) {
+      lastHistoryReelRef.current = activeReel;
+      lastHistorySigRef.current = sig;
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      setHistoryTick((t) => t + 1);
+      return;
+    }
+    if (sig === lastHistorySigRef.current) return;
+    if (skipNextHistoryRef.current) {
+      skipNextHistoryRef.current = false;
+    } else {
+      undoStackRef.current = [...undoStackRef.current.slice(-29), lastHistoryReelRef.current];
+      redoStackRef.current = [];
+      setHistoryTick((t) => t + 1);
+    }
+    lastHistoryReelRef.current = activeReel;
+    lastHistorySigRef.current = sig;
+  }, [activeReel]);
+
+  const handleUndoEdit = () => {
+    if (!activeReel || undoStackRef.current.length === 0) return;
+    const prev = undoStackRef.current[undoStackRef.current.length - 1];
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    redoStackRef.current = [...redoStackRef.current.slice(-29), activeReel];
+    skipNextHistoryRef.current = true;
+    setHistoryTick((t) => t + 1);
+    void onUpdateReel(prev);
+    notify('Undid last edit');
+  };
+
+  const handleRedoEdit = () => {
+    if (!activeReel || redoStackRef.current.length === 0) return;
+    const next = redoStackRef.current[redoStackRef.current.length - 1];
+    redoStackRef.current = redoStackRef.current.slice(0, -1);
+    undoStackRef.current = [...undoStackRef.current.slice(-29), activeReel];
+    skipNextHistoryRef.current = true;
+    setHistoryTick((t) => t + 1);
+    void onUpdateReel(next);
+    notify('Redid edit');
+  };
+
+  const hotkeyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => hotkeyHandlerRef.current(e);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Automated B-roll Finder & Free Stock Browser state
+  const [brollOpen, setBrollOpen] = useState(false);
+  const [brollPreference, setBrollPreference] = useState<BrollPreference>('mix');
+  const [activeBrollClips, setActiveBrollClips] = useState<BrollClip[]>(() =>
+    activeReel ? readReelBroll(activeReel.id) : []
+  );
+  const [brollLibrary, setBrollLibrary] = useState<BrollCandidate[]>([]);
+  const [brollSearchQuery, setBrollSearchQuery] = useState('');
+  const [brollLibraryFilter, setBrollLibraryFilter] = useState<'all' | 'video' | 'image' | 'vector'>('all');
+  const [brollProvider, setBrollProvider] = useState('');
+  const [isSearchingStock, setIsSearchingStock] = useState(false);
+  const [isFindingBroll, setIsFindingBroll] = useState(false);
+  const [brollError, setBrollError] = useState('');
+  const [brollNotice, setBrollNotice] = useState('');
+  const brollUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [brollUploadTargetId, setBrollUploadTargetId] = useState<string | null>(null);
+
+  const timelineSfxOptions = useMemo<TimelineSfxOption[]>(() => {
+    const builtIns: TimelineSfxOption[] = SFX_LIBRARY.map((s) => ({
+      id: s.id,
+      name: s.name,
+      category: s.category,
+      isCustom: false,
+      durationLabel: `${s.durationSec.toFixed(1)}s`,
+    }));
+    const customs: TimelineSfxOption[] = customSfxList.map((rec) => ({
+      id: `custom:${rec.id}`,
+      name: rec.name,
+      category: 'custom',
+      isCustom: true,
+      durationLabel: rec.durationSec ? `${rec.durationSec.toFixed(1)}s` : 'custom',
+    }));
+    return [...builtIns, ...customs];
+  }, [customSfxList]);
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -572,6 +769,10 @@ export function StudioView({
     setActiveStartDraft(activeReel ? formatTimecode(activeReel.startSec || 0) : '00:00');
     setActiveSfxPrefs(activeReel ? readReelSfxPrefs(activeReel.id) : { ...DEFAULT_SFX_PREFS });
     setActiveMixerPrefs(activeReel ? readReelMixerPrefs(activeReel.id) : { ...DEFAULT_MIXER_PREFS });
+    setActiveBrollClips(activeReel ? readReelBroll(activeReel.id) : []);
+    setSelectedTimelineCueId(null);
+    setBrollError('');
+    setBrollNotice('');
   }, [activeReel?.id, activeReel?.startSec, activeReel?.durationSec]);
 
   const handleUploadCustomSfx = async (file: File, category: SfxCategory) => {
@@ -654,11 +855,231 @@ export function StudioView({
     const prevOverrides = { ...(activeSfxPrefs.cueOverrides ?? {}) };
     prevOverrides[cueId] = { ...(prevOverrides[cueId] ?? {}), deleted: true };
     updateActiveSfxPrefs({ cueOverrides: prevOverrides });
+    setSelectedTimelineCueId((prev) => (prev === cueId ? null : prev));
+    notify('Removed sound effect from timeline');
+  };
+
+  const changeSfxCueEffect = (cueId: string, nextSfxId: string) => {
+    if (!activeReel) return;
+    const prevOverrides = { ...(activeSfxPrefs.cueOverrides ?? {}) };
+    prevOverrides[cueId] = { ...(prevOverrides[cueId] ?? {}), sfxId: nextSfxId, muted: false };
+    updateActiveSfxPrefs({ cueOverrides: prevOverrides });
+    const vol = Math.max(0.05, Math.min(1.5, activeMixerPrefs.sfxVolume));
+    if (isCustomSfxId(nextSfxId)) {
+      const rawId = nextSfxId.replace(/^custom:/, '');
+      const blob = customSfxBlobs[rawId];
+      if (blob) void playCustomSfxBlob(rawId, blob, { volume: vol });
+    } else {
+      playSfxPreview(nextSfxId as SfxId, vol);
+    }
+    notify('Updated sound effect');
+  };
+
+  const handleToggleAllSfx = () => {
+    if (!activeReel) return;
+    if (activeSfxPrefs.enabled) {
+      updateActiveSfxPrefs({ enabled: false });
+      setSelectedTimelineCueId(null);
+      notify('Disabled all audio SFX sounds');
+    } else {
+      const prevOverrides = { ...(activeSfxPrefs.cueOverrides ?? {}) };
+      for (const [id, ov] of Object.entries(prevOverrides)) {
+        if (ov && ov.muted) {
+          prevOverrides[id] = { ...ov, muted: false };
+        }
+      }
+      updateActiveSfxPrefs({
+        enabled: true,
+        riserEnabled: true,
+        whooshEnabled: true,
+        popEnabled: true,
+        cueOverrides: prevOverrides,
+      });
+      notify('Enabled all audio SFX sounds');
+    }
+  };
+
+  const updateBrollList = (nextClips: BrollClip[]) => {
+    if (!activeReel) return;
+    setActiveBrollClips(nextClips);
+    writeReelBroll(activeReel.id, nextClips);
+  };
+
+  const deriveStockSeedQuery = () => {
+    const captionWord = activeReel?.captions?.find((c) => c.emphasisWord?.trim())?.emphasisWord?.trim();
+    if (captionWord && captionWord.length >= 3) return captionWord;
+    const titleWords = String(activeReel?.title || '')
+      .replace(/[^a-zA-Z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !/^(with|from|this|that|your|about|into|video|reel|clip|part)$/i.test(w));
+    return titleWords.slice(0, 2).join(' ') || 'workspace';
+  };
+
+  const handleSearchFreeStock = async (
+    overrideQuery?: string,
+    overrideType?: 'all' | 'photo' | 'video' | 'vector'
+  ) => {
+    const q = (overrideQuery ?? brollSearchQuery).trim() || deriveStockSeedQuery();
+    setBrollSearchQuery(q);
+    const typeFilter = overrideType ?? (brollLibraryFilter === 'image' ? 'photo' : brollLibraryFilter);
+    setIsSearchingStock(true);
+    setBrollError('');
+    try {
+      const res = await fetch('/api/broll/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q, mediaType: typeFilter }),
+      });
+      const data = (await res.json()) as {
+        items?: BrollCandidate[];
+        provider?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Could not search free stock media.');
+      const items = Array.isArray(data.items) ? data.items : [];
+      setBrollLibrary(items);
+      if (data.provider) setBrollProvider(data.provider);
+      setBrollNotice(
+        items.length > 0
+          ? `Found ${items.length} free stock item${items.length === 1 ? '' : 's'} for "${q}". Click any item to insert it at the playhead.`
+          : `No free stock matches for "${q}". Try a simpler keyword.`
+      );
+    } catch (err) {
+      setBrollError(err instanceof Error ? err.message : 'Stock search failed.');
+    } finally {
+      setIsSearchingStock(false);
+    }
+  };
+
+  const handleInsertBrollCandidate = (item: BrollCandidate) => {
+    if (!activeReel) return;
+    const dur = Math.max(5, activeReel.durationSec || 30);
+    const startSec = Number(Math.max(0, Math.min(dur - 1.5, currentPlaySec)).toFixed(2));
+    const endSec = Number(Math.min(dur, startSec + 3).toFixed(2));
+    const clip: BrollClip = {
+      id: `broll_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      keyword: (item.keyword || item.title || 'B-roll').slice(0, 32),
+      query: item.keyword || brollSearchQuery || item.title,
+      captionText: item.title,
+      reason: `Inserted from ${item.source}`,
+      startSec,
+      endSec,
+      mediaType: item.mediaType,
+      url: item.url,
+      thumbnailUrl: item.thumbnailUrl || item.url,
+      title: item.title,
+      source: item.source,
+      enabled: true,
+      alternates: brollLibrary.filter((c) => c.url !== item.url && c.mediaType === item.mediaType).slice(0, 4),
+    };
+    updateBrollList([...activeBrollClips, clip]);
+    setSeekSec(startSec);
+    setBrollNotice(`Inserted ${item.mediaType === 'vector' ? 'vector' : item.mediaType} "${clip.keyword}" at ${formatTimecode(startSec)}.`);
+    notify(`Inserted ${item.mediaType} at ${formatTimecode(startSec)}`);
+  };
+
+  const handleFindBroll = async () => {
+    if (!activeReel) return;
+    if (!activeReel.captions || activeReel.captions.length === 0) {
+      setBrollError('Add captions first for AI highlight matching, or use the free stock search bar below.');
+      return;
+    }
+    setIsFindingBroll(true);
+    setBrollError('');
+    setBrollNotice('');
+    try {
+      const res = await fetch('/api/ai/find-broll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: activeReel.title,
+          captions: activeReel.captions,
+          durationSec: activeReel.durationSec || 30,
+          mediaPreference: brollPreference,
+        }),
+      });
+      const data = (await res.json()) as {
+        clips?: BrollClip[];
+        library?: BrollCandidate[];
+        provider?: string;
+        error?: string;
+      };
+      if (!res.ok || (!Array.isArray(data.clips) && !Array.isArray(data.library))) {
+        throw new Error(data.error || 'No matching stock B-roll found.');
+      }
+      if (Array.isArray(data.clips) && data.clips.length > 0) {
+        updateBrollList(data.clips);
+        setSeekSec(data.clips[0].startSec);
+      }
+      if (Array.isArray(data.library) && data.library.length > 0) {
+        setBrollLibrary(data.library);
+      }
+      if (data.provider) setBrollProvider(data.provider);
+      const countClips = Array.isArray(data.clips) ? data.clips.length : 0;
+      const countLib = Array.isArray(data.library) ? data.library.length : 0;
+      setBrollNotice(
+        `Added ${countClips} cutaway${countClips === 1 ? '' : 's'} and loaded ${countLib} free stock images, vectors, and videos from ${data.provider || 'stock library'}.`
+      );
+    } catch (err) {
+      setBrollError(err instanceof Error ? err.message : 'B-roll search failed.');
+    } finally {
+      setIsFindingBroll(false);
+    }
+  };
+
+  const handleSwapBrollAlternate = (clipId: string) => {
+    const next = activeBrollClips.map((clip) => {
+      if (clip.id !== clipId || !clip.alternates || clip.alternates.length === 0) return clip;
+      const [firstAlt, ...restAlts] = clip.alternates;
+      return {
+        ...clip,
+        mediaType: firstAlt.mediaType,
+        url: firstAlt.url,
+        thumbnailUrl: firstAlt.thumbnailUrl || firstAlt.url,
+        title: firstAlt.title,
+        source: firstAlt.source,
+        alternates: [
+          ...restAlts,
+          {
+            mediaType: clip.mediaType,
+            url: clip.url,
+            thumbnailUrl: clip.thumbnailUrl,
+            title: clip.title,
+            source: clip.source,
+          },
+        ],
+      };
+    });
+    updateBrollList(next);
+    notify('Swapped B-roll clip');
+  };
+
+  const handleUploadCustomBroll = (file: File, clipId: string) => {
+    const isVideo = file.type.startsWith('video/');
+    const isVector = file.type === 'image/svg+xml' || /\.svg$/i.test(file.name);
+    const url = URL.createObjectURL(file);
+    const nextMediaType: BrollClip['mediaType'] = isVideo ? 'video' : isVector ? 'vector' : 'image';
+    const next = activeBrollClips.map((clip) =>
+      clip.id === clipId
+        ? {
+            ...clip,
+            mediaType: nextMediaType,
+            url,
+            thumbnailUrl: isVideo ? clip.thumbnailUrl : url,
+            title: file.name,
+            source: 'Custom upload',
+            enabled: true,
+          }
+        : clip
+    );
+    updateBrollList(next);
+    notify(`Replaced B-roll with ${file.name}`);
   };
 
   const resetSfxCueOverrides = () => {
     if (!activeReel) return;
     updateActiveSfxPrefs({ cueOverrides: {} });
+    setSelectedTimelineCueId(null);
     notify('Reset SFX cues to auto-sync');
   };
 
@@ -1375,9 +1796,9 @@ export function StudioView({
         const day = String(clampNumber(Number(item.suggestedDay || 2 + ((idx * 3) % Math.max(1, maxDay - 2))), 1, maxDay)).padStart(2, '0');
         const validPlatforms = (item.recommendedPlatforms || ['instagram'])
           .filter((p): p is SocialPlatform =>
-            ['instagram', 'youtube', 'tiktok', 'linkedin'].includes(p)
+            ['facebook', 'mojo', 'instagram', 'youtube', 'tiktok', 'linkedin', 'snapchat'].includes(p)
           )
-          .slice(0, 4);
+          .slice(0, 7);
 
         const rawCaps = (item.captions || []).slice(0, 40);
         const rawMaxEnd = rawCaps.reduce((mx, seg) => Math.max(mx, Number(seg.endSec || 0)), 0);
@@ -2016,9 +2437,9 @@ export function StudioView({
           : activeReel?.captionStyle.aspectRatio || '9:16';
         const validPlatforms = (item.recommendedPlatforms || ['instagram'])
           .filter((p): p is SocialPlatform =>
-            ['instagram', 'youtube', 'tiktok', 'linkedin'].includes(p)
+            ['facebook', 'mojo', 'instagram', 'youtube', 'tiktok', 'linkedin', 'snapchat'].includes(p)
           )
-          .slice(0, 4);
+          .slice(0, 7);
 
         const cleanedCaptions = (item.captions || []).slice(0, 40).map((seg, cIdx) => ({
           startSec: Number(clampNumber(Number(seg.startSec ?? cIdx * 4), 0, dur - 0.5).toFixed(1)),
@@ -2487,7 +2908,7 @@ export function StudioView({
     const exists = activeReel.platforms.includes(platform);
     const next = exists
       ? activeReel.platforms.filter((p) => p !== platform)
-      : [...activeReel.platforms, platform].slice(0, 4);
+      : [...activeReel.platforms, platform].slice(0, 7);
     if (next.length === 0) return;
     void onUpdateReel({ ...activeReel, platforms: next });
   };
@@ -2499,6 +2920,139 @@ export function StudioView({
     ],
     [brandTemplates, ownerId]
   );
+
+  hotkeyHandlerRef.current = (e: KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName?.toLowerCase();
+    const isTyping =
+      tag === 'input' ||
+      tag === 'textarea' ||
+      tag === 'select' ||
+      Boolean(target?.isContentEditable);
+
+    if (e.key === 'Escape') {
+      if (shortcutsOpen) {
+        e.preventDefault();
+        setShortcutsOpen(false);
+        return;
+      }
+      if (selectedTimelineCueId) {
+        setSelectedTimelineCueId(null);
+      }
+      return;
+    }
+
+    if (isTyping) return;
+
+    const mod = e.metaKey || e.ctrlKey;
+    const keyLower = e.key.toLowerCase();
+
+    if (mod && keyLower === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        handleRedoEdit();
+      } else {
+        handleUndoEdit();
+      }
+      return;
+    }
+    if (mod && keyLower === 'y') {
+      e.preventDefault();
+      handleRedoEdit();
+      return;
+    }
+    if (mod || e.altKey) return;
+
+    if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+      e.preventDefault();
+      setShortcutsOpen((o) => !o);
+      return;
+    }
+
+    if (!activeReel) return;
+    const dur = Math.max(5, activeReel.durationSec || 30);
+
+    if (e.code === 'Space' || keyLower === 'k') {
+      e.preventDefault();
+      setPlayToggleSeq((n) => n + 1);
+      return;
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setSeekSec(Number(Math.max(0, currentPlaySec - 1).toFixed(2)));
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setSeekSec(Number(Math.min(dur, currentPlaySec + 1).toFixed(2)));
+      return;
+    }
+    if (keyLower === 'j') {
+      e.preventDefault();
+      setSeekSec(Number(Math.max(0, currentPlaySec - 5).toFixed(2)));
+      return;
+    }
+    if (keyLower === 'l') {
+      e.preventDefault();
+      setSeekSec(Number(Math.min(dur, currentPlaySec + 5).toFixed(2)));
+      return;
+    }
+    if (e.key === 'Home') {
+      e.preventDefault();
+      setSeekSec(0);
+      return;
+    }
+    if (e.key === 'End') {
+      e.preventDefault();
+      setSeekSec(dur);
+      return;
+    }
+    if (keyLower === 'i') {
+      e.preventDefault();
+      const offset = Math.round(currentPlaySec);
+      const nextStart = (activeReel.startSec || 0) + offset;
+      const nextDur = Math.max(5, Math.round(dur - offset));
+      handleUpdateReelTiming(activeReel, nextStart, nextDur);
+      return;
+    }
+    if (keyLower === 'o') {
+      e.preventDefault();
+      const nextDur = Math.max(5, Math.min(120, Math.round(currentPlaySec)));
+      handleUpdateReelTiming(activeReel, activeReel.startSec || 0, nextDur);
+      return;
+    }
+    if (e.key === '[' || e.key === '{') {
+      e.preventDefault();
+      const step = e.shiftKey ? 5 : 1;
+      handleUpdateReelDuration(activeReel, dur - step);
+      return;
+    }
+    if (e.key === ']' || e.key === '}') {
+      e.preventDefault();
+      const step = e.shiftKey ? 5 : 1;
+      handleUpdateReelDuration(activeReel, dur + step);
+      return;
+    }
+    if (keyLower === 't') {
+      e.preventDefault();
+      toggleTimelineHidden();
+      return;
+    }
+    if (keyLower === 'm') {
+      e.preventDefault();
+      handleToggleAllSfx();
+      return;
+    }
+    if (keyLower === 'c') {
+      e.preventDefault();
+      handleToggleReelCaptions(activeReel.id, !showActiveCaptions);
+      return;
+    }
+    if (keyLower === 'g') {
+      e.preventDefault();
+      setShowSafeZones((s) => !s);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -2540,6 +3094,7 @@ export function StudioView({
                 if (next) {
                   setSourceOpen(false);
                   setVariationsOpen(false);
+                  setBrollOpen(false);
                 }
                 return next;
               });
@@ -2561,11 +3116,42 @@ export function StudioView({
           <button
             type="button"
             onClick={() => {
+              setBrollOpen((o) => {
+                const next = !o;
+                if (next) {
+                  setSourceOpen(false);
+                  setChaptersOpen(false);
+                  setVariationsOpen(false);
+                  if (brollLibrary.length === 0 && !isSearchingStock) {
+                    void handleSearchFreeStock(deriveStockSeedQuery(), 'all');
+                  }
+                }
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              brollOpen
+                ? 'border-teal-600 bg-teal-50 text-teal-700'
+                : 'border-slate-200/90 bg-white text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+            }`}
+          >
+            <Film className="w-4 h-4" />
+            Find B-roll
+            {activeBrollClips.length > 0 && (
+              <span className="ml-0.5 text-[11px] font-mono tabular-nums text-teal-600">
+                {activeBrollClips.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               setVariationsOpen((o) => {
                 const next = !o;
                 if (next) {
                   setSourceOpen(false);
                   setChaptersOpen(false);
+                  setBrollOpen(false);
                 }
                 return next;
               });
@@ -2596,8 +3182,410 @@ export function StudioView({
               SRT
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setShortcutsOpen(true)}
+            title="Keyboard shortcuts (?)"
+            aria-label="Open keyboard shortcuts guide"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200/90 rounded-lg hover:bg-slate-50 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Keyboard className="w-4 h-4" />
+            <span className="hidden sm:inline">Shortcuts</span>
+            <kbd className="hidden md:inline-flex items-center justify-center px-1.5 py-0.5 text-[10px] font-mono font-semibold text-slate-500 bg-slate-100 border border-slate-200 rounded">
+              ?
+            </kbd>
+          </button>
         </div>
       </div>
+
+      {/* Automated B-roll Finder & Free Stock Library Panel */}
+      {brollOpen && activeReel && (
+        <section className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-5">
+          <input
+            ref={brollUploadInputRef}
+            type="file"
+            accept="image/*,video/*,.svg,.jpg,.jpeg,.png,.webp,.mp4,.webm,.mov"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (file && brollUploadTargetId) {
+                handleUploadCustomBroll(file, brollUploadTargetId);
+              }
+              setBrollUploadTargetId(null);
+            }}
+          />
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">B-roll finder & free stock media</h2>
+              <p className="text-sm text-slate-500 mt-0.5">
+                Browse free stock images, SVG vectors, and videos, or auto-match caption highlights onto the timeline.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBrollOpen(false)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+          <FeatureHelpBanner guideId="studio_broll" compact />
+
+          {/* AI Auto-match row */}
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200/80 rounded-xl p-3.5">
+            <div className="flex flex-wrap items-center gap-1 p-0.5 bg-slate-200/70 rounded-lg">
+              {(
+                [
+                  { id: 'mix', label: 'Mix' },
+                  { id: 'photo', label: 'Images' },
+                  { id: 'vector', label: 'Vectors' },
+                  { id: 'video', label: 'Videos' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setBrollPreference(opt.id)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    brollPreference === opt.id
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {activeBrollClips.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateBrollList([]);
+                    setBrollNotice('Cleared timeline B-roll cutaways.');
+                  }}
+                  className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-red-600 cursor-pointer"
+                >
+                  Clear timeline
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isFindingBroll}
+                onClick={() => void handleFindBroll()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                {isFindingBroll ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                {isFindingBroll ? 'Finding stock media...' : 'Auto-match highlights'}
+              </button>
+            </div>
+          </div>
+
+          {brollError && <p className="text-xs font-medium text-red-600">{brollError}</p>}
+          {!brollError && brollNotice && <p className="text-xs font-medium text-teal-700">{brollNotice}</p>}
+
+          {/* Active Timeline Cutaways */}
+          {activeBrollClips.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Inserted on timeline ({activeBrollClips.length})
+                </h3>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {activeBrollClips.map((clip) => (
+                  <div
+                    key={clip.id}
+                    className={`rounded-xl border overflow-hidden bg-white flex flex-col ${
+                      clip.enabled ? 'border-slate-200' : 'border-slate-200/70 opacity-60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSeekSec(clip.startSec)}
+                      className={`relative aspect-video overflow-hidden cursor-pointer group ${
+                        clip.mediaType === 'vector' ? 'bg-slate-900 flex items-center justify-center p-4' : 'bg-slate-900'
+                      }`}
+                      title="Jump to this B-roll cutaway"
+                    >
+                      {clip.mediaType === 'video' ? (
+                        <video
+                          src={clip.url}
+                          poster={clip.thumbnailUrl}
+                          muted
+                          playsInline
+                          className="w-full h-full object-cover"
+                        />
+                      ) : clip.mediaType === 'vector' ? (
+                        <img
+                          src={clip.url}
+                          alt={clip.title}
+                          referrerPolicy="no-referrer"
+                          className="max-h-full max-w-full object-contain group-hover:scale-105 transition-transform"
+                        />
+                      ) : (
+                        <img
+                          src={clip.thumbnailUrl || clip.url}
+                          alt={clip.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                        />
+                      )}
+                      <span
+                        className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[10px] font-semibold text-white ${
+                          clip.mediaType === 'vector' ? 'bg-indigo-600/90' : 'bg-black/65'
+                        }`}
+                      >
+                        {clip.mediaType === 'video' ? 'VIDEO' : clip.mediaType === 'vector' ? 'VECTOR' : 'IMAGE'}
+                      </span>
+                      <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/65 text-[10px] font-mono text-white">
+                        {formatTimecode(clip.startSec)}–{formatTimecode(clip.endSec)}
+                      </span>
+                    </button>
+
+                    <div className="p-2.5 space-y-2 flex-1 flex flex-col justify-between">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-900 truncate">{clip.keyword}</span>
+                          <span className="text-[10px] text-slate-400 shrink-0 truncate max-w-[90px]">{clip.source}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 line-clamp-2 leading-snug">
+                          {clip.captionText || clip.reason}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-slate-100">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = activeBrollClips.map((c) =>
+                              c.id === clip.id ? { ...c, enabled: !c.enabled } : c
+                            );
+                            updateBrollList(next);
+                          }}
+                          className={`px-2 py-1 text-[10.5px] font-semibold rounded-md border cursor-pointer ${
+                            clip.enabled
+                              ? 'bg-teal-50 border-teal-300 text-teal-800'
+                              : 'bg-white border-slate-200 text-slate-500'
+                          }`}
+                        >
+                          {clip.enabled ? 'On' : 'Off'}
+                        </button>
+                        {clip.alternates.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleSwapBrollAlternate(clip.id)}
+                            title="Try another stock match"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[10.5px] font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Swap
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBrollUploadTargetId(clip.id);
+                            brollUploadInputRef.current?.click();
+                          }}
+                          title="Replace with your own image, SVG, or video"
+                          className="p-1 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          <Upload className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete ${clip.keyword} B-roll`}
+                          onClick={() => updateBrollList(activeBrollClips.filter((c) => c.id !== clip.id))}
+                          className="ml-auto p-1 rounded-md text-slate-400 hover:text-red-600 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Free Stock Media Browser (Images, Vectors, Videos) */}
+          <div className="pt-4 border-t border-slate-100 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Free stock library</h3>
+                <p className="text-xs text-slate-500">
+                  {brollProvider
+                    ? `Sources: ${brollProvider}`
+                    : 'Search free images, SVG vectors, and videos to insert at the playhead.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200/80">
+                {(
+                  [
+                    { id: 'all', label: 'All', Icon: Film },
+                    { id: 'video', label: 'Videos', Icon: VideoIcon },
+                    { id: 'image', label: 'Images', Icon: ImageIcon },
+                    { id: 'vector', label: 'Vectors', Icon: Shapes },
+                  ] as const
+                ).map(({ id, label, Icon }) => {
+                  const count =
+                    id === 'all'
+                      ? brollLibrary.length
+                      : brollLibrary.filter((it) => it.mediaType === id).length;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        setBrollLibraryFilter(id);
+                        const apiType = id === 'image' ? 'photo' : id;
+                        if (count === 0 && brollSearchQuery.trim()) {
+                          void handleSearchFreeStock(brollSearchQuery, apiType);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                        brollLibraryFilter === id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Icon className="w-3 h-3" />
+                      {label}
+                      {count > 0 && (
+                        <span className="text-[10px] font-mono text-slate-400">{count}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSearchFreeStock();
+              }}
+              className="flex flex-wrap sm:flex-nowrap items-center gap-2"
+            >
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={brollSearchQuery}
+                  onChange={(e) => setBrollSearchQuery(e.target.value)}
+                  placeholder="Search free stock (e.g. coffee, city, rocket, money)..."
+                  className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/30 focus:bg-white"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isSearchingStock}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer shrink-0"
+              >
+                {isSearchingStock ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                Search free stock
+              </button>
+            </form>
+
+            {isSearchingStock && brollLibrary.length === 0 ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500">
+                <Loader2 className="w-4 h-4 animate-spin text-teal-600" />
+                Loading free stock images, vectors, and videos...
+              </div>
+            ) : (
+              (() => {
+                const visibleStock = brollLibrary.filter((it) =>
+                  brollLibraryFilter === 'all' ? true : it.mediaType === brollLibraryFilter
+                );
+                if (visibleStock.length === 0) {
+                  return (
+                    <div className="py-8 text-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 text-xs text-slate-500">
+                      No {brollLibraryFilter === 'all' ? 'stock items' : `${brollLibraryFilter}s`} loaded yet. Search a keyword above to browse free stock media.
+                    </div>
+                  );
+                }
+                return (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 max-h-[380px] overflow-y-auto pr-1 studio-scroll">
+                    {visibleStock.map((item, idx) => (
+                      <div
+                        key={`${item.url}-${idx}`}
+                        className="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col group hover:border-teal-400 transition-colors"
+                      >
+                        <div
+                          className={`relative aspect-video overflow-hidden ${
+                            item.mediaType === 'vector'
+                              ? 'bg-slate-100 flex items-center justify-center p-3'
+                              : 'bg-slate-900'
+                          }`}
+                        >
+                          {item.mediaType === 'video' ? (
+                            <video
+                              src={item.url}
+                              poster={item.thumbnailUrl}
+                              muted
+                              playsInline
+                              preload="metadata"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : item.mediaType === 'vector' ? (
+                            <img
+                              src={item.url}
+                              alt={item.title}
+                              referrerPolicy="no-referrer"
+                              className="max-h-full max-w-full object-contain group-hover:scale-105 transition-transform"
+                            />
+                          ) : (
+                            <img
+                              src={item.thumbnailUrl || item.url}
+                              alt={item.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                            />
+                          )}
+                          <span
+                            className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[9.5px] font-semibold text-white ${
+                              item.mediaType === 'vector'
+                                ? 'bg-indigo-600/90'
+                                : item.mediaType === 'video'
+                                  ? 'bg-teal-600/90'
+                                  : 'bg-black/65'
+                            }`}
+                          >
+                            {item.mediaType === 'video' ? 'VIDEO' : item.mediaType === 'vector' ? 'VECTOR' : 'IMAGE'}
+                          </span>
+                        </div>
+                        <div className="p-2 flex-1 flex flex-col justify-between gap-1.5">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-medium text-slate-900 truncate" title={item.title}>
+                              {item.title}
+                            </p>
+                            <p className="text-[10px] text-slate-400 truncate">{item.source}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleInsertBrollCandidate(item)}
+                            className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 text-[10.5px] font-semibold rounded-md bg-slate-900 hover:bg-teal-600 text-white transition-colors cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                            Insert at {formatTimecode(currentPlaySec)}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()
+            )}
+          </div>
+        </section>
+      )}
 
       {/* AI Auto-Chapters Generator Panel */}
       {chaptersOpen && (
@@ -3982,6 +4970,7 @@ export function StudioView({
               variant="dark"
               onTimeUpdate={setCurrentPlaySec}
               externalSeekSec={seekSec}
+              externalPlayToggleSeq={playToggleSeq}
               enableExport
               showCaptions={showActiveCaptions}
               onToggleCaptions={(next) => handleToggleReelCaptions(activeReel.id, next)}
@@ -3996,6 +4985,7 @@ export function StudioView({
               sfxPrefs={activeSfxPrefs}
               mixerPrefs={activeMixerPrefs}
               customSfxBlobs={customSfxBlobs}
+              brollClips={activeBrollClips}
             />
 
             <div className="w-full mt-4">
@@ -4006,8 +4996,21 @@ export function StudioView({
                 captions={activeReel.captions}
                 sfxCues={activeSfxCues}
                 sfxEnabled={activeSfxPrefs.enabled}
+                brollClips={activeBrollClips}
+                selectedCueId={selectedTimelineCueId}
+                sfxOptions={timelineSfxOptions}
                 onSeek={(sec) => setSeekSec(sec)}
+                onSelectCue={setSelectedTimelineCueId}
                 onAuditionCue={auditionCueNow}
+                onChangeCueSfx={changeSfxCueEffect}
+                onNudgeCue={nudgeSfxCue}
+                onToggleMuteCue={toggleMuteSfxCue}
+                onDeleteCue={deleteSfxCue}
+                onToggleAllSfx={handleToggleAllSfx}
+                isHidden={timelineHidden}
+                onToggleHide={toggleTimelineHidden}
+                heightScale={timelineHeightScale}
+                onChangeHeightScale={changeTimelineHeightScale}
               />
             </div>
 
@@ -4082,7 +5085,52 @@ export function StudioView({
               ))}
             </div>
 
-            <div className="p-5 sm:p-6 space-y-6 max-h-[660px] overflow-y-auto studio-scroll">
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-100 bg-slate-50/50 text-[10.5px]">
+              <span className="text-slate-500 font-medium">Panel height</span>
+              <div className="flex items-center gap-1" role="group" aria-label="Right panel height presets">
+                {(
+                  [
+                    { label: 'Short', value: 480 },
+                    { label: 'Default', value: 660 },
+                    { label: 'Tall', value: 880 },
+                    { label: 'Full', value: 'auto' },
+                  ] as const
+                ).map((preset) => {
+                  const active =
+                    preset.value === 'auto'
+                      ? rightPanelHeight === 'auto'
+                      : typeof rightPanelHeight === 'number' && Math.abs(rightPanelHeight - preset.value) < 40;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => changeRightPanelHeight(preset.value)}
+                      className={`px-2 py-0.5 rounded font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+                {typeof rightPanelHeight === 'number' && (
+                  <span className="ml-1 font-mono tabular-nums text-slate-400 hidden sm:inline">
+                    {rightPanelHeight}px
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div
+              style={
+                rightPanelHeight === 'auto'
+                  ? undefined
+                  : { height: `${rightPanelHeight}px`, maxHeight: `${rightPanelHeight}px` }
+              }
+              className={`p-5 sm:p-6 space-y-6 ${rightPanelHeight === 'auto' ? '' : 'overflow-y-auto studio-scroll'}`}
+            >
               <FeatureHelpBanner guideId={`tab_${rightTab}` as FeatureGuideId} compact />
               {/* TAB 1: Font, Size, Placement, Animation, Watermark */}
               {rightTab === 'style' && (
@@ -4150,73 +5198,74 @@ export function StudioView({
                     </button>
                   </div>
 
-                  {/* Caption Animation Picker */}
+                  {/* Caption Animation Dropdown */}
                   <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs font-semibold text-slate-800">Caption animation</span>
-                      <span className="text-xs text-slate-500">
-                        {CAPTION_ANIMATION_OPTIONS.find((a) => a.id === (activeReel.captionStyle.animation || 'pop'))?.label}
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label htmlFor="caption-animation-select" className="text-xs font-semibold text-slate-800">
+                        Caption animation
+                      </label>
+                      <span className="text-[11px] text-slate-500">
+                        {CAPTION_ANIMATION_OPTIONS.length} styles
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {CAPTION_ANIMATION_OPTIONS.map((anim) => {
-                        const selected = (activeReel.captionStyle.animation || 'pop') === anim.id;
-                        return (
-                          <button
-                            key={anim.id}
-                            type="button"
-                            onClick={() => handleStyleChange({ animation: anim.id })}
-                            className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
-                              selected
-                                ? 'border-blue-600 bg-blue-50/40'
-                                : 'border-slate-200 bg-white hover:border-slate-300'
-                            }`}
-                          >
-                            <span className="block text-xs font-semibold text-slate-900">{anim.label}</span>
-                            <span className="block text-[11px] text-slate-500 mt-0.5">{anim.description}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <select
+                      id="caption-animation-select"
+                      value={activeReel.captionStyle.animation || 'pop'}
+                      onChange={(e) => handleStyleChange({ animation: e.target.value as CaptionAnimation })}
+                      className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
+                    >
+                      {CAPTION_ANIMATION_OPTIONS.map((anim) => (
+                        <option key={anim.id} value={anim.id}>
+                          {anim.label} — {anim.description}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-slate-500 mt-1.5">
+                      {CAPTION_ANIMATION_OPTIONS.find((a) => a.id === (activeReel.captionStyle.animation || 'pop'))?.description}
+                    </p>
                   </div>
 
-                  {/* Font Style Picker */}
+                  {/* Font Style Dropdown */}
                   <div className="pt-4 border-t border-slate-100">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label
+                        htmlFor="caption-font-select"
+                        className="text-xs font-semibold text-slate-800 flex items-center gap-1.5"
+                      >
                         <Type className="w-3.5 h-3.5 text-slate-500" />
                         Font style
-                      </span>
-                      <span className="text-xs text-slate-500">
-                        {CAPTION_FONT_OPTIONS.find((f) => f.value === activeReel.captionStyle.fontFamily)?.label}
+                      </label>
+                      <span className="text-[11px] text-slate-500">
+                        {CAPTION_FONT_OPTIONS.length} fonts
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {CAPTION_FONT_OPTIONS.map((font) => {
-                        const selected = activeReel.captionStyle.fontFamily === font.value;
-                        return (
-                          <button
-                            key={font.label}
-                            type="button"
-                            onClick={() => handleStyleChange({ fontFamily: font.value })}
-                            className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
-                              selected
-                                ? 'border-blue-600 bg-blue-50/40'
-                                : 'border-slate-200 bg-white hover:border-slate-300'
-                            }`}
-                          >
-                            <span
-                              className="block text-lg leading-tight text-slate-900 truncate"
-                              style={{ fontFamily: font.value }}
-                            >
-                              {font.sample}
-                            </span>
-                            <span className="block text-[11px] text-slate-500 mt-0.5 truncate">
-                              {font.label}
-                            </span>
-                          </button>
-                        );
-                      })}
+                    <select
+                      id="caption-font-select"
+                      value={activeReel.captionStyle.fontFamily}
+                      onChange={(e) => handleStyleChange({ fontFamily: e.target.value })}
+                      style={{ fontFamily: activeReel.captionStyle.fontFamily }}
+                      className="w-full px-3 py-2 text-sm font-medium bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
+                    >
+                      {CAPTION_FONT_OPTIONS.map((font) => (
+                        <option
+                          key={font.label}
+                          value={font.value}
+                          style={{ fontFamily: font.value }}
+                        >
+                          {font.label}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="mt-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2">
+                      <span
+                        className="text-base leading-tight text-slate-900 truncate"
+                        style={{ fontFamily: activeReel.captionStyle.fontFamily }}
+                      >
+                        {CAPTION_FONT_OPTIONS.find((f) => f.value === activeReel.captionStyle.fontFamily)?.sample || 'Ag'} · Caption preview
+                      </span>
+                      <span className="text-[10.5px] text-slate-400 shrink-0">
+                        {CAPTION_FONT_OPTIONS.find((f) => f.value === activeReel.captionStyle.fontFamily)?.label}
+                      </span>
                     </div>
                   </div>
 
@@ -6127,6 +7176,42 @@ export function StudioView({
                 </div>
               )}
             </div>
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Drag to adjust right panel height"
+              title="Drag vertically to resize panel height"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                const currentPx =
+                  rightPanelHeight === 'auto'
+                    ? (e.currentTarget.previousElementSibling as HTMLElement | null)?.getBoundingClientRect().height || 660
+                    : rightPanelHeight;
+                rightPanelDragRef.current = { y: e.clientY, height: currentPx };
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (!rightPanelDragRef.current) return;
+                const deltaY = e.clientY - rightPanelDragRef.current.y;
+                changeRightPanelHeight(rightPanelDragRef.current.height + deltaY);
+              }}
+              onPointerUp={(e) => {
+                if (!rightPanelDragRef.current) return;
+                rightPanelDragRef.current = null;
+                try {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                } catch {
+                  // ignore release error
+                }
+              }}
+              onPointerCancel={() => {
+                rightPanelDragRef.current = null;
+              }}
+              className="py-1.5 border-t border-slate-100 bg-slate-50/70 hover:bg-slate-100 flex items-center justify-center gap-1.5 text-[10px] font-medium text-slate-400 hover:text-slate-600 cursor-ns-resize touch-none select-none transition-colors"
+            >
+              <GripHorizontal className="w-4 h-3.5" />
+              <span>Drag to adjust height</span>
+            </div>
           </section>
         </div>
       )}
@@ -6142,6 +7227,15 @@ export function StudioView({
         onClose={() => setSfxModalOpen(false)}
         onUpdatePrefs={updateActiveSfxPrefs}
         onNotify={notify}
+      />
+
+      <KeyboardShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        canUndo={undoStackRef.current.length > 0}
+        canRedo={redoStackRef.current.length > 0}
+        onUndo={handleUndoEdit}
+        onRedo={handleRedoEdit}
       />
     </div>
   );

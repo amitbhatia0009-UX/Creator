@@ -81,10 +81,13 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
 
   const platformBreakdown = useMemo(() => {
     const weights: Record<SocialPlatform, number> = {
+      facebook: 0.22,
+      mojo: 0.14,
       instagram: 0.36,
       youtube: 0.28,
       tiktok: 0.24,
       linkedin: 0.12,
+      snapchat: 0.16,
     };
     return (Object.keys(PLATFORM_META) as SocialPlatform[]).map((p) => {
       const relevant = reels.filter((r) => r.status === 'published' && r.platforms.includes(p));
@@ -167,8 +170,8 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-          {(['all', 'instagram', 'youtube', 'tiktok', 'linkedin'] as const).map((p) => (
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+          {(['all', 'facebook', 'mojo', 'instagram', 'youtube', 'tiktok', 'linkedin', 'snapchat'] as const).map((p) => (
             <button
               key={p}
               type="button"

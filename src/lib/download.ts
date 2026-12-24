@@ -96,6 +96,9 @@ function inferMimeType(blob: Blob, filename: string): string {
   if (lower.endsWith('.mp3')) return 'audio/mpeg';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.eps')) return 'application/postscript';
   if (lower.endsWith('.srt') || lower.endsWith('.txt')) return 'text/plain; charset=utf-8';
   return 'application/octet-stream';
 }

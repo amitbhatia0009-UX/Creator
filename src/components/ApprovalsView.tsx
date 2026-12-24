@@ -16,7 +16,9 @@ interface ApprovalsViewProps {
     reelId: string,
     platforms: SocialPlatform[],
     reviewNote: string,
-    publishNow: boolean
+    publishNow: boolean,
+    scheduledDate?: string,
+    scheduledTime?: string
   ) => Promise<void> | void;
   onReturnToDraft: (reelId: string, reviewNote: string) => Promise<void> | void;
   onDeleteReel: (reelId: string) => Promise<void> | void;
@@ -35,6 +37,8 @@ export function ApprovalsView({
   const [notesById, setNotesById] = useState<Record<string, string>>({});
   const [consentById, setConsentById] = useState<Record<string, boolean>>({});
   const [platformsById, setPlatformsById] = useState<Record<string, SocialPlatform[]>>({});
+  const [dateById, setDateById] = useState<Record<string, string>>({});
+  const [timeById, setTimeById] = useState<Record<string, string>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
 
@@ -60,7 +64,7 @@ export function ApprovalsView({
   const togglePlatform = (reel: ReelRecord, platform: SocialPlatform) => {
     const current = platformsById[reel.id] ?? reel.platforms;
     const exists = current.includes(platform);
-    const next = exists ? current.filter((p) => p !== platform) : [...current, platform].slice(0, 4);
+    const next = exists ? current.filter((p) => p !== platform) : [...current, platform].slice(0, 7);
     if (next.length === 0) return;
     setPlatformsById((prev) => ({ ...prev, [reel.id]: next }));
   };
@@ -136,6 +140,8 @@ export function ApprovalsView({
             const selectedPlatforms = platformsById[reel.id] ?? reel.platforms;
             const consented = consentById[reel.id] ?? false;
             const note = notesById[reel.id] ?? reel.reviewNote ?? '';
+            const scheduledDate = dateById[reel.id] ?? reel.scheduledDate;
+            const scheduledTime = timeById[reel.id] ?? reel.scheduledTime;
             const statusMeta = STATUS_META[reel.status];
 
             return (
@@ -208,6 +214,30 @@ export function ApprovalsView({
 
                   {reel.status !== 'published' && (
                     <>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label className="block">
+                          <span className="text-xs font-medium text-slate-600">Scheduled upload date</span>
+                          <input
+                            type="date"
+                            value={scheduledDate}
+                            onChange={(e) =>
+                              setDateById((prev) => ({ ...prev, [reel.id]: e.target.value }))
+                            }
+                            className="mt-1 w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-xs font-medium text-slate-600">Scheduled upload time</span>
+                          <input
+                            type="time"
+                            value={scheduledTime}
+                            onChange={(e) =>
+                              setTimeById((prev) => ({ ...prev, [reel.id]: e.target.value }))
+                            }
+                            className="mt-1 w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900"
+                          />
+                        </label>
+                      </div>
                       <label className="block">
                         <span className="text-xs font-medium text-slate-600">Review note (optional)</span>
                         <input
@@ -258,13 +288,20 @@ export function ApprovalsView({
                             type="button"
                             disabled={!consented}
                             onClick={() => {
-                              void onApproveReel(reel.id, selectedPlatforms, note, false);
-                              showToast('Approved and queued on monthly calendar');
+                              void onApproveReel(
+                                reel.id,
+                                selectedPlatforms,
+                                note,
+                                false,
+                                scheduledDate,
+                                scheduledTime
+                              );
+                              showToast('Approved and scheduled for upload');
                             }}
                             className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
                           >
                             <Check className="w-4 h-4" />
-                            Approve & allow upload
+                            Approve &amp; schedule upload
                           </button>
                         )}
 
@@ -272,13 +309,20 @@ export function ApprovalsView({
                           <button
                             type="button"
                             onClick={() => {
-                              void onApproveReel(reel.id, selectedPlatforms, note, true);
+                              void onApproveReel(
+                                reel.id,
+                                selectedPlatforms,
+                                note,
+                                true,
+                                scheduledDate,
+                                scheduledTime
+                              );
                               showToast('Published and analytics tracking started');
                             }}
                             className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 cursor-pointer"
                           >
                             <Send className="w-4 h-4" />
-                            Publish now & track
+                            Publish now &amp; track
                           </button>
                         )}
                       </div>

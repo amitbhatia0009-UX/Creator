@@ -20,7 +20,7 @@
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "platform": { "type": "string", "enum": ["instagram", "youtube", "tiktok", "linkedin"] },
+        "platform": { "type": "string", "enum": ["facebook", "mojo", "instagram", "youtube", "tiktok", "linkedin", "snapchat"] },
         "handle": { "type": "string", "minLength": 1, "maxLength": 80 },
         "connected": { "type": "boolean" },
         "requireApproval": { "type": "boolean" },
@@ -77,7 +77,7 @@
         "status": { "type": "string", "enum": ["draft", "pending_approval", "approved", "published"] },
         "scheduledDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
         "scheduledTime": { "type": "string", "maxLength": 8, "pattern": "^[0-9]{2}:[0-9]{2}$" },
-        "platforms": { "type": "array", "description": "Target platforms (max 4)." },
+        "platforms": { "type": "array", "description": "Target platforms (max 7)." },
         "approvalGranted": { "type": "boolean" },
         "reviewNote": { "type": "string", "maxLength": 400 },
         "captionStyle": { "type": "object", "description": "Font style, size, placement, animation, aspectRatio, fitMode, focalX, focalY, videoScale (50-300), audioPreset, watermark." },

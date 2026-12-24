@@ -5,7 +5,17 @@ export const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 export const TIME_REGEX = /^\d{2}:\d{2}$/;
 export const HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
 
-const VALID_PLATFORMS: SocialPlatform[] = ['instagram', 'youtube', 'tiktok', 'linkedin'];
+export const ALL_SOCIAL_PLATFORMS: SocialPlatform[] = [
+  'facebook',
+  'mojo',
+  'instagram',
+  'youtube',
+  'tiktok',
+  'linkedin',
+  'snapchat',
+];
+
+const VALID_PLATFORMS: SocialPlatform[] = ALL_SOCIAL_PLATFORMS;
 
 export function sanitizeId(input: string, fallbackPrefix = 'item'): string {
   const cleaned = input.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
@@ -30,12 +40,27 @@ export function sanitizePlatforms(platforms: unknown): SocialPlatform[] {
         typeof p === 'string' && VALID_PLATFORMS.includes(p as SocialPlatform)
       )
     )
-  ).slice(0, 4);
+  ).slice(0, 7);
   return unique.length > 0 ? unique : ['instagram'];
 }
 
 export function sanitizeCaptionStyle(style: Partial<CaptionStyle>): CaptionStyle {
-  const validAnimations = ['none', 'pop', 'slide_up', 'bounce', 'typewriter', 'karaoke', 'fade'];
+  const validAnimations = [
+    'none',
+    'pop',
+    'slide_up',
+    'slide_left',
+    'bounce',
+    'zoom_out',
+    'blur_in',
+    'flip',
+    'glow',
+    'shake',
+    'wave',
+    'typewriter',
+    'karaoke',
+    'fade',
+  ];
   const validRatios = ['9:16', '16:9', '1:1', '4:5'];
   const validAudio = ['off', 'studio_voice', 'podcast_warm', 'crisp_broadcast', 'noisy_room'];
 

@@ -1,4 +1,11 @@
-export type SocialPlatform = 'instagram' | 'youtube' | 'tiktok' | 'linkedin';
+export type SocialPlatform =
+  | 'facebook'
+  | 'mojo'
+  | 'instagram'
+  | 'youtube'
+  | 'tiktok'
+  | 'linkedin'
+  | 'snapchat';
 
 export type ReelStatus = 'draft' | 'pending_approval' | 'approved' | 'published';
 
@@ -16,7 +23,14 @@ export type CaptionAnimation =
   | 'none'
   | 'pop'
   | 'slide_up'
+  | 'slide_left'
   | 'bounce'
+  | 'zoom_out'
+  | 'blur_in'
+  | 'flip'
+  | 'glow'
+  | 'shake'
+  | 'wave'
   | 'typewriter'
   | 'karaoke'
   | 'fade';
@@ -158,9 +172,18 @@ export const CAPTION_FONT_OPTIONS: Array<{
   { label: 'Bebas Neue', value: '"Bebas Neue", sans-serif', sample: 'IMPACT', description: 'Condensed broadcast' },
   { label: 'Plus Jakarta', value: '"Plus Jakarta Sans", sans-serif', sample: 'Studio', description: 'Clean modern sans' },
   { label: 'Anton', value: '"Anton", sans-serif', sample: 'BOLD', description: 'Heavy headline punch' },
-  { label: 'Playfair Display', value: '"Playfair Display", serif', sample: 'Editorial', description: 'High-contrast serif' },
+  { label: 'Montserrat', value: '"Montserrat", sans-serif', sample: 'VIRAL', description: 'Punchy creator standard' },
+  { label: 'Poppins', value: '"Poppins", sans-serif', sample: 'Fresh', description: 'Friendly rounded sans' },
+  { label: 'Inter', value: '"Inter", sans-serif', sample: 'Crisp', description: 'Minimal high-legibility' },
+  { label: 'Archivo Black', value: '"Archivo Black", sans-serif', sample: 'HEAVY', description: 'Ultra-bold block' },
+  { label: 'Barlow Cond.', value: '"Barlow Condensed", sans-serif', sample: 'REELS', description: 'Tight vertical lines' },
+  { label: 'Space Grotesk', value: '"Space Grotesk", sans-serif', sample: 'Launch', description: 'Modern tech & SaaS' },
   { label: 'Oswald', value: '"Oswald", sans-serif', sample: 'SHARP', description: 'Tall creator standard' },
   { label: 'Syne', value: '"Syne", sans-serif', sample: 'Kinetic', description: 'Expressive geometric' },
+  { label: 'Playfair Display', value: '"Playfair Display", serif', sample: 'Editorial', description: 'High-contrast serif' },
+  { label: 'DM Serif Display', value: '"DM Serif Display", serif', sample: 'Cinema', description: 'Luxury story serif' },
+  { label: 'Bangers', value: '"Bangers", cursive', sample: 'POW!', description: 'High-energy comic' },
+  { label: 'Permanent Marker', value: '"Permanent Marker", cursive', sample: 'Note!', description: 'Hand-drawn highlight' },
   { label: 'JetBrains Mono', value: '"JetBrains Mono", monospace', sample: 'CODE', description: 'Technical mono' },
 ];
 
@@ -172,7 +195,14 @@ export const CAPTION_ANIMATION_OPTIONS: Array<{
   { id: 'none', label: 'Static', description: 'Instant clean cut' },
   { id: 'pop', label: 'Pop in', description: 'Snappy scale punch' },
   { id: 'slide_up', label: 'Slide up', description: 'Smooth upward lift' },
+  { id: 'slide_left', label: 'Slide left', description: 'Fast side whip-in' },
   { id: 'bounce', label: 'Bounce', description: 'Energetic creator spring' },
+  { id: 'zoom_out', label: 'Zoom out', description: 'Dramatic punch-down' },
+  { id: 'blur_in', label: 'Blur focus', description: 'Cinematic rack focus' },
+  { id: 'flip', label: 'Flip in', description: 'Crisp 3D tilt reveal' },
+  { id: 'glow', label: 'Neon glow', description: 'Luminous active pulse' },
+  { id: 'shake', label: 'Jitter pop', description: 'Hook energy shake' },
+  { id: 'wave', label: 'Word wave', description: 'Rippling word bounce' },
   { id: 'karaoke', label: 'Karaoke', description: 'Word-by-word sweep' },
   { id: 'typewriter', label: 'Typewriter', description: 'Progressive reveal' },
   { id: 'fade', label: 'Fade', description: 'Calm editorial dissolve' },
@@ -232,6 +262,18 @@ export const PLATFORM_META: Record<
   SocialPlatform,
   { label: string; short: string; aspectNote: string; defaultHandle: string }
 > = {
+  facebook: {
+    label: 'Facebook Reels',
+    short: 'FB',
+    aspectNote: '9:16 · up to 90s',
+    defaultHandle: 'Cadence Studio',
+  },
+  mojo: {
+    label: 'Mojo',
+    short: 'MJ',
+    aspectNote: '9:16 · up to 60s',
+    defaultHandle: '@cadencestudio',
+  },
   instagram: {
     label: 'Instagram Reels',
     short: 'IG',
@@ -255,6 +297,12 @@ export const PLATFORM_META: Record<
     short: 'LI',
     aspectNote: '9:16 / 4:5 · native',
     defaultHandle: 'Cadence Studio',
+  },
+  snapchat: {
+    label: 'Snapchat Spotlight',
+    short: 'SC',
+    aspectNote: '9:16 · up to 60s',
+    defaultHandle: '@cadencestudio',
   },
 };
 

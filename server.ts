@@ -18,6 +18,7 @@ import {
   createPkcePair,
   deleteProviderSession,
   getRedirectUri,
+  getSessionProviderToken,
   getSessionProviders,
   isAllowedRequestOrigin,
   isSocialOAuthProvider,
@@ -151,11 +152,34 @@ interface ProviderConfig {
   authorizeUrl: string;
   tokenUrl: string;
   scope: string;
+  developerPortalUrl: string;
   usesPkce?: boolean;
   usesClientKey?: boolean;
+  authUrlEnv?: string;
+  tokenUrlEnv?: string;
 }
 
 const SOCIAL_PROVIDER_CONFIG: Record<SocialOAuthProvider, ProviderConfig> = {
+  facebook: {
+    label: 'Facebook Reels',
+    idEnv: 'FACEBOOK_CLIENT_ID',
+    secretEnv: 'FACEBOOK_CLIENT_SECRET',
+    authorizeUrl: 'https://www.facebook.com/v21.0/dialog/oauth',
+    tokenUrl: 'https://graph.facebook.com/v21.0/oauth/access_token',
+    scope: 'pages_show_list,pages_read_engagement,pages_manage_posts',
+    developerPortalUrl: 'https://developers.facebook.com/apps/',
+  },
+  mojo: {
+    label: 'Mojo',
+    idEnv: 'MOJO_CLIENT_ID',
+    secretEnv: 'MOJO_CLIENT_SECRET',
+    authorizeUrl: '',
+    tokenUrl: '',
+    authUrlEnv: 'MOJO_AUTHORIZE_URL',
+    tokenUrlEnv: 'MOJO_TOKEN_URL',
+    scope: 'creator.profile video.publish',
+    developerPortalUrl: 'https://mojapp.in/',
+  },
   instagram: {
     label: 'Instagram Reels',
     idEnv: 'INSTAGRAM_CLIENT_ID',
@@ -163,6 +187,7 @@ const SOCIAL_PROVIDER_CONFIG: Record<SocialOAuthProvider, ProviderConfig> = {
     authorizeUrl: 'https://www.instagram.com/oauth/authorize',
     tokenUrl: 'https://api.instagram.com/oauth/access_token',
     scope: 'instagram_business_basic,instagram_business_content_publish',
+    developerPortalUrl: 'https://developers.facebook.com/apps/',
   },
   linkedin: {
     label: 'LinkedIn Video',
@@ -171,6 +196,7 @@ const SOCIAL_PROVIDER_CONFIG: Record<SocialOAuthProvider, ProviderConfig> = {
     authorizeUrl: 'https://www.linkedin.com/oauth/v2/authorization',
     tokenUrl: 'https://www.linkedin.com/oauth/v2/accessToken',
     scope: 'openid profile w_member_social',
+    developerPortalUrl: 'https://www.linkedin.com/developers/apps',
   },
   tiktok: {
     label: 'TikTok',
@@ -179,22 +205,53 @@ const SOCIAL_PROVIDER_CONFIG: Record<SocialOAuthProvider, ProviderConfig> = {
     authorizeUrl: 'https://www.tiktok.com/v2/auth/authorize/',
     tokenUrl: 'https://open.tiktokapis.com/v2/oauth/token/',
     scope: 'user.info.basic,video.publish',
+    developerPortalUrl: 'https://developers.tiktok.com/apps/',
     usesPkce: true,
     usesClientKey: true,
   },
+  snapchat: {
+    label: 'Snapchat Spotlight',
+    idEnv: 'SNAPCHAT_CLIENT_ID',
+    secretEnv: 'SNAPCHAT_CLIENT_SECRET',
+    authorizeUrl: 'https://accounts.snapchat.com/accounts/oauth2/auth',
+    tokenUrl: 'https://accounts.snapchat.com/accounts/oauth2/token',
+    scope: 'snapchat-marketing-api',
+    developerPortalUrl: 'https://developers.snap.com/manage/',
+  },
 };
 
-// In-memory runtime credential overrides configured via Platforms > Settings (never persisted to disk or returned in GET responses).
-// Environment variables from Settings > Secrets always remain the recommended permanent configuration.
+function getEffectiveProviderUrls(provider: SocialOAuthProvider): {
+  authorizeUrl: string;
+  tokenUrl: string;
+} {
+  const cfg = SOCIAL_PROVIDER_CONFIG[provider];
+  const authorizeUrl = (cfg.authUrlEnv ? process.env[cfg.authUrlEnv]?.trim() : '') || cfg.authorizeUrl;
+  const tokenUrl = (cfg.tokenUrlEnv ? process.env[cfg.tokenUrlEnv]?.trim() : '') || cfg.tokenUrl;
+  return { authorizeUrl, tokenUrl };
+}
+
+// In-memory runtime credential overrides (never persisted to disk or returned in GET responses).
+// Environment variables from Settings > Secrets remain the recommended permanent configuration.
 type CredentialPlatform = 'youtube' | SocialOAuthProvider;
-const ALLOWED_CREDENTIAL_PLATFORMS = new Set<CredentialPlatform>(['youtube', 'instagram', 'linkedin', 'tiktok']);
+const ALLOWED_CREDENTIAL_PLATFORMS = new Set<CredentialPlatform>([
+  'facebook',
+  'mojo',
+  'youtube',
+  'instagram',
+  'linkedin',
+  'tiktok',
+  'snapchat',
+]);
 const runtimePlatformCreds = new Map<CredentialPlatform, { clientId?: string; clientSecret?: string }>();
 
 const PLATFORM_CREDENTIAL_ENV_NAMES: Record<CredentialPlatform, { idEnv: string; secretEnv: string; label: string }> = {
-  youtube: { idEnv: 'YOUTUBE_CLIENT_ID', secretEnv: 'YOUTUBE_API_KEY', label: 'YouTube' },
+  facebook: { idEnv: 'FACEBOOK_CLIENT_ID', secretEnv: 'FACEBOOK_CLIENT_SECRET', label: 'Facebook Reels' },
+  mojo: { idEnv: 'MOJO_CLIENT_ID', secretEnv: 'MOJO_CLIENT_SECRET', label: 'Mojo' },
+  youtube: { idEnv: 'YOUTUBE_CLIENT_ID', secretEnv: 'YOUTUBE_API_KEY', label: 'YouTube Shorts' },
   instagram: { idEnv: 'INSTAGRAM_CLIENT_ID', secretEnv: 'INSTAGRAM_CLIENT_SECRET', label: 'Instagram Reels' },
   linkedin: { idEnv: 'LINKEDIN_CLIENT_ID', secretEnv: 'LINKEDIN_CLIENT_SECRET', label: 'LinkedIn Video' },
   tiktok: { idEnv: 'TIKTOK_CLIENT_ID', secretEnv: 'TIKTOK_CLIENT_SECRET', label: 'TikTok' },
+  snapchat: { idEnv: 'SNAPCHAT_CLIENT_ID', secretEnv: 'SNAPCHAT_CLIENT_SECRET', label: 'Snapchat Spotlight' },
 };
 
 function getEffectiveProviderCreds(provider: CredentialPlatform): {
@@ -220,9 +277,12 @@ function getEffectiveProviderCreds(provider: CredentialPlatform): {
 function getMissingProviderSecrets(provider: SocialOAuthProvider): string[] {
   const cfg = SOCIAL_PROVIDER_CONFIG[provider];
   const { clientId, clientSecret } = getEffectiveProviderCreds(provider);
+  const { authorizeUrl, tokenUrl } = getEffectiveProviderUrls(provider);
   const missing: string[] = [];
   if (!clientId) missing.push(cfg.idEnv);
   if (!clientSecret) missing.push(cfg.secretEnv);
+  if (cfg.authUrlEnv && !authorizeUrl) missing.push(cfg.authUrlEnv);
+  if (cfg.tokenUrlEnv && !tokenUrl) missing.push(cfg.tokenUrlEnv);
   return missing;
 }
 
@@ -231,7 +291,27 @@ async function fetchSocialProfile(
   accessToken: string
 ): Promise<SocialProfile> {
   try {
-    if (provider === 'instagram') {
+    if (provider === 'facebook') {
+      const resp = await fetchWithTimeout(
+        `https://graph.facebook.com/v21.0/me?fields=id,name,picture&access_token=${encodeURIComponent(accessToken)}`,
+        {},
+        8000
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          id?: string;
+          name?: string;
+          picture?: { data?: { url?: string } };
+        };
+        const name = data.name?.trim() || 'Facebook Account';
+        return {
+          name,
+          handle: name,
+          avatarUrl: data.picture?.data?.url,
+          profileUrl: data.id ? `https://www.facebook.com/${encodeURIComponent(data.id)}` : 'https://www.facebook.com/',
+        };
+      }
+    } else if (provider === 'instagram') {
       const resp = await fetchWithTimeout(
         `https://graph.instagram.com/me?fields=id,username,profile_picture_url&access_token=${encodeURIComponent(accessToken)}`,
         {},
@@ -290,6 +370,29 @@ async function fetchSocialProfile(
           profileUrl: 'https://www.tiktok.com/',
         };
       }
+    } else if (provider === 'snapchat') {
+      const resp = await fetchWithTimeout(
+        'https://adsapi.snapchat.com/v1/me',
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        8000
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          me?: { display_name?: string; email?: string; organization_id?: string };
+        };
+        const name = data.me?.display_name?.trim() || 'Snapchat Creator';
+        return {
+          name,
+          handle: name,
+          profileUrl: 'https://www.snapchat.com/spotlight',
+        };
+      }
+    } else if (provider === 'mojo') {
+      return {
+        name: 'Mojo Creator',
+        handle: 'Connected',
+        profileUrl: 'https://mojapp.in/',
+      };
     }
   } catch (err) {
     console.warn(`Profile fetch warning for ${provider}:`, getErrorMessage(err));
@@ -303,15 +406,18 @@ async function fetchSocialProfile(
 app.get('/api/auth/url', (req, res) => {
   const rawProvider = typeof req.query['provider'] === 'string' ? req.query['provider'].trim().toLowerCase() : '';
   if (!isSocialOAuthProvider(rawProvider)) {
-    res.status(400).json({ error: 'Unsupported provider. Choose instagram, linkedin, or tiktok.' });
+    res.status(400).json({
+      error: 'Unsupported provider. Choose facebook, mojo, instagram, linkedin, tiktok, or snapchat.',
+    });
     return;
   }
 
   const cfg = SOCIAL_PROVIDER_CONFIG[rawProvider];
+  const { authorizeUrl } = getEffectiveProviderUrls(rawProvider);
   const missingEnv = getMissingProviderSecrets(rawProvider);
-  if (missingEnv.length > 0) {
+  if (missingEnv.length > 0 || !authorizeUrl) {
     res.status(400).json({
-      error: `Add ${missingEnv.join(' and ')} in Settings > Secrets to connect ${cfg.label}.`,
+      error: `Add ${missingEnv.join(', ')} in Settings > Secrets to connect ${cfg.label}.`,
       setupRequired: true,
       missingEnv,
     });
@@ -342,7 +448,7 @@ app.get('/api/auth/url', (req, res) => {
     params.set('code_challenge_method', 'S256');
   }
 
-  res.json({ url: `${cfg.authorizeUrl}?${params.toString()}` });
+  res.json({ url: `${authorizeUrl}?${params.toString()}` });
 });
 
 app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
@@ -374,11 +480,12 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
   const cfg = SOCIAL_PROVIDER_CONFIG[provider];
   const { clientId, clientSecret } = getEffectiveProviderCreds(provider);
 
-  if (!clientId || !clientSecret) {
+  const { tokenUrl } = getEffectiveProviderUrls(provider);
+  if (!clientId || !clientSecret || !tokenUrl) {
     res
       .status(500)
       .type('html')
-      .send(renderOAuthCallbackHtml(false, provider, `Missing ${cfg.idEnv} or ${cfg.secretEnv}.`));
+      .send(renderOAuthCallbackHtml(false, provider, `Missing ${cfg.idEnv}, ${cfg.secretEnv}, or token endpoint.`));
     return;
   }
 
@@ -400,7 +507,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
     }
 
     const tokenResp = await fetchWithTimeout(
-      cfg.tokenUrl,
+      tokenUrl,
       {
         method: 'POST',
         headers: {
@@ -459,22 +566,31 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 app.get('/api/auth/status', (req, res) => {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const connectedProfiles = getSessionProviders(sid);
-  const providers: Record<
+  const providers = {} as Record<
     SocialOAuthProvider,
-    { configured: boolean; connected: boolean; profile: SocialProfile | null; missingSecrets: string[] }
-  > = {
-    instagram: { configured: false, connected: false, profile: null, missingSecrets: [] },
-    linkedin: { configured: false, connected: false, profile: null, missingSecrets: [] },
-    tiktok: { configured: false, connected: false, profile: null, missingSecrets: [] },
-  };
+    {
+      configured: boolean;
+      connected: boolean;
+      profile: SocialProfile | null;
+      missingSecrets: string[];
+      developerPortalUrl: string;
+      scope: string;
+      supportsDirectOAuth: boolean;
+    }
+  >;
   for (const p of ALLOWED_SOCIAL_PROVIDERS) {
+    const cfg = SOCIAL_PROVIDER_CONFIG[p];
+    const { authorizeUrl, tokenUrl } = getEffectiveProviderUrls(p);
     const missingSecrets = getMissingProviderSecrets(p);
     const profile = connectedProfiles[p] || null;
     providers[p] = {
-      configured: missingSecrets.length === 0,
+      configured: missingSecrets.length === 0 && Boolean(authorizeUrl && tokenUrl),
       connected: Boolean(profile),
       profile,
       missingSecrets,
+      developerPortalUrl: cfg.developerPortalUrl,
+      scope: cfg.scope,
+      supportsDirectOAuth: Boolean(authorizeUrl && tokenUrl),
     };
   }
   res.json({ providers });
@@ -494,6 +610,97 @@ app.post('/api/auth/logout', (req, res) => {
     res.clearCookie(SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS);
   }
   res.json({ ok: true });
+});
+
+// Reset all connected OAuth platform sessions & session-level credentials cleanly.
+app.post('/api/platforms/reset', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  deleteProviderSession(sid);
+  runtimePlatformCreds.clear();
+  res.clearCookie(SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS);
+  res.json({ ok: true });
+});
+
+// Approval-gated upload readiness check & dispatch endpoint.
+// Strictly rejects any upload request where manual approval has not been granted.
+app.post('/api/platforms/upload-reel', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    reelId?: unknown;
+    title?: unknown;
+    description?: unknown;
+    platforms?: unknown;
+    approvalGranted?: unknown;
+    scheduledDate?: unknown;
+    scheduledTime?: unknown;
+  };
+  if (body.approvalGranted !== true) {
+    res.status(403).json({
+      error: 'Manual approval is required before uploading any reel to social platforms.',
+    });
+    return;
+  }
+  const platforms = Array.isArray(body.platforms)
+    ? Array.from(
+        new Set(
+          body.platforms
+            .map((p) => String(p).trim().toLowerCase())
+            .filter((p) => ALLOWED_CREDENTIAL_PLATFORMS.has(p as CredentialPlatform))
+        )
+      ).slice(0, 7)
+    : [];
+  if (platforms.length === 0) {
+    res.status(400).json({ error: 'Select at least one destination platform.' });
+    return;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const results = platforms.map((platform) => {
+    if (platform === 'youtube') {
+      return {
+        platform,
+        connected: false,
+        status: 'manual_export_required' as const,
+        message: 'Upload YouTube Shorts directly from Saved videos after connecting your YouTube channel.',
+      };
+    }
+    const socialProvider = platform as SocialOAuthProvider;
+    const tokenRec = getSessionProviderToken(sid, socialProvider);
+    const label = SOCIAL_PROVIDER_CONFIG[socialProvider].label;
+    if (!tokenRec) {
+      const missing = getMissingProviderSecrets(socialProvider);
+      return {
+        platform,
+        connected: false,
+        status: 'needs_connection' as const,
+        message:
+          missing.length > 0
+            ? `Connect ${label} first (add ${missing.join(', ')} in Settings > Secrets).`
+            : `Click Connect on ${label} in Platforms to authorize uploads.`,
+      };
+    }
+    if (socialProvider === 'mojo') {
+      return {
+        platform,
+        connected: true,
+        status: 'manual_export_required' as const,
+        message: `Approved for ${label}. Export the rendered MP4 from Saved videos and upload via your partner endpoint or Moj Creator app.`,
+      };
+    }
+    return {
+      platform,
+      connected: true,
+      status: 'ready_for_upload' as const,
+      message: `${label} is connected (${tokenRec.profile.handle}) and approved. Export the final MP4 from Saved videos to complete publishing while direct server media upload finishes app review.`,
+    };
+  });
+  res.json({ ok: true, results });
 });
 
 // Safe platform credential settings API (write-only secrets stored strictly in server memory; GET never returns raw keys).
@@ -700,7 +907,7 @@ For each reel (TARGET DURATION: ${effectiveTargetDur} seconds, acceptable range 
 - engagementReason: 1 short sentence (max 110 chars) explaining why this specific moment earns more views and likes
 - startSec and endSec ${startRule}, with endSec - startSec close to ${effectiveTargetDur} seconds (between ${minReelDur} and ${maxReelDur})
 - ${captionLineTarget} sequential timed caption segments spanning from 0 to (endSec - startSec), each concise (4 to 8 words) for rapid vertical reel reading, plus one emphasisWord from that line
-- recommendedPlatforms chosen from ["instagram", "youtube", "tiktok", "linkedin"]
+- recommendedPlatforms chosen from ["facebook", "mojo", "instagram", "youtube", "tiktok", "linkedin", "snapchat"]
 - suggestedDay (integer 1 to 28) spread cleanly across ${activeMonth}
 - suggestedTime in HH:MM 24-hour format (e.g. "09:30", "12:15", "18:00")
 Avoid clickbait spam, fake hype, or emojis.`;
@@ -991,7 +1198,7 @@ Constraints:
 - description: social post caption with 3 hashtags (max 280 chars).
 - startSec and endSec within source duration (${baseDuration}s), clip length 20 to 55 seconds (for a single reel, keep close to its duration).
 - 5 to 7 sequential timed captions spanning 0 to clip duration, concise (4-8 words each) with one emphasisWord.
-- recommendedPlatforms from ["instagram", "youtube", "tiktok", "linkedin"].
+- recommendedPlatforms from ["facebook", "mojo", "instagram", "youtube", "tiktok", "linkedin", "snapchat"].
 - recommendedAnimation from ["pop", "slide_up", "bounce", "karaoke", "typewriter", "fade"].
 - recommendedPreset from ["clean_box", "bold_outline", "highlight_active", "minimal_shadow"].
 - recommendedPlacement from ["top", "center", "bottom"].
@@ -1425,6 +1632,579 @@ app.post('/api/ai/dub-reel', async (req, res) => {
   }
 });
 
+// Automated B-roll finder: analyzes caption highlights with Gemini and fetches real stock photos/footage
+type BrollMediaType = 'image' | 'video' | 'vector';
+type BrollPreference = 'mix' | 'photo' | 'video' | 'vector';
+
+interface StockCandidate {
+  mediaType: BrollMediaType;
+  url: string;
+  thumbnailUrl: string;
+  title: string;
+  source: string;
+  keyword?: string;
+}
+
+async function searchIconifyVectors(query: string, limit = 6): Promise<StockCandidate[]> {
+  const cleanQuery = query.replace(/[^a-zA-Z0-9\s-]/g, ' ').trim();
+  if (!cleanQuery) return [];
+  const tryQueries = [cleanQuery];
+  const firstWord = cleanQuery.split(/\s+/)[0];
+  if (firstWord && firstWord.length >= 3 && firstWord !== cleanQuery) {
+    tryQueries.push(firstWord);
+  }
+  const out: StockCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const q of tryQueries) {
+    if (out.length >= limit) break;
+    try {
+      const r = await fetch(
+        `https://api.iconify.design/search?query=${encodeURIComponent(q)}&prefixes=noto,openmoji,twemoji,fluent-emoji-flat,lucide&limit=${Math.max(4, limit)}`,
+        { signal: AbortSignal.timeout(4500) }
+      );
+      if (!r.ok) continue;
+      const d = (await r.json()) as { icons?: string[] };
+      for (const iconId of d.icons || []) {
+        if (seen.has(iconId) || !iconId.includes(':')) continue;
+        seen.add(iconId);
+        const [prefix, name] = iconId.split(':');
+        if (!prefix || !name) continue;
+        const svgUrl = `https://api.iconify.design/${encodeURIComponent(prefix)}/${encodeURIComponent(name)}.svg?width=512`;
+        out.push({
+          mediaType: 'vector',
+          url: svgUrl,
+          thumbnailUrl: svgUrl,
+          title: name.replace(/[-_]+/g, ' ').slice(0, 60),
+          source: 'Iconify (Free SVG)',
+          keyword: q,
+        });
+        if (out.length >= limit) break;
+      }
+    } catch {
+      // ignore timeout/network error
+    }
+  }
+  return out;
+}
+
+async function searchPexelsBroll(
+  query: string,
+  prefer: BrollPreference
+): Promise<StockCandidate[]> {
+  const apiKey = process.env.PEXELS_API_KEY;
+  if (!apiKey || prefer === 'vector') return [];
+  const out: StockCandidate[] = [];
+  const headers = { Authorization: apiKey };
+
+  if (prefer === 'video' || prefer === 'mix') {
+    try {
+      const r = await fetch(
+        `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&per_page=3`,
+        { headers, signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const d = (await r.json()) as {
+          videos?: Array<{
+            id: number;
+            image: string;
+            url: string;
+            video_files?: Array<{ link: string; file_type: string; width: number }>;
+          }>;
+        };
+        for (const v of d.videos || []) {
+          const mp4 = (v.video_files || [])
+            .filter((f) => f.file_type === 'video/mp4' && f.width <= 1280)
+            .sort((a, b) => b.width - a.width)[0];
+          if (mp4?.link) {
+            out.push({
+              mediaType: 'video',
+              url: mp4.link,
+              thumbnailUrl: v.image,
+              title: query,
+              source: 'Pexels',
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore provider failure
+    }
+  }
+
+  if (prefer === 'photo' || prefer === 'mix') {
+    try {
+      const r = await fetch(
+        `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&per_page=3`,
+        { headers, signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const d = (await r.json()) as {
+          photos?: Array<{ alt?: string; src?: { large?: string; medium?: string } }>;
+        };
+        for (const p of d.photos || []) {
+          if (p.src?.large) {
+            out.push({
+              mediaType: 'image',
+              url: p.src.large,
+              thumbnailUrl: p.src.medium || p.src.large,
+              title: (p.alt || query).slice(0, 80),
+              source: 'Pexels',
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore provider failure
+    }
+  }
+  return out;
+}
+
+async function searchPixabayBroll(
+  query: string,
+  prefer: BrollPreference
+): Promise<StockCandidate[]> {
+  const apiKey = process.env.PIXABAY_API_KEY;
+  if (!apiKey) return [];
+  const out: StockCandidate[] = [];
+
+  if (prefer === 'video' || prefer === 'mix') {
+    try {
+      const r = await fetch(
+        `https://pixabay.com/api/videos/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&per_page=3`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const d = (await r.json()) as {
+          hits?: Array<{
+            tags?: string;
+            videos?: { medium?: { url: string; thumbnail?: string }; small?: { url: string; thumbnail?: string } };
+          }>;
+        };
+        for (const h of d.hits || []) {
+          const clip = h.videos?.medium?.url ? h.videos.medium : h.videos?.small;
+          if (clip?.url) {
+            out.push({
+              mediaType: 'video',
+              url: clip.url,
+              thumbnailUrl: clip.thumbnail || '',
+              title: (h.tags || query).slice(0, 80),
+              source: 'Pixabay',
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore provider failure
+    }
+  }
+
+  if (prefer === 'photo' || prefer === 'mix') {
+    try {
+      const r = await fetch(
+        `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&image_type=photo&per_page=3`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const d = (await r.json()) as {
+          hits?: Array<{ tags?: string; largeImageURL?: string; webformatURL?: string }>;
+        };
+        for (const h of d.hits || []) {
+          const url = h.largeImageURL || h.webformatURL;
+          if (url) {
+            out.push({
+              mediaType: 'image',
+              url,
+              thumbnailUrl: h.webformatURL || url,
+              title: (h.tags || query).slice(0, 80),
+              source: 'Pixabay',
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore provider failure
+    }
+  }
+  if (prefer === 'vector' || prefer === 'mix') {
+    try {
+      const r = await fetch(
+        `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&image_type=vector&per_page=4`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const d = (await r.json()) as {
+          hits?: Array<{ tags?: string; largeImageURL?: string; webformatURL?: string }>;
+        };
+        for (const h of d.hits || []) {
+          const url = h.largeImageURL || h.webformatURL;
+          if (url) {
+            out.push({
+              mediaType: 'vector',
+              url,
+              thumbnailUrl: h.webformatURL || url,
+              title: (h.tags || query).slice(0, 80),
+              source: 'Pixabay Vectors',
+              keyword: query,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore provider failure
+    }
+  }
+  return out;
+}
+
+async function searchArchiveBroll(
+  query: string,
+  prefer: BrollPreference
+): Promise<StockCandidate[]> {
+  if (prefer === 'vector') return [];
+  const cleanTokens = query
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3)
+    .slice(0, 3);
+  if (cleanTokens.length === 0) return [];
+  const expr = cleanTokens.map((t) => encodeURIComponent(t)).join('+OR+');
+  const out: StockCandidate[] = [];
+
+  if (prefer === 'video' || prefer === 'mix') {
+    try {
+      const r = await fetch(
+        `https://archive.org/advancedsearch.php?q=(title:(${expr}))+AND+mediatype:movies+AND+collection:prelinger&fl[]=identifier,title&sort[]=downloads+desc&rows=3&output=json`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const d = (await r.json()) as { response?: { docs?: Array<{ identifier?: string; title?: string }> } };
+        const docs = (d.response?.docs || []).slice(0, 2);
+        for (const doc of docs) {
+          if (!doc.identifier) continue;
+          try {
+            const mr = await fetch(`https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`, {
+              signal: AbortSignal.timeout(4500),
+            });
+            if (!mr.ok) continue;
+            const md = (await mr.json()) as { files?: Array<{ name?: string; size?: string }> };
+            const mp4 = (md.files || [])
+              .filter((f) => typeof f.name === 'string' && /\.mp4$/i.test(f.name))
+              .sort((a, b) => Number(a.size || 9e9) - Number(b.size || 9e9))[0];
+            if (mp4?.name) {
+              out.push({
+                mediaType: 'video',
+                url: `https://archive.org/download/${encodeURIComponent(doc.identifier)}/${encodeURIComponent(mp4.name)}`,
+                thumbnailUrl: `https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`,
+                title: String(doc.title || query).slice(0, 80),
+                source: 'Internet Archive',
+              });
+            }
+          } catch {
+            // skip unreadable metadata
+          }
+        }
+      }
+    } catch {
+      // ignore timeout
+    }
+  }
+
+  if (prefer === 'photo' || prefer === 'mix' || out.length === 0) {
+    try {
+      const r = await fetch(
+        `https://archive.org/advancedsearch.php?q=(title:(${expr}))+AND+mediatype:image+AND+NOT+format:PDF&fl[]=identifier,title&sort[]=downloads+desc&rows=4&output=json`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const d = (await r.json()) as { response?: { docs?: Array<{ identifier?: string; title?: string }> } };
+        for (const doc of (d.response?.docs || []).slice(0, 3)) {
+          if (!doc.identifier) continue;
+          try {
+            const mr = await fetch(`https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`, {
+              signal: AbortSignal.timeout(4000),
+            });
+            if (!mr.ok) continue;
+            const md = (await mr.json()) as { files?: Array<{ name?: string; size?: string }> };
+            const img = (md.files || []).find(
+              (f) =>
+                typeof f.name === 'string' &&
+                /\.(jpe?g|png|webp)$/i.test(f.name) &&
+                !/_thumb|__ia_thumb/i.test(f.name) &&
+                Number(f.size || 0) >= 12000 &&
+                Number(f.size || 0) <= 6_000_000
+            );
+            const fallbackThumb = `https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`;
+            const fullUrl = img?.name
+              ? `https://archive.org/download/${encodeURIComponent(doc.identifier)}/${encodeURIComponent(img.name)}`
+              : fallbackThumb;
+            out.push({
+              mediaType: 'image',
+              url: fullUrl,
+              thumbnailUrl: fallbackThumb,
+              title: String(doc.title || query).slice(0, 80),
+              source: 'Internet Archive',
+            });
+          } catch {
+            // skip unreadable metadata
+          }
+        }
+      }
+    } catch {
+      // ignore timeout
+    }
+  }
+
+  return out;
+}
+
+function dedupeStockCandidates(items: StockCandidate[]): StockCandidate[] {
+  const seen = new Set<string>();
+  const out: StockCandidate[] = [];
+  for (const item of items) {
+    if (!item.url || seen.has(item.url)) continue;
+    seen.add(item.url);
+    out.push(item);
+  }
+  return out;
+}
+
+async function searchFreeStockMedia(
+  query: string,
+  prefer: BrollPreference
+): Promise<{ items: StockCandidate[]; sources: string[] }> {
+  const tasks: Promise<StockCandidate[]>[] = [];
+  const usedSources = new Set<string>();
+
+  if (prefer !== 'vector') {
+    if (process.env.PEXELS_API_KEY) {
+      usedSources.add('Pexels');
+      tasks.push(searchPexelsBroll(query, prefer));
+    }
+    if (process.env.PIXABAY_API_KEY) {
+      usedSources.add('Pixabay');
+      tasks.push(searchPixabayBroll(query, prefer));
+    }
+    usedSources.add('Internet Archive');
+    tasks.push(searchArchiveBroll(query, prefer));
+  } else if (process.env.PIXABAY_API_KEY) {
+    usedSources.add('Pixabay Vectors');
+    tasks.push(searchPixabayBroll(query, 'vector'));
+  }
+
+  if (prefer === 'vector' || prefer === 'mix') {
+    usedSources.add('Iconify (Free SVG)');
+    tasks.push(searchIconifyVectors(query, prefer === 'vector' ? 12 : 6));
+  }
+
+  const settled = await Promise.all(tasks);
+  const items = dedupeStockCandidates(
+    settled.flat().map((it) => ({ ...it, keyword: it.keyword || query }))
+  );
+  return { items, sources: Array.from(usedSources) };
+}
+
+// Direct free stock media search (images, vectors, and videos) for the B-roll browser
+app.post('/api/broll/search', async (req, res) => {
+  try {
+    const { query, mediaType } = req.body as {
+      query?: string;
+      mediaType?: 'all' | 'mix' | 'photo' | 'video' | 'vector';
+    };
+    const cleanQuery = String(query || '').trim().slice(0, 80);
+    if (!cleanQuery) {
+      res.status(400).json({ error: 'Enter a keyword to search free stock images, vectors, and videos.' });
+      return;
+    }
+    const prefer: BrollPreference =
+      mediaType === 'photo' || mediaType === 'video' || mediaType === 'vector'
+        ? mediaType
+        : 'mix';
+
+    const { items, sources } = await searchFreeStockMedia(cleanQuery, prefer);
+    res.json({
+      items,
+      provider: sources.join(' + ') || 'Free Stock Library',
+      query: cleanQuery,
+    });
+  } catch (error) {
+    console.error('Free stock search error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('Stock media search failed', error),
+    });
+  }
+});
+
+app.post('/api/ai/find-broll', async (req, res) => {
+  try {
+    const {
+      title,
+      captions,
+      durationSec,
+      mediaPreference,
+    } = req.body as {
+      title?: string;
+      captions?: Array<{ startSec: number; endSec: number; text: string; emphasisWord?: string }>;
+      durationSec?: number;
+      mediaPreference?: BrollPreference;
+    };
+
+    if (!Array.isArray(captions) || captions.length === 0) {
+      res.status(400).json({ error: 'Add captions first so the B-roll finder can analyze highlight keywords.' });
+      return;
+    }
+
+    const safeDur = Math.max(5, Math.min(180, Number(durationSec) || 30));
+    const prefer: BrollPreference =
+      mediaPreference === 'photo' || mediaPreference === 'video' || mediaPreference === 'vector'
+        ? mediaPreference
+        : 'mix';
+
+    // Step 1: Gemini keyword & cutaway timing extraction from caption highlights
+    const analysis = await createTextInteraction({
+      system_instruction:
+        'You are a short-form video editor choosing B-roll cutaways. Analyze the timed captions and pick 2 to 4 strong visual moments spaced cleanly across the video. For each moment return a concrete visual keyword (1-2 words), a short stock-search query (2-3 simple concrete nouns/verbs like "coffee laptop", "city street", "microphone studio"), preferredType ("video", "photo", or "vector"), startSec, endSec (2.0-4.5s window strictly within the video duration), captionText, and a brief reason.',
+      input: JSON.stringify({
+        title: String(title || '').slice(0, 120),
+        durationSec: safeDur,
+        captions: captions.slice(0, 40),
+      }),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            moments: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  keyword: { type: 'string' },
+                  query: { type: 'string' },
+                  preferredType: { type: 'string', enum: ['video', 'photo', 'vector'] },
+                  startSec: { type: 'number' },
+                  endSec: { type: 'number' },
+                  captionText: { type: 'string' },
+                  reason: { type: 'string' },
+                },
+                required: ['keyword', 'query', 'preferredType', 'startSec', 'endSec', 'captionText', 'reason'],
+              },
+            },
+          },
+          required: ['moments'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(analysis.output_text?.trim() || '{"moments":[]}') as {
+      moments?: Array<{
+        keyword: string;
+        query: string;
+        preferredType: BrollMediaType;
+        startSec: number;
+        endSec: number;
+        captionText: string;
+        reason: string;
+      }>;
+    };
+
+    const rawMoments = Array.isArray(parsed.moments) ? parsed.moments.slice(0, 5) : [];
+    if (rawMoments.length === 0) {
+      res.status(422).json({ error: 'Could not identify strong visual highlight moments from these captions.' });
+      return;
+    }
+
+    // Step 2: Resolve real free stock images, vectors, and videos for each moment in parallel
+    const libraryPool: StockCandidate[] = [];
+    const providerSet = new Set<string>();
+    const resolved = await Promise.all(
+      rawMoments.map(async (m, idx) => {
+        const startSec = Number(Math.max(0, Math.min(safeDur - 1.5, Number(m.startSec) || idx * 4)).toFixed(2));
+        const endSec = Number(
+          Math.max(startSec + 1.5, Math.min(safeDur, Number(m.endSec) || startSec + 3)).toFixed(2)
+        );
+        const query = String(m.query || m.keyword || 'workspace').trim().slice(0, 60);
+        const keywordLabel = String(m.keyword || query).slice(0, 32);
+
+        const searchMode: BrollPreference = prefer === 'mix' ? 'mix' : prefer;
+        const { items: rawItems, sources } = await searchFreeStockMedia(query, searchMode);
+        sources.forEach((s) => providerSet.add(s));
+        let candidates = rawItems;
+
+        if (candidates.length === 0 && m.keyword && m.keyword !== query) {
+          const fallback = await searchFreeStockMedia(m.keyword, 'mix');
+          fallback.sources.forEach((s) => providerSet.add(s));
+          candidates = fallback.items;
+        }
+
+        // Collect all fetched items into the browsable free stock library
+        for (const cand of candidates) {
+          libraryPool.push({ ...cand, keyword: keywordLabel });
+        }
+
+        // Pick primary respecting explicit user preference (or AI preferredType in mix mode)
+        const targetType: BrollMediaType =
+          prefer === 'vector'
+            ? 'vector'
+            : prefer === 'video'
+              ? 'video'
+              : prefer === 'photo'
+                ? 'image'
+                : m.preferredType === 'vector'
+                  ? 'vector'
+                  : m.preferredType === 'video'
+                    ? 'video'
+                    : 'image';
+
+        const primary =
+          candidates.find((c) => c.mediaType === targetType) || candidates[0];
+        if (!primary) return null;
+
+        return {
+          id: `broll_${Date.now()}_${idx}`,
+          keyword: keywordLabel,
+          query,
+          captionText: String(m.captionText || '').slice(0, 180),
+          reason: String(m.reason || '').slice(0, 160),
+          startSec,
+          endSec,
+          mediaType: primary.mediaType,
+          url: primary.url,
+          thumbnailUrl: primary.thumbnailUrl || primary.url,
+          title: primary.title,
+          source: primary.source,
+          enabled: true,
+          alternates: candidates.filter((c) => c.url !== primary.url).slice(0, 6),
+        };
+      })
+    );
+
+    const clips = resolved.filter((item): item is NonNullable<typeof item> => item !== null);
+    const library = dedupeStockCandidates(libraryPool).slice(0, 36);
+    if (clips.length === 0 && library.length === 0) {
+      res.status(404).json({
+        error: 'No matching stock media found for these caption keywords. Try searching a simpler keyword or uploading custom B-roll.',
+      });
+      return;
+    }
+
+    res.json({
+      clips,
+      library,
+      keywords: rawMoments.map((m) => String(m.keyword || m.query).slice(0, 32)).filter(Boolean),
+      provider: Array.from(providerSet).join(' + ') || 'Free Stock Library',
+    });
+  } catch (error) {
+    console.error('B-roll finder error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('B-roll search failed', error),
+    });
+  }
+});
+
+
 // Fast single-step voiceover narration for reel preview & export (gemini-3.8-flash-lite-tts)
 app.post('/api/ai/narrate-reel', async (req, res) => {
   try {
@@ -1544,6 +2324,222 @@ app.post('/api/ai/thumbnail-copy', async (req, res) => {
   }
 });
 
+// Safe same-origin proxy for allowlisted external thumbnail hosts so Canvas exports never taint
+app.get('/api/media/thumbnail-proxy', async (req, res) => {
+  try {
+    const rawUrl = String(req.query.url || '').trim();
+    const safeUrl = isAllowedThumbnailUrl(rawUrl);
+    if (!safeUrl) {
+      res.status(400).json({ error: 'Unsupported or disallowed thumbnail URL.' });
+      return;
+    }
+    const upstream = await fetch(safeUrl, { signal: AbortSignal.timeout(7000) });
+    if (!upstream.ok) {
+      res.status(upstream.status).json({ error: 'Could not fetch upstream thumbnail.' });
+      return;
+    }
+    const ct = (upstream.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (!ct.startsWith('image/')) {
+      res.status(415).json({ error: 'Upstream URL did not return an image.' });
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length > 10 * 1024 * 1024) {
+      res.status(413).json({ error: 'Image too large to proxy.' });
+      return;
+    }
+    res.setHeader('Content-Type', ct);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(buf);
+  } catch (error) {
+    res.status(502).json({ error: formatClientError('Thumbnail proxy failed', error) });
+  }
+});
+
+// AI Auto Thumbnail Best-Frame Selector (multimodal Gemini vision scoring over candidate timeline frames)
+app.post('/api/ai/select-best-frame', async (req, res) => {
+  try {
+    const { title, hook, description, frames } = req.body as {
+      title?: string;
+      hook?: string;
+      description?: string;
+      frames?: Array<{
+        id: string;
+        timeSec: number;
+        captionText?: string;
+        dataUrl?: string;
+        imageUrl?: string;
+      }>;
+    };
+
+    if (!Array.isArray(frames) || frames.length === 0) {
+      res.status(400).json({ error: 'Provide at least one candidate frame from the video timeline.' });
+      return;
+    }
+
+    const validFrames: Array<{
+      id: string;
+      timeSec: number;
+      captionText: string;
+      mimeType: string;
+      base64: string;
+    }> = [];
+
+    for (const f of frames.slice(0, 8)) {
+      const id = String(f.id || `frame_${validFrames.length}`).slice(0, 48);
+      const timeSec = Math.max(0, Number(f.timeSec) || 0);
+      const captionText = String(f.captionText || '').slice(0, 140);
+
+      if (typeof f.dataUrl === 'string') {
+        const match = f.dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/i);
+        if (match) {
+          validFrames.push({
+            id,
+            timeSec,
+            captionText,
+            mimeType: match[1].toLowerCase(),
+            base64: match[2],
+          });
+          continue;
+        }
+      }
+
+      if (typeof f.imageUrl === 'string') {
+        const safeUrl = isAllowedThumbnailUrl(f.imageUrl);
+        if (safeUrl) {
+          try {
+            const upstream = await fetch(safeUrl, { signal: AbortSignal.timeout(5000) });
+            if (upstream.ok) {
+              const ct = (upstream.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+              if (ct.startsWith('image/')) {
+                const buf = Buffer.from(await upstream.arrayBuffer());
+                if (buf.length > 1024 && buf.length <= 4 * 1024 * 1024) {
+                  validFrames.push({
+                    id,
+                    timeSec,
+                    captionText,
+                    mimeType: ct,
+                    base64: buf.toString('base64'),
+                  });
+                }
+              }
+            }
+          } catch {
+            // skip unreachable external candidate frame
+          }
+        }
+      }
+    }
+
+    if (validFrames.length === 0) {
+      res.status(400).json({ error: 'No readable candidate frame images were supplied.' });
+      return;
+    }
+
+    const inputBlocks: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; mime_type: string; data: string }
+    > = [
+      {
+        type: 'text',
+        text: `Analyze these ${validFrames.length} candidate frames extracted from the video "${String(title || '').slice(0, 120)}". Hook: "${String(hook || '').slice(0, 180)}". Summary: "${String(description || '').slice(0, 320)}". Score every single frame from 0 to 100 on thumbnail engagement potential (subject clarity, facial expression or focal point strength, lighting/contrast, motion sharpness, curiosity, and clean space for headline text). Pick the bestFrameId, return ranked scores for all frames, and craft a punchy 2-4 word headline, 2-3 word kicker badge, recommended template from ["split_impact", "editorial_dark", "bold_center", "spotlight_left"], and a high-contrast hex accentColor.`,
+      },
+    ];
+
+    validFrames.forEach((frame, idx) => {
+      inputBlocks.push({
+        type: 'text',
+        text: `Frame ${idx + 1} | id="${frame.id}" | timestamp=${frame.timeSec.toFixed(1)}s${frame.captionText ? ` | caption="${frame.captionText}"` : ''}`,
+      });
+      inputBlocks.push({
+        type: 'image',
+        mime_type: frame.mimeType,
+        data: frame.base64,
+      });
+    });
+
+    const interaction = await createTextInteraction({
+      system_instruction:
+        'You are a top-performing short-form and YouTube thumbnail art director. Evaluate every candidate frame visually and select the single most clickable, engaging, clear frame. Return strictly valid JSON.',
+      input: inputBlocks,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            bestFrameId: { type: 'string' },
+            ranked: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  score: { type: 'number' },
+                  reason: { type: 'string' },
+                },
+                required: ['id', 'score', 'reason'],
+              },
+            },
+            headline: { type: 'string' },
+            kicker: { type: 'string' },
+            template: { type: 'string', enum: ['split_impact', 'editorial_dark', 'bold_center', 'spotlight_left'] },
+            accentColor: { type: 'string' },
+          },
+          required: ['bestFrameId', 'ranked', 'headline', 'kicker', 'template', 'accentColor'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+      bestFrameId?: string;
+      ranked?: Array<{ id: string; score: number; reason: string }>;
+      headline?: string;
+      kicker?: string;
+      template?: string;
+      accentColor?: string;
+    };
+
+    const allowedIds = new Set(validFrames.map((f) => f.id));
+    const rankedClean = (Array.isArray(parsed.ranked) ? parsed.ranked : [])
+      .filter((r) => r && allowedIds.has(r.id))
+      .map((r) => ({
+        id: r.id,
+        score: Math.max(0, Math.min(100, Math.round(Number(r.score) || 0))),
+        reason: String(r.reason || '').slice(0, 140),
+      }))
+      .sort((a, b) => b.score - a.score);
+
+    const bestFrameId =
+      parsed.bestFrameId && allowedIds.has(parsed.bestFrameId)
+        ? parsed.bestFrameId
+        : rankedClean[0]?.id || validFrames[0].id;
+
+    res.json({
+      bestFrameId,
+      ranked: rankedClean,
+      creative: {
+        headline: String(parsed.headline || title || 'WATCH THIS').trim().slice(0, 48).toUpperCase(),
+        kicker: String(parsed.kicker || 'BEST MOMENT').trim().slice(0, 26).toUpperCase(),
+        template:
+          parsed.template === 'editorial_dark' ||
+          parsed.template === 'bold_center' ||
+          parsed.template === 'spotlight_left'
+            ? parsed.template
+            : 'split_impact',
+        accentColor: /^#[0-9a-fA-F]{6}$/.test(String(parsed.accentColor || ''))
+          ? String(parsed.accentColor)
+          : '#2563EB',
+      },
+    });
+  } catch (error) {
+    console.error('Best frame selection error:', getErrorMessage(error));
+    res.status(getHttpStatus(error)).json({
+      error: formatClientError('AI frame selection failed', error),
+    });
+  }
+});
+
 const HOOK_STYLE_GUIDES: Record<string, string> = {
   mix: 'Provide a diverse mix covering curiosity gap, contrarian truth, story opener, direct value, and specific outcome.',
   curiosity: 'Focus on curiosity-gap openers that open a compelling mental loop without clickbait or exaggeration.',
@@ -1575,7 +2571,7 @@ app.post('/api/ai/generate-hooks', async (req, res) => {
     }
 
     const safePlatforms = Array.isArray(platforms)
-      ? platforms.map((p) => String(p).slice(0, 20)).slice(0, 4).join(', ')
+      ? platforms.map((p) => String(p).slice(0, 20)).slice(0, 7).join(', ')
       : 'Instagram Reels, YouTube Shorts, TikTok';
     const styleKey = typeof style === 'string' && style in HOOK_STYLE_GUIDES ? style : 'mix';
 
@@ -1676,7 +2672,7 @@ app.post('/api/ai/social-copy', async (req, res) => {
     const description = String(body.description || '').trim().slice(0, 600);
     const transcript = String(body.transcript || '').trim().slice(0, 2400);
     const platforms = Array.isArray(body.platforms)
-      ? body.platforms.map((p) => String(p).trim().slice(0, 32)).filter(Boolean).slice(0, 4)
+      ? body.platforms.map((p) => String(p).trim().slice(0, 32)).filter(Boolean).slice(0, 7)
       : ['instagram', 'youtube'];
     const toneKey = String(body.tone || 'punchy').toLowerCase();
     const toneGuide = COPY_TONE_GUIDES[toneKey] || COPY_TONE_GUIDES.punchy;
@@ -1783,7 +2779,7 @@ app.post('/api/ai/review-reel', async (req, res) => {
     const description = String(body.description || '').trim().slice(0, 600);
     const durationSec = Math.max(1, Math.min(300, Math.round(Number(body.durationSec || 30))));
     const platforms = Array.isArray(body.platforms)
-      ? body.platforms.map((p) => String(p).trim().slice(0, 32)).filter(Boolean).slice(0, 4)
+      ? body.platforms.map((p) => String(p).trim().slice(0, 32)).filter(Boolean).slice(0, 7)
       : ['instagram', 'youtube'];
     const captionLines = Array.isArray(body.captions)
       ? body.captions

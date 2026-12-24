@@ -1,22 +1,59 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Check, CheckCircle2, Copy, ExternalLink, KeyRound, Loader2, RefreshCw, Settings } from 'lucide-react';
-import { PLATFORM_META, type PlatformConnection, type SocialPlatform } from '../types';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  BookOpen,
+  Calendar as CalendarIcon,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Upload,
+} from 'lucide-react';
+import {
+  PLATFORM_META,
+  STATUS_META,
+  type PlatformConnection,
+  type ReelRecord,
+  type SocialPlatform,
+} from '../types';
+import { ALL_SOCIAL_PLATFORMS, formatTimecode } from '../lib/validation';
 import type { YouTubeChannelInfo } from '../lib/youtubeAuth';
 import {
   DEFAULT_SOCIAL_AUTH_STATUS,
+  SOCIAL_OAUTH_PROVIDERS,
   disconnectSocialProvider,
   fetchSocialAuthStatus,
   isTrustedOAuthOrigin,
+  requestApprovedReelUploadCheck,
   requestSocialAuthUrl,
+  resetServerPlatformSessions,
+  type PlatformUploadResultItem,
   type SocialAuthStatusMap,
   type SocialOAuthProvider,
 } from '../lib/socialOAuth';
-
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface PlatformsViewProps {
   platforms: PlatformConnection[];
+  reels: ReelRecord[];
   onUpdatePlatform: (next: PlatformConnection) => Promise<void> | void;
+  onResetPlatforms: () => Promise<void> | void;
+  onEnforceApprovalAll: () => Promise<void> | void;
+  onUpdateReelSchedule: (
+    reelId: string,
+    date: string,
+    time: string,
+    platforms: SocialPlatform[]
+  ) => Promise<void> | void;
+  onOpenApprovals: (reelId: string) => void;
+  onOpenCalendar: () => void;
   youtubeChannel: YouTubeChannelInfo | null;
   youtubeConnecting: boolean;
   youtubeError: string;
@@ -26,16 +63,83 @@ interface PlatformsViewProps {
 }
 
 const PLATFORM_MONOGRAM: Record<SocialPlatform, { code: string; bg: string; fg: string }> = {
+  facebook: { code: 'FB', bg: 'bg-blue-600', fg: 'text-white' },
+  mojo: { code: 'MJ', bg: 'bg-orange-500', fg: 'text-white' },
   instagram: { code: 'IG', bg: 'bg-slate-900', fg: 'text-white' },
   youtube: { code: 'YT', bg: 'bg-red-600', fg: 'text-white' },
   tiktok: { code: 'TT', bg: 'bg-slate-950', fg: 'text-white' },
-  linkedin: { code: 'IN', bg: 'bg-blue-700', fg: 'text-white' },
+  linkedin: { code: 'LI', bg: 'bg-blue-700', fg: 'text-white' },
+  snapchat: { code: 'SC', bg: 'bg-amber-400', fg: 'text-slate-950' },
 };
 
 const CONNECT_LABEL: Record<SocialOAuthProvider, string> = {
+  facebook: 'Connect Facebook',
+  mojo: 'Connect Mojo',
   instagram: 'Connect Instagram',
   linkedin: 'Connect LinkedIn',
   tiktok: 'Connect TikTok',
+  snapchat: 'Connect Snapchat',
+};
+
+const PLATFORM_SETUP_INFO: Record<
+  SocialPlatform,
+  {
+    portalName: string;
+    portalUrl: string;
+    envVars: string[];
+    scopes: string;
+    note: string;
+  }
+> = {
+  facebook: {
+    portalName: 'Meta for Developers',
+    portalUrl: 'https://developers.facebook.com/apps/',
+    envVars: ['FACEBOOK_CLIENT_ID', 'FACEBOOK_CLIENT_SECRET'],
+    scopes: 'pages_show_list, pages_read_engagement, pages_manage_posts',
+    note: 'Create a Business app, enable Facebook Login, and link your Facebook Page for Reels publishing.',
+  },
+  mojo: {
+    portalName: 'Mojo / Moj Creator',
+    portalUrl: 'https://mojapp.in/',
+    envVars: ['MOJO_CLIENT_ID', 'MOJO_CLIENT_SECRET', 'MOJO_AUTHORIZE_URL', 'MOJO_TOKEN_URL'],
+    scopes: 'creator.profile, video.publish',
+    note: 'Add your Mojo partner OAuth URLs and keys in Settings > Secrets for direct linking, or export finished 9:16 MP4 files from Saved videos to upload in the Moj app.',
+  },
+  instagram: {
+    portalName: 'Meta for Developers',
+    portalUrl: 'https://developers.facebook.com/apps/',
+    envVars: ['INSTAGRAM_CLIENT_ID', 'INSTAGRAM_CLIENT_SECRET'],
+    scopes: 'instagram_business_basic, instagram_business_content_publish',
+    note: 'Requires an Instagram Business or Creator account linked in Meta App Dashboard.',
+  },
+  youtube: {
+    portalName: 'Google Cloud Console',
+    portalUrl: 'https://console.cloud.google.com/apis/library/youtube.googleapis.com',
+    envVars: ['Firebase Google Sign-In (built in)'],
+    scopes: 'https://www.googleapis.com/auth/youtube.upload',
+    note: 'Uses Google popup sign-in directly—no extra secrets needed. Make sure YouTube Data API v3 is enabled.',
+  },
+  tiktok: {
+    portalName: 'TikTok for Developers',
+    portalUrl: 'https://developers.tiktok.com/apps/',
+    envVars: ['TIKTOK_CLIENT_ID', 'TIKTOK_CLIENT_SECRET'],
+    scopes: 'user.info.basic, video.publish',
+    note: 'Enable Login Kit and Content Posting API with PKCE in your TikTok app settings.',
+  },
+  linkedin: {
+    portalName: 'LinkedIn Developers',
+    portalUrl: 'https://www.linkedin.com/developers/apps',
+    envVars: ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET'],
+    scopes: 'openid, profile, w_member_social',
+    note: 'Enable "Sign In with LinkedIn using OpenID Connect" and "Share on LinkedIn".',
+  },
+  snapchat: {
+    portalName: 'Snap Kit / Developer Portal',
+    portalUrl: 'https://developers.snap.com/manage/',
+    envVars: ['SNAPCHAT_CLIENT_ID', 'SNAPCHAT_CLIENT_SECRET'],
+    scopes: 'snapchat-marketing-api',
+    note: 'Register your OAuth redirect URI in Snap Developer Portal. Public Spotlight uploads require Snap Creator API access.',
+  },
 };
 
 function GoogleMark() {
@@ -51,24 +155,36 @@ function GoogleMark() {
 }
 
 function isOAuthProvider(p: SocialPlatform): p is SocialOAuthProvider {
-  return p === 'instagram' || p === 'linkedin' || p === 'tiktok';
+  return p !== 'youtube';
 }
 
-interface PlatformCredentialMeta {
-  provider: SocialPlatform;
+function getScheduleState(reel: ReelRecord): {
   label: string;
-  clientIdPreview: string;
-  hasClientId: boolean;
-  hasClientSecret: boolean;
-  source: 'settings' | 'env' | 'none';
-  idEnv: string;
-  secretEnv: string;
-  redirectUri: string;
+  tone: string;
+  isDue: boolean;
+} {
+  if (reel.status === 'draft') {
+    return { label: 'Draft — Needs approval', tone: 'text-slate-600 bg-slate-100', isDue: false };
+  }
+  if (reel.status === 'pending_approval' || !reel.approvalGranted) {
+    return { label: 'Waiting for manual approval', tone: 'text-amber-800 bg-amber-50 border border-amber-200', isDue: false };
+  }
+  const scheduled = new Date(`${reel.scheduledDate}T${reel.scheduledTime || '12:00'}:00`);
+  if (!Number.isNaN(scheduled.getTime()) && scheduled.getTime() <= Date.now()) {
+    return { label: 'Approved · Due now', tone: 'text-emerald-800 bg-emerald-50 border border-emerald-200', isDue: true };
+  }
+  return { label: 'Approved · Scheduled', tone: 'text-blue-800 bg-blue-50 border border-blue-200', isDue: false };
 }
 
 export function PlatformsView({
   platforms,
+  reels,
   onUpdatePlatform,
+  onResetPlatforms,
+  onEnforceApprovalAll,
+  onUpdateReelSchedule,
+  onOpenApprovals,
+  onOpenCalendar,
   youtubeChannel,
   youtubeConnecting,
   youtubeError,
@@ -79,100 +195,60 @@ export function PlatformsView({
   const [socialStatus, setSocialStatus] = useState<SocialAuthStatusMap>(DEFAULT_SOCIAL_AUTH_STATUS);
   const [connectingProvider, setConnectingProvider] = useState<SocialOAuthProvider | null>(null);
   const [providerErrors, setProviderErrors] = useState<Partial<Record<SocialOAuthProvider, string>>>({});
-  const [openSettings, setOpenSettings] = useState<Partial<Record<SocialPlatform, boolean>>>({});
-  const [credMeta, setCredMeta] = useState<Partial<Record<SocialPlatform, PlatformCredentialMeta>>>({});
-  const [clientIdDrafts, setClientIdDrafts] = useState<Partial<Record<SocialPlatform, string>>>({});
-  const [clientSecretDrafts, setClientSecretDrafts] = useState<Partial<Record<SocialPlatform, string>>>({});
-  const [savingCreds, setSavingCreds] = useState<Partial<Record<SocialPlatform, boolean>>>({});
-  const [credMessages, setCredMessages] = useState<Partial<Record<SocialPlatform, { text: string; ok: boolean }>>>({});
-  const [copiedUri, setCopiedUri] = useState<SocialPlatform | null>(null);
-  const [copiedTesterEmail, setCopiedTesterEmail] = useState(false);
+  const [openSetupGuide, setOpenSetupGuide] = useState(true);
+  const [openCardSetup, setOpenCardSetup] = useState<Partial<Record<SocialPlatform, boolean>>>({});
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
+  const [bannerMsg, setBannerMsg] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const [queueFilter, setQueueFilter] = useState<'all' | 'approved' | 'pending_approval' | 'draft'>('all');
+  const [checkingUploadId, setCheckingUploadId] = useState<string | null>(null);
+  const [uploadResultsById, setUploadResultsById] = useState<Record<string, PlatformUploadResultItem[]>>({});
+  const [uploadErrorById, setUploadErrorById] = useState<Record<string, string>>({});
   const [showYtFixGuide, setShowYtFixGuide] = useState(false);
+
   const firebaseProjectId = firebaseConfig.projectId || '';
+  const callbackUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '/auth/callback';
+
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
-  const loadCredentialMeta = async () => {
-    try {
-      const res = await fetch('/api/platforms/credentials');
-      if (!res.ok) return;
-      const data = (await res.json()) as { credentials?: PlatformCredentialMeta[] };
-      const map: Partial<Record<SocialPlatform, PlatformCredentialMeta>> = {};
-      for (const item of data.credentials || []) {
-        map[item.provider] = item;
-      }
-      setCredMeta(map);
-    } catch {
-      // Keep UI usable even if credentials endpoint is unreachable
-    }
-  };
+  const orderedPlatforms = useMemo(() => {
+    const byKey = new Map(platforms.map((p) => [p.platform, p]));
+    return ALL_SOCIAL_PLATFORMS.map((key) => byKey.get(key)).filter(
+      (item): item is PlatformConnection => Boolean(item)
+    );
+  }, [platforms]);
 
-  const handleSaveCredentials = async (platform: SocialPlatform) => {
-    setSavingCreds((prev) => ({ ...prev, [platform]: true }));
-    setCredMessages((prev) => ({ ...prev, [platform]: undefined }));
-    try {
-      const clientId = (clientIdDrafts[platform] || '').trim();
-      const clientSecret = (clientSecretDrafts[platform] || '').trim();
-      if (!clientId && !clientSecret) {
-        setCredMessages((prev) => ({
-          ...prev,
-          [platform]: { text: 'Enter a Client ID or Key first.', ok: false },
-        }));
-        return;
-      }
-      const res = await fetch('/api/platforms/credentials', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: platform, clientId, clientSecret }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not save platform settings.');
-      }
-      // Clear secret input immediately after storing server-side (write-only)
-      setClientSecretDrafts((prev) => ({ ...prev, [platform]: '' }));
-      setClientIdDrafts((prev) => ({ ...prev, [platform]: '' }));
-      setCredMessages((prev) => ({
-        ...prev,
-        [platform]: { text: 'Saved on server for this session.', ok: true },
-      }));
-      await loadCredentialMeta();
-      await refreshSocialStatus(false);
-    } catch (err) {
-      setCredMessages((prev) => ({
-        ...prev,
-        [platform]: {
-          text: err instanceof Error ? err.message : 'Save failed.',
-          ok: false,
-        },
-      }));
-    } finally {
-      setSavingCreds((prev) => ({ ...prev, [platform]: false }));
-    }
-  };
+  const stats = useMemo(() => {
+    const connectedCount = orderedPlatforms.filter((p) => {
+      if (p.platform === 'youtube') return Boolean(youtubeChannel);
+      return Boolean(socialStatus[p.platform]?.connected);
+    }).length;
+    const approvalProtected = orderedPlatforms.filter((p) => p.requireApproval).length;
+    const approvedScheduled = reels.filter((r) => r.status === 'approved' && r.approvalGranted).length;
+    const pendingApproval = reels.filter((r) => r.status === 'pending_approval').length;
+    return {
+      total: orderedPlatforms.length,
+      connectedCount,
+      approvalProtected,
+      approvedScheduled,
+      pendingApproval,
+    };
+  }, [orderedPlatforms, reels, socialStatus, youtubeChannel]);
 
-  const handleClearCredentials = async (platform: SocialPlatform) => {
-    setSavingCreds((prev) => ({ ...prev, [platform]: true }));
-    setCredMessages((prev) => ({ ...prev, [platform]: undefined }));
-    try {
-      await fetch(`/api/platforms/credentials/${platform}`, { method: 'DELETE' });
-      setClientIdDrafts((prev) => ({ ...prev, [platform]: '' }));
-      setClientSecretDrafts((prev) => ({ ...prev, [platform]: '' }));
-      setCredMessages((prev) => ({
-        ...prev,
-        [platform]: { text: 'Cleared session settings.', ok: true },
-      }));
-      await loadCredentialMeta();
-      await refreshSocialStatus(false);
-    } finally {
-      setSavingCreds((prev) => ({ ...prev, [platform]: false }));
-    }
-  };
+  const queueReels = useMemo(() => {
+    return reels
+      .filter((r) => r.status !== 'published')
+      .filter((r) => queueFilter === 'all' || r.status === queueFilter)
+      .sort((a, b) => `${a.scheduledDate} ${a.scheduledTime}`.localeCompare(`${b.scheduledDate} ${b.scheduledTime}`));
+  }, [reels, queueFilter]);
 
-  const handleCopyRedirect = (platform: SocialPlatform, uri: string) => {
-    void navigator.clipboard?.writeText(uri);
-    setCopiedUri(platform);
-    window.setTimeout(() => setCopiedUri(null), 1800);
+  const copyText = (key: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1800);
   };
 
   const stopPolling = () => {
@@ -182,12 +258,17 @@ export function PlatformsView({
     }
   };
 
+  const showBanner = (text: string, tone: 'ok' | 'err' = 'ok') => {
+    setBannerMsg({ text, tone });
+    window.setTimeout(() => setBannerMsg(null), 4000);
+  };
+
   const refreshSocialStatus = async (syncHandles = false) => {
     try {
       const next = await fetchSocialAuthStatus();
       setSocialStatus(next);
       if (syncHandles) {
-        for (const p of ['instagram', 'linkedin', 'tiktok'] as const) {
+        for (const p of SOCIAL_OAUTH_PROVIDERS) {
           const st = next[p];
           if (st.connected && st.profile?.handle) {
             const match = platforms.find((item) => item.platform === p);
@@ -198,13 +279,12 @@ export function PlatformsView({
         }
       }
     } catch {
-      // Leave current state intact on transient network failure
+      // Keep UI usable on transient network errors
     }
   };
 
   useEffect(() => {
     void refreshSocialStatus(false);
-    void loadCredentialMeta();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -217,18 +297,19 @@ export function PlatformsView({
       if (data?.type === 'OAUTH_AUTH_SUCCESS') {
         stopPolling();
         popupRef.current = null;
-        const p = data.provider;
         setConnectingProvider(null);
-        if (p === 'instagram' || p === 'linkedin' || p === 'tiktok') {
+        const p = data.provider as SocialOAuthProvider | undefined;
+        if (p && SOCIAL_OAUTH_PROVIDERS.includes(p)) {
           setProviderErrors((prev) => ({ ...prev, [p]: '' }));
+          showBanner(`${PLATFORM_META[p].label} connected.`);
         }
         void refreshSocialStatus(true);
       } else if (data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
-        const p = data.provider;
         setConnectingProvider(null);
-        if (p === 'instagram' || p === 'linkedin' || p === 'tiktok') {
+        const p = data.provider as SocialOAuthProvider | undefined;
+        if (p && SOCIAL_OAUTH_PROVIDERS.includes(p)) {
           setProviderErrors((prev) => ({
             ...prev,
             [p]: data.error || `Could not connect ${PLATFORM_META[p].label}.`,
@@ -252,14 +333,14 @@ export function PlatformsView({
       const result = await requestSocialAuthUrl(provider);
       if (!result.url) {
         setConnectingProvider(null);
+        setOpenCardSetup((prev) => ({ ...prev, [provider]: true }));
         setProviderErrors((prev) => ({
           ...prev,
-          [provider]: result.error || `Could not start ${PLATFORM_META[provider].label} connection.`,
+          [provider]: result.error || `Setup required before connecting ${PLATFORM_META[provider].label}.`,
         }));
         return;
       }
 
-      // Open the OAuth provider's URL directly in a popup (never inside the iframe or via a container redirect)
       const popup = window.open(result.url, `oauth_${provider}`, 'width=600,height=720');
       if (!popup) {
         setConnectingProvider(null);
@@ -277,7 +358,6 @@ export function PlatformsView({
         stopPolling();
         popupRef.current = null;
         setConnectingProvider(null);
-        // Re-check status in case a COOP header severed window.opener
         await refreshSocialStatus(true);
       }, 500);
     } catch (err) {
@@ -299,6 +379,7 @@ export function PlatformsView({
       if (match) {
         void onUpdatePlatform({ ...match, connected: false });
       }
+      showBanner(`Disconnected ${PLATFORM_META[provider].label}.`);
     } catch (err) {
       setProviderErrors((prev) => ({
         ...prev,
@@ -309,21 +390,261 @@ export function PlatformsView({
     }
   };
 
+  const handleConfirmReset = async () => {
+    setIsResetting(true);
+    try {
+      await resetServerPlatformSessions().catch(() => {
+        // Continue clearing workspace defaults even if session was already empty
+      });
+      await onDisconnectYouTube();
+      await onResetPlatforms();
+      setSocialStatus(DEFAULT_SOCIAL_AUTH_STATUS);
+      setProviderErrors({});
+      setUploadResultsById({});
+      setUploadErrorById({});
+      setConfirmReset(false);
+      showBanner('All 7 platforms reset to clean defaults with manual approval enabled.');
+    } catch (err) {
+      showBanner(err instanceof Error ? err.message : 'Could not reset platforms.', 'err');
+    } finally {
+      setIsResetting(false);
+    }
+  };
+
+  const handleToggleQueuePlatform = (reel: ReelRecord, platform: SocialPlatform) => {
+    const exists = reel.platforms.includes(platform);
+    const next = exists
+      ? reel.platforms.filter((p) => p !== platform)
+      : [...reel.platforms, platform].slice(0, 7);
+    if (next.length === 0) return;
+    void onUpdateReelSchedule(reel.id, reel.scheduledDate, reel.scheduledTime, next);
+  };
+
+  const handleCheckAndUpload = async (reel: ReelRecord) => {
+    if (!reel.approvalGranted) {
+      setUploadErrorById((prev) => ({
+        ...prev,
+        [reel.id]: 'Approve this reel manually in Approvals before uploading.',
+      }));
+      return;
+    }
+    setCheckingUploadId(reel.id);
+    setUploadErrorById((prev) => ({ ...prev, [reel.id]: '' }));
+    try {
+      const resp = await requestApprovedReelUploadCheck({
+        reelId: reel.id,
+        title: reel.title,
+        description: reel.description,
+        platforms: reel.platforms,
+        approvalGranted: reel.approvalGranted,
+        scheduledDate: reel.scheduledDate,
+        scheduledTime: reel.scheduledTime,
+      });
+      if (!resp.ok) {
+        setUploadErrorById((prev) => ({
+          ...prev,
+          [reel.id]: resp.error || 'Could not verify upload status.',
+        }));
+      } else {
+        setUploadResultsById((prev) => ({ ...prev, [reel.id]: resp.results }));
+      }
+    } catch (err) {
+      setUploadErrorById((prev) => ({
+        ...prev,
+        [reel.id]: err instanceof Error ? err.message : 'Upload check failed.',
+      }));
+    } finally {
+      setCheckingUploadId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-[28px] font-bold tracking-tight text-slate-900 leading-tight">
-          Platforms
-        </h1>
-        <p className="text-sm text-slate-500 mt-1">
-          Connect YouTube, Instagram, LinkedIn, and TikTok accounts and configure defaults for each destination.
-        </p>
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-[28px] font-bold tracking-tight text-slate-900 leading-tight">
+            Platforms
+          </h1>
+          <p className="text-sm text-slate-500 mt-1">
+            Connect Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, and Snapchat. Every reel requires manual approval before upload.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setOpenSetupGuide((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <BookOpen className="w-3.5 h-3.5 text-blue-600" />
+            {openSetupGuide ? 'Hide setup guide' : 'How to connect apps'}
+          </button>
+
+          {stats.approvalProtected < stats.total && (
+            <button
+              type="button"
+              onClick={() => {
+                void onEnforceApprovalAll();
+                showBanner('Manual approval enabled on all 7 platforms.');
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Require approval on all
+            </button>
+          )}
+
+          {confirmReset ? (
+            <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+              <span className="text-xs font-medium text-red-800">Reset all 7?</span>
+              <button
+                type="button"
+                disabled={isResetting}
+                onClick={() => void handleConfirmReset()}
+                className="px-2.5 py-1 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                {isResetting ? 'Resetting...' : 'Confirm'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                className="px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:border-red-300 hover:text-red-700 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset platforms
+            </button>
+          )}
+        </div>
       </div>
 
+      {bannerMsg && (
+        <div
+          className={`flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold border ${
+            bannerMsg.tone === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-red-50 border-red-200 text-red-700'
+          }`}
+        >
+          {bannerMsg.tone === 'ok' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{bannerMsg.text}</span>
+        </div>
+      )}
+
+      {/* Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200/90 rounded-2xl divide-y lg:divide-y-0 lg:divide-x divide-slate-100 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Platforms</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">{stats.total}</p>
+          <p className="text-[11px] text-slate-500 mt-0.5">FB · MJ · IG · YT · TT · LI · SC</p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Connected accounts</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
+            {stats.connectedCount} / {stats.total}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-0.5">Active OAuth links</p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Manual approval</p>
+          <p className={`text-2xl font-bold mt-1 font-mono tabular-nums ${stats.approvalProtected === stats.total ? 'text-emerald-700' : 'text-amber-600'}`}>
+            {stats.approvalProtected} / {stats.total}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-0.5">Approval gate enabled</p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs font-medium text-slate-500">Upload queue</p>
+          <p className="text-2xl font-bold text-blue-600 mt-1 font-mono tabular-nums">{stats.approvedScheduled}</p>
+          <p className="text-[11px] text-slate-500 mt-0.5">{stats.pendingApproval} awaiting approval</p>
+        </div>
+      </div>
+
+      {/* How to connect apps guide */}
+      {openSetupGuide && (
+        <section className="bg-slate-900 text-slate-100 rounded-2xl p-6 space-y-5 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-white">
+                How to connect your social media apps for approved reel uploads
+              </h2>
+              <p className="text-xs text-slate-300 mt-1">
+                Follow these 4 steps once per platform. Credentials stay strictly server-side in Settings &gt; Secrets.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOpenSetupGuide(false)}
+              className="text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+            >
+              Collapse
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs">
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
+              <p className="font-bold text-blue-300">1. Create a developer app</p>
+              <p className="text-slate-300 leading-relaxed">
+                Open the platform portal linked inside each card below (Meta for Facebook &amp; Instagram, TikTok, LinkedIn, Snap Kit, Mojo, or Google Cloud for YouTube).
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
+              <p className="font-bold text-blue-300">2. Register the callback URL</p>
+              <p className="text-slate-300 leading-relaxed">
+                Paste the exact OAuth redirect URL below into your app settings (add both your Development and Shared URLs).
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
+              <p className="font-bold text-blue-300">3. Add keys in Secrets</p>
+              <p className="text-slate-300 leading-relaxed">
+                Add each platform&apos;s <span className="font-mono text-white">CLIENT_ID</span> and{' '}
+                <span className="font-mono text-white">CLIENT_SECRET</span> inside{' '}
+                <span className="font-semibold text-white">Settings &gt; Secrets</span>, then click Connect.
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
+              <p className="font-bold text-emerald-300">4. Approve &amp; schedule</p>
+              <p className="text-slate-300 leading-relaxed">
+                No reel can upload automatically. Approve it manually in <span className="font-semibold text-white">Approvals</span>, pick date/time below, and run upload when due.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <span className="text-[11px] font-semibold text-slate-300">OAuth Callback URL:</span>
+            <code className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-white/10 font-mono text-[11px] text-emerald-300 break-all">
+              {callbackUrl}
+            </code>
+            <button
+              type="button"
+              onClick={() => copyText('global_cb', callbackUrl)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white cursor-pointer"
+            >
+              {copiedKey === 'global_cb' ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === 'global_cb' ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Platform Cards Grid (All 7 Platforms) */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {platforms.map((conn) => {
+        {orderedPlatforms.map((conn) => {
           const meta = PLATFORM_META[conn.platform];
           const mono = PLATFORM_MONOGRAM[conn.platform];
+          const setup = PLATFORM_SETUP_INFO[conn.platform];
           const isYouTube = conn.platform === 'youtube';
           const isYouTubeLive = isYouTube && Boolean(youtubeChannel);
           const oauthProvider = isOAuthProvider(conn.platform) ? conn.platform : null;
@@ -332,11 +653,12 @@ export function PlatformsView({
           const isSocialConnecting = oauthProvider !== null && connectingProvider === oauthProvider;
           const socialErr = oauthProvider ? providerErrors[oauthProvider] || '' : '';
           const isLive = isYouTubeLive || isSocialLive;
+          const isExpanded = Boolean(openCardSetup[conn.platform]);
 
           return (
             <section
               key={conn.id}
-              className={`bg-white border rounded-2xl p-6 space-y-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-shadow hover:shadow-xs ${
+              className={`bg-white border rounded-2xl p-6 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-shadow hover:shadow-xs ${
                 isLive ? 'border-emerald-200' : 'border-slate-200/90'
               }`}
             >
@@ -354,11 +676,11 @@ export function PlatformsView({
                       {meta.aspectNote} ·{' '}
                       {isYouTube ? (
                         <span className={isYouTubeLive ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
-                          {isYouTubeLive ? 'Channel connected' : conn.connected ? 'Reconnect to publish' : 'Not connected'}
+                          {isYouTubeLive ? 'Connected' : 'Not connected'}
                         </span>
                       ) : (
-                        <span className={isSocialLive ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
-                          {isSocialLive ? 'Connected' : social?.configured ? 'Ready to connect' : 'Not connected'}
+                        <span className={isSocialLive ? 'text-emerald-700 font-semibold' : social?.configured ? 'text-blue-700 font-medium' : 'text-slate-500'}>
+                          {isSocialLive ? 'Connected' : social?.configured ? 'Ready to connect' : 'Setup needed'}
                         </span>
                       )}
                     </p>
@@ -436,7 +758,7 @@ export function PlatformsView({
                 ) : null}
               </div>
 
-              {/* Real connected YouTube channel panel */}
+              {/* Connected YouTube channel */}
               {isYouTube && isYouTubeLive && youtubeChannel && (
                 <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-50/70 border border-emerald-200/80 p-3.5">
                   <div className="flex items-center gap-3 min-w-0">
@@ -475,7 +797,7 @@ export function PlatformsView({
                 </div>
               )}
 
-              {/* Real connected Instagram / LinkedIn / TikTok profile panel */}
+              {/* Connected OAuth profile */}
               {oauthProvider && isSocialLive && social?.profile && (
                 <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-50/70 border border-emerald-200/80 p-3.5">
                   <div className="flex items-center gap-3 min-w-0">
@@ -514,142 +836,67 @@ export function PlatformsView({
               )}
 
               {isYouTube && youtubeError && (
-                <div className="space-y-2.5">
+                <div className="space-y-2">
                   <div className="flex items-start gap-2 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700">
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span className="leading-snug">{youtubeError}</span>
                   </div>
-                  {(showYtFixGuide || /403|access_denied|testing|popup was closed/i.test(youtubeError)) && firebaseProjectId && (
-                    <div className="rounded-xl bg-amber-50/80 border border-amber-200 px-3.5 py-3 space-y-2 text-[11px] text-amber-950">
-                      <p className="font-semibold">How to fix Google Error 403: access_denied</p>
-                      <ol className="list-decimal list-inside space-y-1 text-amber-900 leading-snug">
-                        <li>
-                          Open{' '}
-                          <a
-                            href={`https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseProjectId)}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
-                          >
-                            Google Auth Audience
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>{' '}
-                          (project <span className="font-mono font-semibold">{firebaseProjectId}</span>).
-                        </li>
-                        <li>
-                          Under <strong>Test users</strong>, click <strong>+ Add users</strong> and add your Google account email
-                          {userEmail ? (
-                            <span className="inline-flex items-center gap-1 ml-1">
-                              (<span className="font-mono font-semibold">{userEmail}</span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void navigator.clipboard?.writeText(userEmail);
-                                  setCopiedTesterEmail(true);
-                                  window.setTimeout(() => setCopiedTesterEmail(false), 1800);
-                                }}
-                                title="Copy email"
-                                className="inline-flex items-center text-amber-800 hover:text-amber-950 cursor-pointer"
-                              >
-                                {copiedTesterEmail ? <Check className="w-3 h-3 text-emerald-700" /> : <Copy className="w-3 h-3" />}
-                              </button>)
-                            </span>
-                          ) : null}, then click <strong>Save</strong> (or click <strong>Publish app</strong>).
-                        </li>
-                        <li>
-                          Confirm{' '}
-                          <a
-                            href={`https://console.cloud.google.com/apis/library/youtube.googleapis.com?project=${encodeURIComponent(firebaseProjectId)}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
-                          >
-                            YouTube Data API v3
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>{' '}
-                          is enabled, then click <strong>Connect YouTube</strong> again.
-                        </li>
-                      </ol>
-                    </div>
+                  {firebaseProjectId && (
+                    <button
+                      type="button"
+                      onClick={() => setShowYtFixGuide((v) => !v)}
+                      className="text-xs font-semibold text-blue-600 hover:text-blue-700 underline underline-offset-2 cursor-pointer"
+                    >
+                      {showYtFixGuide ? 'Hide Google 403 fix steps' : 'How to fix Google Error 403'}
+                    </button>
                   )}
                 </div>
               )}
 
+              {isYouTube && showYtFixGuide && firebaseProjectId && (
+                <div className="rounded-xl bg-amber-50/80 border border-amber-200 px-3.5 py-3 space-y-2 text-[11px] text-amber-950">
+                  <p className="font-semibold">Fix Google Error 403: access_denied</p>
+                  <ol className="list-decimal list-inside space-y-1 text-amber-900 leading-snug">
+                    <li>
+                      Open{' '}
+                      <a
+                        href={`https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseProjectId)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-semibold underline underline-offset-2"
+                      >
+                        Google Auth Audience
+                      </a>{' '}
+                      (<span className="font-mono">{firebaseProjectId}</span>).
+                    </li>
+                    <li>
+                      Add your email{userEmail ? <> (<span className="font-mono">{userEmail}</span>)</> : null} under <strong>Test users</strong>.
+                    </li>
+                    <li>
+                      Ensure{' '}
+                      <a
+                        href={`https://console.cloud.google.com/apis/library/youtube.googleapis.com?project=${encodeURIComponent(firebaseProjectId)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-semibold underline underline-offset-2"
+                      >
+                        YouTube Data API v3
+                      </a>{' '}
+                      is enabled, then click Connect YouTube again.
+                    </li>
+                  </ol>
+                </div>
+              )}
+
               {oauthProvider && socialErr && (
-                <div className="flex items-start gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-800">
+                <div className="flex items-start gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span className="leading-snug">{socialErr}</span>
                 </div>
               )}
 
-              {isYouTube && !isYouTubeLive && !youtubeError && (
-                <div className="space-y-2">
-                  <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/70 rounded-xl px-3.5 py-2.5 leading-snug">
-                    Connect your Google account with your YouTube channel to see real channel stats and upload Shorts directly from{' '}
-                    <span className="font-semibold text-slate-700">Saved videos</span> after your approval.{' '}
-                    <button
-                      type="button"
-                      onClick={() => setShowYtFixGuide((v) => !v)}
-                      className="font-semibold text-blue-600 hover:text-blue-700 underline underline-offset-2 cursor-pointer"
-                    >
-                      {showYtFixGuide ? 'Hide 403 help' : 'Getting Error 403?'}
-                    </button>
-                  </p>
-                  {showYtFixGuide && firebaseProjectId && (
-                    <div className="rounded-xl bg-amber-50/80 border border-amber-200 px-3.5 py-3 space-y-2 text-[11px] text-amber-950">
-                      <p className="font-semibold">Fix Google Error 403: access_denied</p>
-                      <ol className="list-decimal list-inside space-y-1 text-amber-900 leading-snug">
-                        <li>
-                          Open{' '}
-                          <a
-                            href={`https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(firebaseProjectId)}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
-                          >
-                            Google Auth Audience
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>{' '}
-                          (<span className="font-mono font-semibold">{firebaseProjectId}</span>).
-                        </li>
-                        <li>
-                          Add your email{userEmail ? <> (<span className="font-mono font-semibold">{userEmail}</span>)</> : null} under <strong>Test users</strong> and click <strong>Save</strong>.
-                        </li>
-                        <li>
-                          Ensure{' '}
-                          <a
-                            href={`https://console.cloud.google.com/apis/library/youtube.googleapis.com?project=${encodeURIComponent(firebaseProjectId)}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="font-semibold underline underline-offset-2 hover:text-amber-700 inline-flex items-center gap-0.5"
-                          >
-                            YouTube Data API v3
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>{' '}
-                          is enabled, then retry.
-                        </li>
-                      </ol>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {oauthProvider && !isSocialLive && !socialErr && (
-                <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/70 rounded-xl px-3.5 py-2.5 leading-snug">
-                  {social?.configured ? (
-                    <>Click <span className="font-semibold text-slate-700">{CONNECT_LABEL[oauthProvider]}</span> to sign in via popup and link your {meta.label} account.</>
-                  ) : (
-                    <>
-                      To enable one-click OAuth for {meta.label}, add{' '}
-                      <span className="font-mono text-[11px] text-slate-700">{social?.missingSecrets.join(', ')}</span>{' '}
-                      in Settings &gt; Secrets. Meanwhile, download full MP4 files from{' '}
-                      <span className="font-semibold text-slate-700">Saved videos</span>.
-                    </>
-                  )}
-                </p>
-              )}
-
-              <div className="grid grid-cols-1 gap-4">
+              {/* Handle & hashtags */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block">
                   <span className="text-xs font-semibold text-slate-700">Account handle</span>
                   <input
@@ -658,7 +905,7 @@ export function PlatformsView({
                     onChange={(e) =>
                       void onUpdatePlatform({ ...conn, handle: e.target.value.slice(0, 80) })
                     }
-                    className="mt-1.5 w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white text-slate-900 transition-colors"
+                    className="mt-1 w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white text-slate-900"
                   />
                 </label>
 
@@ -673,30 +920,34 @@ export function PlatformsView({
                         defaultHashtags: e.target.value.slice(0, 280),
                       })
                     }
-                    className="mt-1.5 w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white text-slate-900 transition-colors"
+                    className="mt-1 w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white text-slate-900"
                   />
                 </label>
               </div>
 
-              <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-100">
+              {/* Manual approval gate toggle */}
+              <div className="flex items-center justify-between gap-4 pt-3 border-t border-slate-100">
                 <div>
-                  <span className="block text-sm font-semibold text-slate-900">
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                    <ShieldCheck className={`w-4 h-4 ${conn.requireApproval ? 'text-emerald-600' : 'text-amber-500'}`} />
                     Require manual approval before upload
                   </span>
                   <span className="block text-xs text-slate-500 mt-0.5">
-                    Reels stay in the Approvals queue until explicitly cleared
+                    {conn.requireApproval
+                      ? 'Protected: reels stay in Approvals until you sign off.'
+                      : 'Warning: turn on to prevent unapproved uploads.'}
                   </span>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={conn.requireApproval}
-                  aria-label="Require manual approval before upload"
+                  aria-label={`Require manual approval before upload for ${meta.label}`}
                   onClick={() =>
                     void onUpdatePlatform({ ...conn, requireApproval: !conn.requireApproval })
                   }
                   className={`relative w-11 h-6 rounded-full transition-colors shrink-0 cursor-pointer ${
-                    conn.requireApproval ? 'bg-blue-600' : 'bg-slate-200'
+                    conn.requireApproval ? 'bg-emerald-600' : 'bg-slate-200'
                   }`}
                 >
                   <span
@@ -707,111 +958,68 @@ export function PlatformsView({
                 </button>
               </div>
 
-              {/* Platform Client ID & Key Settings */}
-              <div className="pt-3 border-t border-slate-100">
+              {/* Expandable Connection Guide */}
+              <div className="pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() =>
-                    setOpenSettings((prev) => ({ ...prev, [conn.platform]: !prev[conn.platform] }))
+                    setOpenCardSetup((prev) => ({ ...prev, [conn.platform]: !prev[conn.platform] }))
                   }
-                  aria-expanded={Boolean(openSettings[conn.platform])}
-                  className="w-full flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 cursor-pointer transition-colors"
+                  aria-expanded={isExpanded}
+                  className="w-full flex items-center justify-between text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 cursor-pointer"
                 >
-                  <span className="inline-flex items-center gap-1.5">
-                    <Settings className="w-3.5 h-3.5 text-slate-500" />
-                    API &amp; OAuth settings (Client ID &amp; Key)
-                  </span>
-                  {credMeta[conn.platform]?.hasClientId && credMeta[conn.platform]?.hasClientSecret ? (
-                    <span className="text-[11px] font-medium text-emerald-700">Configured</span>
-                  ) : (
-                    <span className="text-[11px] font-normal text-slate-400">
-                      {openSettings[conn.platform] ? 'Hide' : 'Configure'}
-                    </span>
-                  )}
+                  <span>How to connect {meta.label}</span>
+                  {isExpanded ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
                 </button>
 
-                {openSettings[conn.platform] && (() => {
-                  const metaInfo = credMeta[conn.platform];
-                  const idLabel = conn.platform === 'tiktok' ? 'Client key' : 'Client ID';
-                  const keyLabel = conn.platform === 'youtube' ? 'API key / secret' : 'Client secret';
-                  const msg = credMessages[conn.platform];
-                  const isSaving = Boolean(savingCreds[conn.platform]);
-                  const redirectUri =
-                    metaInfo?.redirectUri ||
-                    (conn.platform === 'youtube'
-                      ? window.location.origin
-                      : `${window.location.origin}/auth/callback`);
-                  return (
-                    <div className="mt-3 rounded-xl bg-slate-50/80 border border-slate-200/80 p-3.5 space-y-3">
-                      <label className="block">
-                        <span className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
-                          <span>{idLabel}</span>
-                          {metaInfo?.hasClientId && (
-                            <span className="font-mono text-[10px] font-normal text-emerald-700">
-                              Set ({metaInfo.clientIdPreview})
-                            </span>
-                          )}
-                        </span>
-                        <input
-                          type="text"
-                          value={clientIdDrafts[conn.platform] || ''}
-                          onChange={(e) =>
-                            setClientIdDrafts((prev) => ({
-                              ...prev,
-                              [conn.platform]: e.target.value.slice(0, 240),
-                            }))
-                          }
-                          placeholder={metaInfo?.hasClientId ? 'Enter new value to replace' : `Paste ${idLabel}`}
-                          autoComplete="off"
-                          className="mt-1 w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white text-slate-900"
-                        />
-                      </label>
+                {isExpanded && (
+                  <div className="mt-2.5 rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2.5 text-xs text-slate-700">
+                    <p className="leading-relaxed">{setup.note}</p>
 
-                      <label className="block">
-                        <span className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
-                          <span className="inline-flex items-center gap-1">
-                            <KeyRound className="w-3 h-3 text-slate-400" />
-                            {keyLabel}
-                          </span>
-                          {metaInfo?.hasClientSecret && (
-                            <span className="font-mono text-[10px] font-normal text-emerald-700">
-                              Set ({metaInfo.source === 'env' ? 'Secrets' : 'Session'})
-                            </span>
-                          )}
-                        </span>
-                        <input
-                          type="password"
-                          value={clientSecretDrafts[conn.platform] || ''}
-                          onChange={(e) =>
-                            setClientSecretDrafts((prev) => ({
-                              ...prev,
-                              [conn.platform]: e.target.value.slice(0, 400),
-                            }))
-                          }
-                          placeholder={metaInfo?.hasClientSecret ? '•••••••• (write-only)' : `Paste ${keyLabel}`}
-                          autoComplete="new-password"
-                          className="mt-1 w-full px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white text-slate-900"
-                        />
-                      </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={setup.portalUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:text-blue-700"
+                      >
+                        Open {setup.portalName}
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
 
+                    <div>
+                      <span className="block text-[11px] font-semibold text-slate-600">
+                        Required Secrets (Settings &gt; Secrets)
+                      </span>
+                      <div className="flex flex-wrap gap-1.5 mt-1">
+                        {setup.envVars.map((envName) => (
+                          <code
+                            key={envName}
+                            className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10.5px] text-slate-800"
+                          >
+                            {envName}
+                          </code>
+                        ))}
+                      </div>
+                    </div>
+
+                    {!isYouTube && (
                       <div>
-                        <span className="block text-[11px] font-semibold text-slate-700 mb-1">
-                          Authorized redirect URI
+                        <span className="block text-[11px] font-semibold text-slate-600">
+                          Redirect URI to register
                         </span>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            readOnly
-                            value={redirectUri}
-                            className="flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg text-slate-600"
-                          />
+                        <div className="flex items-center gap-1.5 mt-1">
+                          <code className="flex-1 min-w-0 truncate px-2 py-1 rounded bg-white border border-slate-200 font-mono text-[10.5px] text-slate-700">
+                            {callbackUrl}
+                          </code>
                           <button
                             type="button"
-                            onClick={() => handleCopyRedirect(conn.platform, redirectUri)}
-                            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 cursor-pointer shrink-0"
-                            title="Copy redirect URI"
+                            onClick={() => copyText(conn.platform, callbackUrl)}
+                            className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 cursor-pointer shrink-0"
+                            title="Copy callback URL"
                           >
-                            {copiedUri === conn.platform ? (
+                            {copiedKey === conn.platform ? (
                               <Check className="w-3.5 h-3.5 text-emerald-600" />
                             ) : (
                               <Copy className="w-3.5 h-3.5" />
@@ -819,51 +1027,216 @@ export function PlatformsView({
                           </button>
                         </div>
                       </div>
+                    )}
 
-                      {msg && (
-                        <p className={`text-[11px] font-medium ${msg.ok ? 'text-emerald-700' : 'text-red-700'}`}>
-                          {msg.text}
-                        </p>
-                      )}
-
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={isSaving}
-                            onClick={() => void handleSaveCredentials(conn.platform)}
-                            className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
-                          >
-                            {isSaving ? 'Saving...' : 'Save settings'}
-                          </button>
-                          {metaInfo?.source === 'settings' && (
-                            <button
-                              type="button"
-                              disabled={isSaving}
-                              onClick={() => void handleClearCredentials(conn.platform)}
-                              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-red-700 rounded-lg cursor-pointer disabled:opacity-50"
-                            >
-                              Clear
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {metaInfo && (
-                        <p className="text-[10px] text-slate-500 leading-snug">
-                          Keys stay write-only in server memory for this session and are never saved in browser storage. For permanent setup, add{' '}
-                          <span className="font-mono text-slate-700">{metaInfo.idEnv}</span> &amp;{' '}
-                          <span className="font-mono text-slate-700">{metaInfo.secretEnv}</span> in Settings &gt; Secrets.
-                        </p>
-                      )}
-                    </div>
-                  );
-                })()}
+                    <p className="text-[11px] text-slate-500">
+                      Scopes: <span className="font-mono text-slate-700">{setup.scopes}</span>
+                    </p>
+                  </div>
+                )}
               </div>
             </section>
           );
         })}
       </div>
+
+      {/* Scheduled Upload Queue */}
+      <section className="bg-white border border-slate-200/90 rounded-2xl p-6 space-y-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">Schedule reels for upload</h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Assign target platforms, date, and time. Only manually approved reels can be dispatched for upload.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'approved', label: 'Approved' },
+                  { id: 'pending_approval', label: 'Pending' },
+                  { id: 'draft', label: 'Drafts' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setQueueFilter(tab.id)}
+                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    queueFilter === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={onOpenCalendar}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              <CalendarIcon className="w-3.5 h-3.5" />
+              Open calendar
+            </button>
+          </div>
+        </div>
+
+        {queueReels.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 p-8 text-center text-sm text-slate-500">
+            No reels in this view yet. Create clips in Studio or adjust the filter above.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {queueReels.map((reel) => {
+              const sched = getScheduleState(reel);
+              const results = uploadResultsById[reel.id] || [];
+              const errMsg = uploadErrorById[reel.id] || '';
+              const isChecking = checkingUploadId === reel.id;
+              return (
+                <div key={reel.id} className="py-5 first:pt-1 last:pb-1 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className={`font-semibold ${STATUS_META[reel.status].textClass}`}>
+                          {STATUS_META[reel.status].label}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${sched.tone}`}>
+                          {sched.label}
+                        </span>
+                        <span className="font-mono text-slate-400 tabular-nums">
+                          {formatTimecode(reel.durationSec)}
+                        </span>
+                      </div>
+                      <h3 className="text-sm font-bold text-slate-900 truncate">{reel.title}</h3>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                        <CalendarIcon className="w-3.5 h-3.5 text-slate-400" />
+                        <input
+                          type="date"
+                          value={reel.scheduledDate}
+                          onChange={(e) =>
+                            void onUpdateReelSchedule(
+                              reel.id,
+                              e.target.value,
+                              reel.scheduledTime,
+                              reel.platforms
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white text-slate-900"
+                        />
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                        <Clock className="w-3.5 h-3.5 text-slate-400" />
+                        <input
+                          type="time"
+                          value={reel.scheduledTime}
+                          onChange={(e) =>
+                            void onUpdateReelSchedule(
+                              reel.id,
+                              reel.scheduledDate,
+                              e.target.value,
+                              reel.platforms
+                            )
+                          }
+                          className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white text-slate-900"
+                        />
+                      </label>
+
+                      {reel.approvalGranted && reel.status === 'approved' ? (
+                        <button
+                          type="button"
+                          disabled={isChecking}
+                          onClick={() => void handleCheckAndUpload(reel)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isChecking ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" />
+                          )}
+                          {isChecking ? 'Checking...' : 'Check & upload'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onOpenApprovals(reel.id)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Review &amp; approve
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Platform destination toggles for all 7 platforms */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {ALL_SOCIAL_PLATFORMS.map((p) => {
+                      const active = reel.platforms.includes(p);
+                      const isLive = p === 'youtube' ? Boolean(youtubeChannel) : Boolean(socialStatus[p]?.connected);
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => handleToggleQueuePlatform(reel, p)}
+                          title={`${PLATFORM_META[p].label}${isLive ? ' (connected)' : ' (not connected)'}`}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-lg border transition-colors cursor-pointer ${
+                            active
+                              ? 'border-blue-600 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${isLive ? 'bg-emerald-500' : 'bg-slate-300'}`}
+                            aria-hidden="true"
+                          />
+                          {PLATFORM_META[p].short}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {errMsg && (
+                    <p className="text-xs font-medium text-red-700 flex items-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      {errMsg}
+                    </p>
+                  )}
+
+                  {results.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      {results.map((item) => {
+                        const label =
+                          item.platform in PLATFORM_META
+                            ? PLATFORM_META[item.platform as SocialPlatform].label
+                            : item.platform;
+                        return (
+                          <div
+                            key={item.platform}
+                            className={`rounded-lg px-3 py-2 text-[11px] border ${
+                              item.status === 'ready_for_upload'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                : item.status === 'manual_export_required'
+                                  ? 'bg-blue-50 border-blue-200 text-blue-900'
+                                  : 'bg-amber-50 border-amber-200 text-amber-900'
+                            }`}
+                          >
+                            <span className="font-bold">{label}: </span>
+                            {item.message}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -37,6 +37,7 @@ export interface SfxCue {
 }
 
 export interface SfxCueOverride {
+  sfxId?: string; // per-cue replacement (built-in SfxId or custom:<id>)
   offsetSec?: number; // nudge delta relative to auto-synced time (-5s to +5s)
   muted?: boolean;
   deleted?: boolean;
@@ -294,12 +295,21 @@ export function buildAutoSfxCues(
       (c) => c.category === cue.category && Math.abs(c.triggerSec - adjusted) < 0.16
     );
     if (!duplicate) {
+      const overriddenSfxId =
+        typeof ov?.sfxId === 'string' && ov.sfxId.trim().length > 0 ? ov.sfxId.trim() : cue.sfxId;
+      const customFlag = isCustomSfxId(overriddenSfxId);
+      const nextDef = !customFlag
+        ? SFX_LIBRARY.find((item) => item.id === overriddenSfxId)
+        : undefined;
       cues.push({
         ...cue,
+        sfxId: overriddenSfxId,
+        category: nextDef ? nextDef.category : cue.category,
+        label: nextDef && overriddenSfxId !== cue.sfxId ? nextDef.name : cue.label,
         baseTriggerSec,
         triggerSec: adjusted,
         muted: Boolean(ov?.muted),
-        isCustom: isCustomSfxId(cue.sfxId),
+        isCustom: customFlag,
       });
     }
   };

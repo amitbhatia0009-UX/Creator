@@ -29,6 +29,7 @@ import {
   removeBrandTemplate,
   removeReel,
   removeReelsBatch,
+  resetAllPlatformsInFirestore,
   saveBrandTemplate,
   saveGeneratedBatch,
   seedSampleWorkspaceInFirestore,
@@ -268,9 +269,9 @@ function WorkspaceApp() {
           })
         );
         setBrandTemplates(loadedTemplates);
-        setPlatforms(
-          loaded.platforms.length > 0 ? loaded.platforms : createDefaultPlatforms(user.uid)
-        );
+        const defaults = createDefaultPlatforms(user.uid);
+        const byPlatform = new Map(loaded.platforms.map((p) => [p.platform, p]));
+        setPlatforms(defaults.map((def) => byPlatform.get(def.platform) ?? def));
         setActiveReelId(loaded.reels[0]?.id || '');
       } catch (error) {
         if (!cancelled) {
@@ -467,7 +468,9 @@ function WorkspaceApp() {
     reelId: string,
     selectedPlatforms: SocialPlatform[],
     reviewNote: string,
-    publishNow: boolean
+    publishNow: boolean,
+    scheduledDate?: string,
+    scheduledTime?: string
   ) => {
     const target = reels.find((r) => r.id === reelId);
     if (!target || target.status === 'published') return;
@@ -478,6 +481,8 @@ function WorkspaceApp() {
       reviewNote,
       approvalGranted: true,
       status: publishNow ? 'published' : 'approved',
+      scheduledDate: scheduledDate || target.scheduledDate,
+      scheduledTime: scheduledTime || target.scheduledTime,
       views: publishNow && target.views === 0 ? 1240 : target.views,
       likes: publishNow && target.likes === 0 ? 94 : target.likes,
       comments: publishNow && target.comments === 0 ? 11 : target.comments,
@@ -577,6 +582,44 @@ function WorkspaceApp() {
     setPlatforms((prev) => prev.map((p) => (p.platform === nextConn.platform ? nextConn : p)));
     if (user) {
       await persistPlatformConnection(user.uid, nextConn);
+    }
+  };
+
+  const handleUpdateReelSchedule = async (
+    reelId: string,
+    date: string,
+    time: string,
+    nextPlatforms: SocialPlatform[]
+  ) => {
+    const target = reels.find((r) => r.id === reelId);
+    if (!target || target.status === 'published') return;
+    const updated: ReelRecord = {
+      ...target,
+      scheduledDate: date,
+      scheduledTime: time,
+      platforms: nextPlatforms,
+    };
+    setReels((prev) => prev.map((r) => (r.id === reelId ? updated : r)));
+    if (user) {
+      await persistReelSchedule(user.uid, reelId, date, time, nextPlatforms);
+    }
+  };
+
+  const handleResetPlatforms = async () => {
+    const defaults = createDefaultPlatforms(currentOwnerId);
+    setPlatforms(defaults);
+    if (user) {
+      await resetAllPlatformsInFirestore(user.uid, defaults);
+    }
+  };
+
+  const handleEnforceApprovalAll = async () => {
+    const updatedList = platforms.map((p) => ({ ...p, requireApproval: true }));
+    setPlatforms(updatedList);
+    if (user) {
+      for (const conn of updatedList) {
+        await persistPlatformConnection(user.uid, conn);
+      }
     }
   };
 
@@ -1213,7 +1256,16 @@ function WorkspaceApp() {
               ) : (
                 <PlatformsView
                   platforms={platforms}
+                  reels={reels}
                   onUpdatePlatform={handleUpdatePlatform}
+                  onResetPlatforms={handleResetPlatforms}
+                  onEnforceApprovalAll={handleEnforceApprovalAll}
+                  onUpdateReelSchedule={handleUpdateReelSchedule}
+                  onOpenApprovals={(id) => {
+                    setFocusApprovalId(id);
+                    setActiveView('approvals');
+                  }}
+                  onOpenCalendar={() => setActiveView('calendar')}
                   youtubeChannel={youtubeChannel}
                   youtubeConnecting={youtubeConnecting}
                   youtubeError={youtubeError}

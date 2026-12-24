@@ -1,15 +1,31 @@
 import crypto from 'node:crypto';
 
-export type SocialOAuthProvider = 'instagram' | 'linkedin' | 'tiktok';
+export type SocialOAuthProvider =
+  | 'facebook'
+  | 'mojo'
+  | 'instagram'
+  | 'linkedin'
+  | 'tiktok'
+  | 'snapchat';
 
 export const ALLOWED_SOCIAL_PROVIDERS: readonly SocialOAuthProvider[] = [
+  'facebook',
+  'mojo',
   'instagram',
   'linkedin',
   'tiktok',
+  'snapchat',
 ] as const;
 
 export function isSocialOAuthProvider(value: unknown): value is SocialOAuthProvider {
-  return value === 'instagram' || value === 'linkedin' || value === 'tiktok';
+  return (
+    value === 'facebook' ||
+    value === 'mojo' ||
+    value === 'instagram' ||
+    value === 'linkedin' ||
+    value === 'tiktok' ||
+    value === 'snapchat'
+  );
 }
 
 export interface SocialProfile {
@@ -185,6 +201,23 @@ export function getSessionProviders(
     }
   }
   return out;
+}
+
+export function getSessionProviderToken(
+  sessionId: string | undefined,
+  provider: SocialOAuthProvider
+): ProviderTokenRecord | null {
+  if (!sessionId) return null;
+  const entry = sessions.get(sessionId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    sessions.delete(sessionId);
+    return null;
+  }
+  const rec = entry.providers[provider];
+  if (!rec || !rec.accessToken) return null;
+  if (rec.expiresAt && rec.expiresAt <= Date.now()) return null;
+  return rec;
 }
 
 export function deleteProviderSession(

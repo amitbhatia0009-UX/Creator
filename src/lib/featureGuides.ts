@@ -15,6 +15,7 @@ export type FeatureGuideId =
   | 'studio_importer'
   | 'studio_chapters'
   | 'studio_variations'
+  | 'studio_broll'
   | 'audio_enhancement'
   | 'audio_dubbing';
 
@@ -38,7 +39,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
       'Select a clip from the left reel queue to preview it, scrub the timeline, or adjust start and duration.',
       'Use the right-hand tabs (Style, Reframe, Captions, Audio, Publish) to customize your reel and export it.',
     ],
-    tip: 'Use the "Audio mixer" bar right below the timeline anytime to balance Voice, Background music, SFX, and Original audio.',
+    tip: 'Click any SFX pin on the timeline below the preview to change its sound, nudge timing, mute, or delete it.',
   },
   studio_importer: {
     id: 'studio_importer',
@@ -72,6 +73,18 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
       'Click generate to create alternate draft reels you can compare side by side.',
       'Select the best version and send it to the review queue or export it.',
     ],
+  },
+  studio_broll: {
+    id: 'studio_broll',
+    category: 'Audio & AI',
+    title: 'Automated B-Roll Finder',
+    summary: 'Finds relevant stock photos and footage from caption keywords and inserts cutaways automatically.',
+    steps: [
+      'Choose whether to search for a Mix of footage & photos, Photos only, or Videos only.',
+      'Click "Find B-roll for highlights" to analyze your captions and pull matching media onto the timeline.',
+      'Toggle any cutaway on/off, click Swap to try an alternate result, upload your own photo/video, or delete it.',
+    ],
+    tip: 'Enabled B-roll cutaways appear on the teal timeline track and animate right behind your captions during preview.',
   },
   tab_style: {
     id: 'tab_style',
@@ -148,7 +161,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
     title: 'Publish & Schedule',
     summary: 'Set platforms, hook/description copy, posting date/time, and send for approval.',
     steps: [
-      'Toggle target social platforms (Instagram, YouTube, TikTok, LinkedIn).',
+      'Toggle target social platforms (Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, Snapchat).',
       'Pick a scheduled date and time, refine your hook and description, or generate AI social copy.',
       'Click "Send for approval" to queue the reel for review before publishing.',
     ],
@@ -183,7 +196,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
     steps: [
       'Click any scheduled reel to jump into Studio for edits or open its approval card.',
       'Check which days have drafts, pending reviews, approved reels, or published posts.',
-      'Balance your weekly posting cadence across Instagram, YouTube, TikTok, and LinkedIn.',
+      'Balance your weekly posting cadence across Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, and Snapchat.',
     ],
   },
   view_approvals: {
@@ -222,12 +235,12 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
   view_platforms: {
     id: 'view_platforms',
     category: 'Workspace',
-    title: 'Connected Platforms',
-    summary: 'Configure handles, default hashtags, and approval rules for each social channel.',
+    title: 'Connected Platforms & Scheduler',
+    summary: 'Connect Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, and Snapchat with mandatory manual approval and upload scheduling.',
     steps: [
-      'Choose Instagram, YouTube, TikTok, or LinkedIn to edit its settings.',
-      'Set your account handle, default hashtag set, and whether approval is required before posting.',
-      'Save changes so new reels automatically inherit your channel defaults.',
+      'Open "How to connect apps" to copy your OAuth callback URL and see the required Settings > Secrets variables for each platform.',
+      'Keep "Require manual approval before upload" enabled so every reel must be signed off in Approvals before upload.',
+      'Use "Schedule reels for upload" below the cards to pick dates, times, and destination platforms, or click "Reset platforms" to restore clean defaults.',
     ],
   },
 };

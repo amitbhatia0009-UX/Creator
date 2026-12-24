@@ -214,7 +214,7 @@ export async function seedSampleWorkspaceInFirestore(uid: string): Promise<{
   platforms: PlatformConnection[];
 }> {
   const sampleProjects = createSampleProjects(uid);
-  const sampleReels = createSampleReels(uid).slice(0, 5); // 1 project + 5 reels + 4 platforms = 10 docs total
+  const sampleReels = createSampleReels(uid).slice(0, 2); // 1 project + 2 reels + 7 platforms = 10 docs total
   const defaultPlatforms = createDefaultPlatforms(uid);
 
   const batch = writeBatch(db);
@@ -406,6 +406,30 @@ export async function persistPlatformConnection(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function resetAllPlatformsInFirestore(
+  uid: string,
+  defaults: PlatformConnection[]
+): Promise<void> {
+  const batch = writeBatch(db);
+  for (const conn of defaults) {
+    const platformId = sanitizeId(conn.platform, 'platform');
+    batch.set(doc(db, 'users', uid, 'platforms', platformId), {
+      ownerId: uid,
+      platform: conn.platform,
+      handle: sanitizeText(conn.handle, 80) || '@creator',
+      connected: false,
+      requireApproval: true,
+      defaultHashtags: sanitizeText(conn.defaultHashtags, 280),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/platforms`);
   }
 }
 

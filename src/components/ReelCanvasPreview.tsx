@@ -23,6 +23,7 @@ import {
   readReelMixerPrefs,
   type ReelMixerPrefs,
 } from '../lib/customSfxStore';
+import type { BrollClip } from '../lib/brollStore';
 import { getVideoExtension, type SavedVideoRecord } from '../lib/savedVideosStore';
 import {
   getExportFormatMeta,
@@ -99,6 +100,7 @@ interface ReelCanvasPreviewProps {
   variant?: 'light' | 'dark';
   onTimeUpdate?: (sec: number) => void;
   externalSeekSec?: number | null;
+  externalPlayToggleSeq?: number;
   enableExport?: boolean;
   showCaptions?: boolean;
   onToggleCaptions?: (next: boolean) => void;
@@ -113,6 +115,7 @@ interface ReelCanvasPreviewProps {
   sfxPrefs?: ReelSfxPrefs;
   mixerPrefs?: ReelMixerPrefs;
   customSfxBlobs?: Record<string, Blob>;
+  brollClips?: BrollClip[];
 }
 
 export function ReelCanvasPreview({
@@ -122,6 +125,7 @@ export function ReelCanvasPreview({
   variant = 'light',
   onTimeUpdate,
   externalSeekSec,
+  externalPlayToggleSeq,
   enableExport = false,
   showCaptions,
   onToggleCaptions,
@@ -136,6 +140,7 @@ export function ReelCanvasPreview({
   sfxPrefs,
   mixerPrefs,
   customSfxBlobs,
+  brollClips = [],
 }: ReelCanvasPreviewProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -484,6 +489,15 @@ export function ReelCanvasPreview({
     }
   }, [externalSeekSec, duration, reel.localVideoUrl, reel.startSec, hasYouTubeVideo, ytReady, sendYouTubeCommand, effectiveVoiceUrl]);
 
+  const lastPlayToggleSeqRef = useRef<number | undefined>(externalPlayToggleSeq);
+  const togglePlayRef = useRef<() => Promise<void>>(async () => {});
+  useEffect(() => {
+    if (externalPlayToggleSeq === undefined) return;
+    if (lastPlayToggleSeqRef.current === externalPlayToggleSeq) return;
+    lastPlayToggleSeqRef.current = externalPlayToggleSeq;
+    void togglePlayRef.current();
+  }, [externalPlayToggleSeq]);
+
   // Smooth playback clock for sample stills when neither real video nor voice drives time
   useEffect(() => {
     if (!isPlaying || hasUploadedVideo || effectiveVoiceUrl || (hasYouTubeVideo && ytReady)) return;
@@ -738,6 +752,7 @@ export function ReelCanvasPreview({
     }
     setIsPlaying(true);
   };
+  togglePlayRef.current = togglePlay;
 
   const handleVideoTimeUpdate = () => {
     if (!videoRef.current) return;
@@ -1734,11 +1749,23 @@ export function ReelCanvasPreview({
       ? 'caption-anim-pop'
       : animation === 'slide_up'
         ? 'caption-anim-slide_up'
-        : animation === 'bounce'
-          ? 'caption-anim-bounce'
-          : animation === 'fade'
-            ? 'caption-anim-fade'
-            : '';
+        : animation === 'slide_left'
+          ? 'caption-anim-slide_left'
+          : animation === 'bounce'
+            ? 'caption-anim-bounce'
+            : animation === 'zoom_out'
+              ? 'caption-anim-zoom_out'
+              : animation === 'blur_in'
+                ? 'caption-anim-blur_in'
+                : animation === 'flip'
+                  ? 'caption-anim-flip'
+                  : animation === 'glow'
+                    ? 'caption-anim-glow'
+                    : animation === 'shake'
+                      ? 'caption-anim-shake'
+                      : animation === 'fade'
+                        ? 'caption-anim-fade'
+                        : '';
 
   const renderCaptionText = (seg: CaptionSegment) => {
     const emphasis = seg.emphasisWord?.trim().toLowerCase();
@@ -1759,17 +1786,19 @@ export function ReelCanvasPreview({
         (style.preset === 'highlight_active' && emphasis && clean === emphasis) ||
         isKaraokeActive;
       const isKaraokeFuture = animation === 'karaoke' && isPlaying && idx > karaokeIdx;
+      const isWave = animation === 'wave';
 
       return (
         <span
           key={`${idx}-${word}`}
           className={`transition-all duration-150 ${
             isEmphasized ? 'px-1.5 py-0.5 rounded-[4px] mx-0.5 inline-block' : ''
-          }`}
+          } ${isWave ? 'caption-word-wave inline-block' : ''}`}
           style={{
             backgroundColor: isEmphasized ? style.accentColor : undefined,
             color: isEmphasized ? '#FFFFFF' : undefined,
             opacity: isKaraokeFuture ? 0.55 : 1,
+            animationDelay: isWave ? `${idx * 70}ms` : undefined,
           }}
         >
           {word}
@@ -2088,6 +2117,62 @@ export function ReelCanvasPreview({
             <p className="text-sm font-medium text-slate-300">{reel.title}</p>
           </div>
         )}
+
+        {/* Automated B-roll Cutaway Layer (sits cleanly beneath captions & watermark) */}
+        {(() => {
+          const activeBroll = brollClips.find(
+            (c) => c.enabled && currentTime >= c.startSec && currentTime <= c.endSec
+          );
+          if (!activeBroll) return null;
+          return (
+            <div
+              className={`absolute inset-0 z-[5] pointer-events-none overflow-hidden ${
+                activeBroll.mediaType === 'vector'
+                  ? 'bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-10'
+                  : 'bg-black'
+              }`}
+            >
+              {activeBroll.mediaType === 'video' ? (
+                <video
+                  key={activeBroll.url}
+                  src={activeBroll.url}
+                  muted
+                  loop
+                  playsInline
+                  autoPlay={isPlaying}
+                  className="w-full h-full object-cover"
+                />
+              ) : activeBroll.mediaType === 'vector' ? (
+                <img
+                  key={activeBroll.url}
+                  src={activeBroll.url}
+                  alt={activeBroll.title}
+                  referrerPolicy="no-referrer"
+                  className={`max-w-[78%] max-h-[68%] object-contain drop-shadow-[0_12px_28px_rgba(0,0,0,0.45)] reel-ken-burns ${
+                    isPlaying ? '' : 'reel-ken-burns-paused'
+                  }`}
+                />
+              ) : (
+                <img
+                  key={activeBroll.url}
+                  src={activeBroll.url}
+                  alt={activeBroll.title}
+                  referrerPolicy="no-referrer"
+                  className={`w-full h-full object-cover reel-ken-burns ${isPlaying ? '' : 'reel-ken-burns-paused'}`}
+                />
+              )}
+              <span
+                className={`absolute top-10 left-3 px-2 py-0.5 rounded bg-black/55 backdrop-blur-xs text-[9.5px] font-medium border ${
+                  activeBroll.mediaType === 'vector'
+                    ? 'text-indigo-200 border-indigo-300/40'
+                    : 'text-teal-200 border-teal-300/30'
+                }`}
+              >
+                {activeBroll.mediaType === 'vector' ? 'Vector' : 'B-roll'} · {activeBroll.keyword}
+              </span>
+            </div>
+          );
+        })()}
 
         {/* Measured Contrast Scrim */}
         <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-black/35 pointer-events-none" />
