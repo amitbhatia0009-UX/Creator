@@ -175,14 +175,6 @@ export function ReelCanvasPreview({
     () => buildAutoSfxCues(reel.captions, duration, effectiveSfxPrefs),
     [reel.captions, duration, effectiveSfxPrefs]
   );
-  useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.volume = Math.max(0, Math.min(1, effectiveMixerPrefs.sourceVolume * volume));
-    }
-    if (dubAudioRef.current) {
-      dubAudioRef.current.volume = Math.max(0, Math.min(1, effectiveMixerPrefs.voiceVolume * volume));
-    }
-  }, [effectiveMixerPrefs.sourceVolume, effectiveMixerPrefs.voiceVolume, volume, isPlaying]);
   const firedSfxIdsRef = useRef<Set<string>>(new Set());
   const lastSfxTimeRef = useRef<number>(0);
 
@@ -367,11 +359,12 @@ export function ReelCanvasPreview({
     return () => window.removeEventListener('message', handleMessage);
   }, [hasYouTubeVideo, reel.startSec, duration, effectiveVoiceUrl, sendYouTubeCommand]);
 
-  // Keep native video, YouTube embed, & caption voiceover volume/mute synced (duck source music when caption voice is active)
+  // Keep native video, YouTube embed, & caption voiceover volume/mute synced with Audio mixer sliders
   useEffect(() => {
     const safeVol = Math.max(0, Math.min(1, volume));
     const duckFactor = effectiveVoiceUrl ? 0.28 : 1;
-    const sourceVol = safeVol * duckFactor;
+    const sourceVol = Math.max(0, Math.min(1, safeVol * effectiveMixerPrefs.sourceVolume * duckFactor));
+    const voiceVol = Math.max(0, Math.min(1, safeVol * effectiveMixerPrefs.voiceVolume));
 
     if (videoRef.current) {
       videoRef.current.volume = sourceVol;
@@ -382,18 +375,47 @@ export function ReelCanvasPreview({
       sendYouTubeCommand(isMuted ? 'mute' : 'unMute');
     }
     if (dubAudioRef.current) {
-      dubAudioRef.current.volume = safeVol;
+      dubAudioRef.current.volume = voiceVol;
       dubAudioRef.current.muted = isMuted || !captionVoiceEnabled;
     }
-  }, [volume, isMuted, effectiveVoiceUrl, captionVoiceEnabled, hasYouTubeVideo, ytReady, sendYouTubeCommand, reel.localVideoUrl]);
+  }, [
+    volume,
+    isMuted,
+    effectiveVoiceUrl,
+    captionVoiceEnabled,
+    hasYouTubeVideo,
+    ytReady,
+    sendYouTubeCommand,
+    reel.localVideoUrl,
+    effectiveMixerPrefs.sourceVolume,
+    effectiveMixerPrefs.voiceVolume,
+  ]);
 
-  // Update Web Audio mastering preset ONLY if chain was already attached during user play gesture
-  // (never call createMediaElementSource on mount or the AudioContext starts suspended and mutes audio)
+  // Apply Web Audio mastering preset live to both video and dubbed/narrated audio
   useEffect(() => {
     if (videoRef.current) {
-      getExistingAudioChain(videoRef.current)?.applyPreset(audioPreset);
+      const existing = getExistingAudioChain(videoRef.current);
+      if (existing) {
+        existing.applyPreset(audioPreset);
+        if (isPlaying) void existing.resume();
+      } else if (isPlaying && audioPreset !== 'off') {
+        const created = getOrCreateAudioChain(videoRef.current);
+        created?.applyPreset(audioPreset);
+        void created?.resume();
+      }
     }
-  }, [audioPreset]);
+    if (dubAudioRef.current && effectiveVoiceUrl && (effectiveVoiceUrl.startsWith('data:') || effectiveVoiceUrl.startsWith('blob:'))) {
+      const existingDub = getExistingAudioChain(dubAudioRef.current);
+      if (existingDub) {
+        existingDub.applyPreset(audioPreset);
+        if (isPlaying) void existingDub.resume();
+      } else if (isPlaying && audioPreset !== 'off') {
+        const createdDub = getOrCreateAudioChain(dubAudioRef.current);
+        createdDub?.applyPreset(audioPreset);
+        void createdDub?.resume();
+      }
+    }
+  }, [audioPreset, isPlaying, effectiveVoiceUrl]);
 
   // Reset triggered SFX cue markers when switching reels, pausing, or scrubbing
   useEffect(() => {
@@ -891,6 +913,8 @@ export function ReelCanvasPreview({
         thumbnailUrl: reel.thumbnailUrl,
         voiceBlob,
         overlayNoDuck: !voiceBlob && sfxCuePayload.length > 0,
+        voiceVolume: effectiveMixerPrefs.voiceVolume,
+        musicVolume: effectiveMixerPrefs.musicVolume,
         sfxCues: sfxCuePayload,
         sfxVolume: effectiveMixerPrefs.sfxVolume,
         width,
@@ -1484,6 +1508,8 @@ export function ReelCanvasPreview({
             thumbnailUrl: reel.thumbnailUrl,
             voiceBlob,
             overlayNoDuck,
+            voiceVolume: effectiveMixerPrefs.voiceVolume,
+            musicVolume: effectiveMixerPrefs.musicVolume,
             sfxCues: sfxCuePayload,
             sfxVolume: effectiveMixerPrefs.sfxVolume,
             width: targetDims.width,

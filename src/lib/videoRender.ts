@@ -448,6 +448,8 @@ export interface ServerCardRenderOptions {
   thumbnailUrl?: string;
   voiceBlob?: Blob | null;
   overlayNoDuck?: boolean;
+  voiceVolume?: number;
+  musicVolume?: number;
   sfxCues?: Array<{ sfxId: string; triggerSec: number }>;
   sfxVolume?: number;
   width: number;
@@ -481,13 +483,21 @@ async function buildCardPayload(
     fitMode: options.fitMode || 'contain_blur',
     burnCaptions: Boolean(options.burnCaptions),
     overlayNoDuck: Boolean(options.overlayNoDuck),
+    voiceVolume:
+      typeof options.voiceVolume === 'number' && Number.isFinite(options.voiceVolume)
+        ? Math.max(0, Math.min(1.5, options.voiceVolume))
+        : undefined,
+    musicVolume:
+      typeof options.musicVolume === 'number' && Number.isFinite(options.musicVolume)
+        ? Math.max(0, Math.min(1.5, options.musicVolume))
+        : undefined,
     sfxCues:
       Array.isArray(options.sfxCues) && options.sfxCues.length > 0
         ? options.sfxCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }))
         : undefined,
     sfxVolume:
       typeof options.sfxVolume === 'number' && Number.isFinite(options.sfxVolume)
-        ? Math.max(0.05, Math.min(1, options.sfxVolume))
+        ? Math.max(0, Math.min(1.5, options.sfxVolume))
         : undefined,
     format: fmt,
     captionStyle: options.captionStyle

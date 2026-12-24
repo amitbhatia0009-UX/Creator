@@ -143,62 +143,134 @@ function encodeWav(buffer: AudioBuffer): Blob {
   return new Blob([out], { type: 'audio/wav' });
 }
 
-// Offline render enhanced studio-mastered WAV from a video/audio blob URL
-export async function renderEnhancedWav(mediaUrl: string, presetId: AudioPreset): Promise<Blob> {
+export interface EnhanceAudioOptions {
+  startSec?: number;
+  durationSec?: number;
+}
+
+/**
+ * Renders an enhanced studio-mastered WAV from a video/audio blob or data URL.
+ * Automatically slices to [startSec, startSec + durationSec] when provided and
+ * falls back to server-side FFmpeg mastering if the browser cannot decode the container.
+ */
+export async function renderEnhancedWav(
+  mediaUrl: string,
+  presetId: AudioPreset,
+  options: EnhanceAudioOptions = {}
+): Promise<Blob> {
   const response = await fetch(mediaUrl);
-  const arrayBuffer = await response.arrayBuffer();
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const decodeCtx = new AudioCtx();
-  const decoded = await decodeCtx.decodeAudioData(arrayBuffer);
-  await decodeCtx.close();
+  if (!response.ok) {
+    throw new Error('Could not read the source audio file. Re-upload it and try again.');
+  }
+  const sourceBlob = await response.blob();
+  if (!sourceBlob || sourceBlob.size === 0) {
+    throw new Error('The source audio file is empty.');
+  }
 
-  const maxFrames = Math.min(decoded.length, decoded.sampleRate * 60);
-  const offline = new OfflineAudioContext(
-    Math.min(2, decoded.numberOfChannels),
-    maxFrames,
-    decoded.sampleRate
-  );
+  const startSec = Math.max(0, options.startSec ?? 0);
+  const requestedDur =
+    typeof options.durationSec === 'number' && options.durationSec > 0
+      ? Math.min(120, Math.max(1, options.durationSec))
+      : 0;
 
-  const source = offline.createBufferSource();
-  source.buffer = decoded;
+  try {
+    const arrayBuffer = await sourceBlob.arrayBuffer();
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const decodeCtx = new AudioCtx();
+    let decoded: AudioBuffer;
+    try {
+      decoded = await decodeCtx.decodeAudioData(arrayBuffer.slice(0));
+    } finally {
+      await decodeCtx.close().catch(() => {});
+    }
 
-  const cfg = AUDIO_PRESET_OPTIONS.find((p) => p.id === presetId) ?? AUDIO_PRESET_OPTIONS[0];
-  const highpass = offline.createBiquadFilter();
-  highpass.type = 'highpass';
-  highpass.frequency.value = cfg.id === 'off' ? 10 : cfg.highpassHz;
+    const totalDur = decoded.duration;
+    const safeStart = startSec < totalDur - 0.1 ? startSec : 0;
+    const clipDur =
+      requestedDur > 0
+        ? Math.min(requestedDur, Math.max(0.5, totalDur - safeStart))
+        : Math.min(90, Math.max(0.5, totalDur - safeStart));
+    const maxFrames = Math.max(1, Math.floor(clipDur * decoded.sampleRate));
 
-  const warmth = offline.createBiquadFilter();
-  warmth.type = 'peaking';
-  warmth.frequency.value = 240;
-  warmth.Q.value = 1;
-  warmth.gain.value = cfg.warmthDb;
+    const offline = new OfflineAudioContext(
+      Math.min(2, decoded.numberOfChannels),
+      maxFrames,
+      decoded.sampleRate
+    );
 
-  const presence = offline.createBiquadFilter();
-  presence.type = 'peaking';
-  presence.frequency.value = 3200;
-  presence.Q.value = 1.1;
-  presence.gain.value = cfg.presenceDb;
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
 
-  const compressor = offline.createDynamicsCompressor();
-  compressor.threshold.value = cfg.id === 'off' ? 0 : cfg.thresholdDb;
-  compressor.ratio.value = cfg.id === 'off' ? 1 : 4;
-  compressor.knee.value = 18;
-  compressor.attack.value = 0.008;
-  compressor.release.value = 0.16;
+    const cfg = AUDIO_PRESET_OPTIONS.find((p) => p.id === presetId) ?? AUDIO_PRESET_OPTIONS[0];
+    const highpass = offline.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.value = cfg.id === 'off' ? 10 : cfg.highpassHz;
 
-  const gain = offline.createGain();
-  gain.gain.value = cfg.gainBoost;
+    const warmth = offline.createBiquadFilter();
+    warmth.type = 'peaking';
+    warmth.frequency.value = 240;
+    warmth.Q.value = 1;
+    warmth.gain.value = cfg.warmthDb;
 
-  source.connect(highpass);
-  highpass.connect(warmth);
-  warmth.connect(presence);
-  presence.connect(compressor);
-  compressor.connect(gain);
-  gain.connect(offline.destination);
+    const presence = offline.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 3200;
+    presence.Q.value = 1.1;
+    presence.gain.value = cfg.presenceDb;
 
-  source.start(0);
-  const rendered = await offline.startRendering();
-  return encodeWav(rendered);
+    const compressor = offline.createDynamicsCompressor();
+    compressor.threshold.value = cfg.id === 'off' ? 0 : cfg.thresholdDb;
+    compressor.ratio.value = cfg.id === 'off' ? 1 : cfg.id === 'noisy_room' ? 6 : 4;
+    compressor.knee.value = 18;
+    compressor.attack.value = 0.008;
+    compressor.release.value = 0.16;
+
+    const gain = offline.createGain();
+    gain.gain.value = cfg.gainBoost;
+
+    source.connect(highpass);
+    highpass.connect(warmth);
+    warmth.connect(presence);
+    presence.connect(compressor);
+    compressor.connect(gain);
+    gain.connect(offline.destination);
+
+    source.start(0, safeStart, clipDur);
+    const rendered = await offline.startRendering();
+    return encodeWav(rendered);
+  } catch (browserErr) {
+    // Fallback to server-side FFmpeg audio enhancement for containers/codecs the browser cannot decode
+    if (sourceBlob.size > 24 * 1024 * 1024) {
+      throw new Error(
+        'Could not decode audio in the browser for this large file. Try trimming it under 24 MB or using MP3/WAV.'
+      );
+    }
+    const params = new URLSearchParams({
+      preset: presetId,
+      startSec: startSec.toFixed(2),
+      durationSec: (requestedDur || 60).toFixed(2),
+    });
+    const serverRes = await fetch(`/api/audio/enhance-wav?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: sourceBlob,
+    });
+    if (!serverRes.ok) {
+      let msg = browserErr instanceof Error ? browserErr.message : 'Audio mastering failed.';
+      try {
+        const errJson = (await serverRes.json()) as { error?: string };
+        if (errJson?.error) msg = errJson.error;
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new Error(msg);
+    }
+    const wavBlob = await serverRes.blob();
+    if (!wavBlob || wavBlob.size <= 44) {
+      throw new Error('This file has no audible track to master.');
+    }
+    return new Blob([wavBlob], { type: 'audio/wav' });
+  }
 }

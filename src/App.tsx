@@ -6,6 +6,7 @@ import {
   CheckSquare,
   Film,
   FolderDown,
+  HelpCircle,
   Image as ImageIcon,
   LogIn,
   LogOut,
@@ -78,6 +79,9 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { ThumbnailStudioView } from './components/ThumbnailStudioView';
 import { PlatformsView } from './components/PlatformsView';
 import { DownloadTray } from './components/DownloadTray';
+import { FeatureHelpBanner } from './components/FeatureHelpBanner';
+import { HelpGuideModal } from './components/HelpGuideModal';
+import type { FeatureGuideId } from './lib/featureGuides';
 
 const NAV_ITEMS: Array<{
   id: AppView;
@@ -113,6 +117,13 @@ function WorkspaceApp() {
 
   const [activeView, setActiveView] = useState<AppView>('studio');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [helpGuideId, setHelpGuideId] = useState<FeatureGuideId>('view_studio');
+  const [helpResetNonce, setHelpResetNonce] = useState(0);
+  const openHelpFor = (id: FeatureGuideId) => {
+    setHelpGuideId(id);
+    setHelpOpen(true);
+  };
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('cadence_lnb_collapsed') === '1';
@@ -1053,6 +1064,15 @@ function WorkspaceApp() {
                 {authError}
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => openHelpFor(`view_${activeView}` as FeatureGuideId)}
+              title="Open help guide for this feature"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 hover:border-blue-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <HelpCircle className="w-3.5 h-3.5 text-blue-600" />
+              <span className="hidden sm:inline">Help</span>
+            </button>
             {user && reels.length === 0 && !loadingData ? (
               <button
                 type="button"
@@ -1093,7 +1113,12 @@ function WorkspaceApp() {
               </div>
             </div>
           ) : (
-            <div key={activeView} className="view-enter">
+            <div key={`${activeView}_${helpResetNonce}`} className="view-enter space-y-4">
+              <FeatureHelpBanner
+                guideId={`view_${activeView}` as FeatureGuideId}
+                compact
+                onOpenAllGuides={openHelpFor}
+              />
               {activeView === 'studio' ? (
                 <StudioView
                   projects={projects}
@@ -1202,6 +1227,12 @@ function WorkspaceApp() {
         </main>
       </div>
       <DownloadTray />
+      <HelpGuideModal
+        open={helpOpen}
+        initialGuideId={helpGuideId}
+        onClose={() => setHelpOpen(false)}
+        onResetTips={() => setHelpResetNonce((n) => n + 1)}
+      />
     </div>
   );
 }

@@ -1252,19 +1252,29 @@ Constraints:
   }
 });
 
-// Voice Dubbing: translate timed captions + synthesize natural WAV voiceover via gemini-3.8-flash-lite-tts
+// Voice Dubbing: translate timed captions + optionally analyze recorded voice reference sample + synthesize WAV voiceover
 app.post('/api/ai/dub-reel', async (req, res) => {
   try {
-    const { captions, targetLanguage, languageCode, voice, speakingStyle } = req.body as {
+    const {
+      captions,
+      targetLanguage,
+      languageCode,
+      voice,
+      speakingStyle,
+      voiceSampleBase64,
+      voiceSampleMimeType,
+    } = req.body as {
       captions?: Array<{ startSec: number; endSec: number; text: string; emphasisWord?: string }>;
       targetLanguage?: string;
       languageCode?: string;
       voice?: string;
       speakingStyle?: string;
+      voiceSampleBase64?: string;
+      voiceSampleMimeType?: string;
     };
 
     if (!Array.isArray(captions) || captions.length === 0) {
-      res.status(400).json({ error: 'No captions available to dub.' });
+      res.status(400).json({ error: 'No captions available to dub. Add at least one caption line first.' });
       return;
     }
 
@@ -1278,10 +1288,46 @@ app.post('/api/ai/dub-reel', async (req, res) => {
         : 'en-US';
     const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
     const safeVoice = allowedVoices.includes(voice || '') ? String(voice) : 'Kore';
-    const safeStyle = (typeof speakingStyle === 'string' && speakingStyle.trim()
+    const userStyle = (typeof speakingStyle === 'string' && speakingStyle.trim()
       ? speakingStyle.trim()
       : 'Natural, confident creator narration'
     ).slice(0, 120);
+
+    // Optional Step 0: Analyze recorded voice reference sample so delivery matches the user's real pacing & tone
+    let matchedStyle = '';
+    if (typeof voiceSampleBase64 === 'string' && voiceSampleBase64.length > 200 && voiceSampleBase64.length <= 6_500_000) {
+      const cleanMime =
+        typeof voiceSampleMimeType === 'string' && voiceSampleMimeType.startsWith('audio/')
+          ? voiceSampleMimeType.split(';')[0].trim()
+          : 'audio/webm';
+      try {
+        const styleAnalysis = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: [
+            {
+              type: 'audio',
+              mime_type: cleanMime,
+              data: voiceSampleBase64,
+            },
+            {
+              type: 'text',
+              text: 'Listen to this short creator voice reference. In 1 concise sentence (max 18 words), describe the speaking style, pacing, energy, warmth, and cadence so a voice actor can match it. Output ONLY the style description.',
+            },
+          ],
+          store: false,
+        });
+        const detected = (styleAnalysis.output_text || '').replace(/\s+/g, ' ').trim();
+        if (detected && !/\b(no speech|no voice|silence only|no human)\b/i.test(detected)) {
+          matchedStyle = detected.slice(0, 140);
+        }
+      } catch (sampleErr) {
+        console.warn('Voice sample style analysis skipped:', getErrorMessage(sampleErr));
+      }
+    }
+
+    const combinedStyle = matchedStyle
+      ? `${matchedStyle}. Additional note: ${userStyle}`.slice(0, 220)
+      : userStyle;
 
     // Step 1: Translate / adapt captions naturally to match timing
     const translation = await createTextInteraction({
@@ -1312,13 +1358,23 @@ app.post('/api/ai/dub-reel', async (req, res) => {
       },
     });
 
-    const parsed = JSON.parse(translation.output_text?.trim() || '{"captions":[]}') as {
-      captions?: Array<{ startSec: number; endSec: number; text: string; emphasisWord: string }>;
-    };
-    const dubbedCaptions =
-      Array.isArray(parsed.captions) && parsed.captions.length > 0 ? parsed.captions : captions;
+    let dubbedCaptions = captions;
+    try {
+      const parsed = JSON.parse(translation.output_text?.trim() || '{"captions":[]}') as {
+        captions?: Array<{ startSec: number; endSec: number; text: string; emphasisWord: string }>;
+      };
+      if (Array.isArray(parsed.captions) && parsed.captions.length > 0) {
+        dubbedCaptions = parsed.captions;
+      }
+    } catch {
+      dubbedCaptions = captions;
+    }
 
-    const fullScript = dubbedCaptions.map((c) => c.text).join(' ').slice(0, 2200);
+    const fullScript = dubbedCaptions.map((c) => c.text).filter(Boolean).join(' ').slice(0, 2200).trim();
+    if (!fullScript) {
+      res.status(400).json({ error: 'Captions contain no spoken text to dub.' });
+      return;
+    }
 
     // Step 2: Synthesize crisp WAV voiceover using gemini-3.8-flash-lite-tts on v1beta
     const tts = await audioAi.interactions.create({
@@ -1330,7 +1386,7 @@ app.post('/api/ai/dub-reel', async (req, res) => {
           annotations: [
             {
               type: 'speech_metadata',
-              style: safeStyle,
+              style: combinedStyle,
             },
           ],
         },
@@ -1359,6 +1415,7 @@ app.post('/api/ai/dub-reel', async (req, res) => {
       mimeType: audio.mime_type || 'audio/wav',
       language: safeLang,
       voice: safeVoice,
+      matchedStyle: matchedStyle || undefined,
     });
   } catch (error) {
     console.error('Voice dubbing error:', getErrorMessage(error));
@@ -2832,6 +2889,50 @@ const AUDIO_FILTER_PRESETS: Record<string, string> = {
     'highpass=f=150,equalizer=f=240:width_type=q:width=1:g=-1,equalizer=f=3200:width_type=q:width=1.1:g=4.5,acompressor=threshold=-24dB:ratio=6:attack=8:release=160,volume=1.2,',
 };
 
+// Server-side FFmpeg audio enhancement fallback for media containers/codecs browsers cannot decode directly
+app.post(
+  '/api/audio/enhance-wav',
+  express.raw({ type: 'application/octet-stream', limit: '26mb' }),
+  async (req, res) => {
+    const raw = req.body as Buffer;
+    if (!Buffer.isBuffer(raw) || raw.length === 0) {
+      res.status(400).json({ error: 'Audio payload is empty.' });
+      return;
+    }
+    const presetKey = String(req.query.preset || 'studio_voice');
+    const filterChain = (AUDIO_FILTER_PRESETS[presetKey] ?? AUDIO_FILTER_PRESETS.studio_voice).replace(/,$/, '');
+    const startSec = clampVal(req.query.startSec, 0, 36000, 0);
+    const durationSec = clampVal(req.query.durationSec, 1, 120, 60);
+
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'audio_master_'));
+    const inPath = path.join(workDir, 'input.bin');
+    const outPath = path.join(workDir, 'mastered.wav');
+    try {
+      await fs.writeFile(inPath, raw);
+      const args = ['-y'];
+      if (startSec > 0.05) args.push('-ss', startSec.toFixed(2));
+      args.push('-i', inPath, '-t', durationSec.toFixed(2), '-vn');
+      if (filterChain) args.push('-af', filterChain);
+      args.push('-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2', outPath);
+      await runFfmpeg(args, 60_000);
+
+      const stat = await fs.stat(outPath);
+      if (!stat.size || stat.size <= 44) {
+        res.status(422).json({ error: 'No audible track found in this media file.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(stat.size));
+      res.send(await fs.readFile(outPath));
+    } catch (error) {
+      console.error('Server audio enhance error:', getErrorMessage(error));
+      res.status(500).json({ error: formatClientError('Audio enhancement failed', error) });
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+);
+
 function clampVal(n: unknown, min: number, max: number, fallback: number): number {
   const num = Number(n);
   if (!Number.isFinite(num)) return fallback;
@@ -3841,13 +3942,17 @@ app.post(
       const musicIdx = nextAudioIdx++;
       ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
 
-      const musicVol = validVoice && !meta.overlayNoDuck ? '0.34' : '1.0';
+      const mixCardVol = (val: unknown, fallback: number) =>
+        typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1.5, val)) : fallback;
+      const defaultMusicVol = validVoice && !meta.overlayNoDuck ? 0.34 : 1.0;
+      const musicVol = mixCardVol(meta.musicVolume, defaultMusicVol).toFixed(2);
+      const voiceVol = mixCardVol(meta.voiceVolume, 1.0).toFixed(2);
       const cardMixInputs: string[] = ['[bgmusic]'];
       filterParts.push(
         `[${musicIdx}:a]${musicSpec.audioFilter},volume=${musicVol},asetpts=N/SR/TB[bgmusic]`
       );
       if (voiceIdx >= 0) {
-        filterParts.push(`[${voiceIdx}:a]aresample=async=1000:first_pts=0,volume=1.0,apad,asetpts=N/SR/TB[voa]`);
+        filterParts.push(`[${voiceIdx}:a]aresample=async=1000:first_pts=0,volume=${voiceVol},apad,asetpts=N/SR/TB[voa]`);
         cardMixInputs.push('[voa]');
       }
       if (sfxIdx >= 0) {

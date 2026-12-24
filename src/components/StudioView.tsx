@@ -39,7 +39,6 @@ import {
   Waves,
   ChevronLeft,
   ChevronRight,
-  SlidersHorizontal,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -106,6 +105,9 @@ import {
 } from '../lib/brandKitsStore';
 import { SfxWaveformModal } from './SfxWaveformModal';
 import { StudioTimeline } from './StudioTimeline';
+import { AudioMixerPanel } from './AudioMixerPanel';
+import { FeatureHelpBanner } from './FeatureHelpBanner';
+import type { FeatureGuideId } from '../lib/featureGuides';
 import {
   captureVideoMetadataAndThumbnail,
   isAudioFileOrMime,
@@ -474,6 +476,8 @@ export function StudioView({
   const [dubSuccess, setDubSuccess] = useState('');
   const [isRecordingSample, setIsRecordingSample] = useState(false);
   const [voiceSampleUrl, setVoiceSampleUrl] = useState('');
+  const [matchedDubStyle, setMatchedDubStyle] = useState('');
+  const voiceSampleBlobRef = useRef<Blob | null>(null);
   const [activeSfxPrefs, setActiveSfxPrefs] = useState<ReelSfxPrefs>(() =>
     activeReel ? readReelSfxPrefs(activeReel.id) : { ...DEFAULT_SFX_PREFS }
   );
@@ -933,6 +937,8 @@ export function StudioView({
           : await stageCardRenderViaServer(
               {
                 thumbnailUrl: reel.thumbnailUrl,
+                voiceVolume: mixer.voiceVolume,
+                musicVolume: mixer.musicVolume,
                 sfxCues: builtInCues,
                 sfxVolume: mixer.sfxVolume,
                 width: dims.width,
@@ -2328,15 +2334,28 @@ export function StudioView({
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const rec = new MediaRecorder(stream);
+      const preferredMime =
+        typeof MediaRecorder.isTypeSupported === 'function' &&
+        MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : typeof MediaRecorder.isTypeSupported === 'function' &&
+              MediaRecorder.isTypeSupported('audio/mp4')
+            ? 'audio/mp4'
+            : '';
+      const rec = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
       const chunks: BlobPart[] = [];
       rec.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
       rec.onstop = () => {
-        const blob = new Blob(chunks, { type: 'audio/webm' });
+        const mime = rec.mimeType || preferredMime || 'audio/webm';
+        const blob = new Blob(chunks, { type: mime });
+        voiceSampleBlobRef.current = blob;
         if (voiceSampleUrl) URL.revokeObjectURL(voiceSampleUrl);
         setVoiceSampleUrl(URL.createObjectURL(blob));
+        setMatchedDubStyle('');
         stream.getTracks().forEach((t) => t.stop());
       };
       mediaRecorderRef.current = rec;
@@ -2348,13 +2367,39 @@ export function StudioView({
     }
   };
 
+  const handleClearVoiceSample = () => {
+    if (voiceSampleUrl) URL.revokeObjectURL(voiceSampleUrl);
+    voiceSampleBlobRef.current = null;
+    setVoiceSampleUrl('');
+    setMatchedDubStyle('');
+  };
+
   const handleDubReel = async () => {
     if (!activeReel) return;
+    if (!activeReel.captions || activeReel.captions.length === 0) {
+      setDubError('Add at least one caption line in the Captions tab before dubbing.');
+      return;
+    }
     const langMeta = DUB_LANGUAGES.find((l) => l.code === dubLangCode) ?? DUB_LANGUAGES[0];
     setIsDubbing(true);
     setDubError('');
     setDubSuccess('');
+    setMatchedDubStyle('');
     try {
+      let voiceSampleBase64: string | undefined;
+      let voiceSampleMimeType: string | undefined;
+      const sampleBlob = voiceSampleBlobRef.current;
+      if (sampleBlob && sampleBlob.size > 0 && sampleBlob.size <= 4 * 1024 * 1024) {
+        const bytes = new Uint8Array(await sampleBlob.arrayBuffer());
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        voiceSampleBase64 = btoa(binary);
+        voiceSampleMimeType = (sampleBlob.type || 'audio/webm').split(';')[0].trim();
+      }
+
       const res = await fetch('/api/ai/dub-reel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2364,12 +2409,15 @@ export function StudioView({
           languageCode: langMeta.code,
           voice: dubVoice,
           speakingStyle: dubTone,
+          voiceSampleBase64,
+          voiceSampleMimeType,
         }),
       });
       const data = (await res.json()) as {
         dubbedCaptions?: CaptionSegment[];
         audioBase64?: string;
         mimeType?: string;
+        matchedStyle?: string;
         error?: string;
       };
       if (!res.ok || !data.audioBase64) {
@@ -2383,7 +2431,12 @@ export function StudioView({
         dubbedAudioUrl: audioUrl,
         dubbedLanguage: langMeta.label,
       });
-      setDubSuccess(`Dubbed in ${langMeta.label} (${dubVoice}). Press Play to preview.`);
+      if (data.matchedStyle) {
+        setMatchedDubStyle(data.matchedStyle);
+        setDubSuccess(`Dubbed in ${langMeta.label} (${dubVoice}) matching your voice style. Press Play to preview.`);
+      } else {
+        setDubSuccess(`Dubbed in ${langMeta.label} (${dubVoice}). Press Play to preview.`);
+      }
     } catch (error) {
       setDubError(error instanceof Error ? error.message : 'Dubbing failed.');
     } finally {
@@ -2392,20 +2445,28 @@ export function StudioView({
   };
 
   const handleDownloadEnhancedAudio = async () => {
-    if (!activeReel?.localVideoUrl) {
-      setAudioStatus('Upload a video file first to download its mastered WAV track.');
+    const mediaUrl = activeReel?.localVideoUrl || activeReel?.dubbedAudioUrl;
+    if (!activeReel || !mediaUrl) {
+      setAudioStatus('Upload a video/audio file or generate dubbed audio first.');
       return;
     }
+    const isDubSource = !activeReel.localVideoUrl && Boolean(activeReel.dubbedAudioUrl);
     setIsExportingWav(true);
     setAudioStatus('Mastering audio track...');
     try {
       const blob = await renderEnhancedWav(
-        activeReel.localVideoUrl,
-        activeReel.captionStyle.audioPreset || 'studio_voice'
+        mediaUrl,
+        activeReel.captionStyle.audioPreset || 'studio_voice',
+        isDubSource
+          ? { startSec: 0, durationSec: Math.min(90, Math.max(5, activeReel.durationSec || 60)) }
+          : {
+              startSec: activeReel.startSec || 0,
+              durationSec: Math.min(120, Math.max(1, activeReel.durationSec || 30)),
+            }
       );
       const filename = `${activeReel.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'audio'}-mastered.wav`;
       await stageAndDownloadBlob(blob, filename);
-      setAudioStatus('Mastered WAV ready to save.');
+      setAudioStatus('Mastered WAV ready in Downloads tray.');
     } catch (error) {
       setAudioStatus(error instanceof Error ? error.message : 'Audio export failed.');
     } finally {
@@ -2556,6 +2617,7 @@ export function StudioView({
               Close
             </button>
           </div>
+          <FeatureHelpBanner guideId="studio_chapters" compact />
 
           <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-50 border border-slate-200/80 rounded-xl p-4">
             <div className="min-w-0 flex-1 space-y-1">
@@ -2795,6 +2857,7 @@ export function StudioView({
               01 Import · 02 Auto-caption · 03 Reframe & polish
             </span>
           </div>
+          <FeatureHelpBanner guideId="studio_importer" compact />
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-4 space-y-3">
@@ -3318,6 +3381,7 @@ export function StudioView({
               Close
             </button>
           </div>
+          <FeatureHelpBanner guideId="studio_variations" compact />
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             <div className="lg:col-span-5 space-y-4">
@@ -3947,6 +4011,20 @@ export function StudioView({
               />
             </div>
 
+            <div className="w-full mt-3">
+              <AudioMixerPanel
+                mixerPrefs={activeMixerPrefs}
+                theme="dark"
+                compact
+                onChange={(patch) => {
+                  updateActiveMixerPrefs(patch);
+                  if (typeof patch.sfxVolume === 'number') {
+                    updateActiveSfxPrefs({ volume: patch.sfxVolume });
+                  }
+                }}
+              />
+            </div>
+
             {engagementInsights[activeReel.id] && (
               <div className="w-full mt-4 pt-3.5 border-t border-white/[0.08] text-xs text-slate-300 leading-relaxed">
                 <span className="font-semibold text-amber-300">
@@ -4005,6 +4083,7 @@ export function StudioView({
             </div>
 
             <div className="p-5 sm:p-6 space-y-6 max-h-[660px] overflow-y-auto studio-scroll">
+              <FeatureHelpBanner guideId={`tab_${rightTab}` as FeatureGuideId} compact />
               {/* TAB 1: Font, Size, Placement, Animation, Watermark */}
               {rightTab === 'style' && (
                 <>
@@ -5257,44 +5336,17 @@ export function StudioView({
                       )}
                     </div>
 
-                    {/* Independent Audio Mixer Sliders */}
-                    <div className="p-3 rounded-xl border border-slate-200 bg-white space-y-2.5">
-                      <span className="text-[11px] font-semibold text-slate-800 flex items-center gap-1.5">
-                        <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
-                        Audio mixer
-                      </span>
-                      {(
-                        [
-                          { key: 'sourceVolume', label: 'Original audio' },
-                          { key: 'voiceVolume', label: 'Voiceover' },
-                          { key: 'musicVolume', label: 'Ambient music' },
-                          { key: 'sfxVolume', label: 'Sound effects' },
-                        ] as Array<{ key: keyof ReelMixerPrefs; label: string }>
-                      ).map((row) => (
-                        <div key={row.key} className="space-y-0.5">
-                          <div className="flex items-center justify-between text-[10.5px]">
-                            <span className="text-slate-600">{row.label}</span>
-                            <span className="font-mono tabular-nums text-slate-700 font-semibold">
-                              {Math.round(activeMixerPrefs[row.key] * 100)}%
-                            </span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={150}
-                            step={5}
-                            aria-label={`${row.label} volume`}
-                            value={Math.round(activeMixerPrefs[row.key] * 100)}
-                            onChange={(e) => {
-                              const nextVal = Math.max(0, Math.min(1.5, Number(e.target.value) / 100));
-                              updateActiveMixerPrefs({ [row.key]: nextVal });
-                              if (row.key === 'sfxVolume') updateActiveSfxPrefs({ volume: nextVal });
-                            }}
-                            className="w-full accent-blue-600 cursor-pointer"
-                          />
-                        </div>
-                      ))}
-                    </div>
+                    {/* Dedicated Custom Audio Mixer Sliders */}
+                    <AudioMixerPanel
+                      mixerPrefs={activeMixerPrefs}
+                      theme="light"
+                      onChange={(patch) => {
+                        updateActiveMixerPrefs(patch);
+                        if (typeof patch.sfxVolume === 'number') {
+                          updateActiveSfxPrefs({ volume: patch.sfxVolume });
+                        }
+                      }}
+                    />
 
                     <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
                       <div className="space-y-1.5">
@@ -5587,6 +5639,7 @@ export function StudioView({
                       </span>
                       <span className="text-[11px] text-slate-500">Zero extra hardware</span>
                     </div>
+                    <FeatureHelpBanner guideId="audio_enhancement" compact />
 
                     <div className="space-y-2">
                       {AUDIO_PRESET_OPTIONS.map((preset) => {
@@ -5662,31 +5715,51 @@ export function StudioView({
                       <Languages className="w-3.5 h-3.5 text-slate-500" />
                       Dub video & match your voice style
                     </span>
+                    <FeatureHelpBanner guideId="audio_dubbing" compact />
 
                     <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs text-slate-700 font-medium">
                           Optional voice reference sample
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleRecordVoiceSample()}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                            isRecordingSample
-                              ? 'bg-red-600 text-white'
-                              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          {isRecordingSample ? <Square className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
-                          {isRecordingSample ? 'Stop' : 'Record'}
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          {voiceSampleUrl && !isRecordingSample && (
+                            <button
+                              type="button"
+                              onClick={handleClearVoiceSample}
+                              className="px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-red-600 cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleRecordVoiceSample()}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                              isRecordingSample
+                                ? 'bg-red-600 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {isRecordingSample ? <Square className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                            {isRecordingSample ? 'Stop' : 'Record'}
+                          </button>
+                        </div>
                       </div>
                       {voiceSampleUrl && (
                         <audio src={voiceSampleUrl} controls className="w-full h-8" />
                       )}
-                      <p className="text-[11px] text-slate-500">
-                        Matches speaking pacing with your selected natural studio voice profile below.
-                      </p>
+                      {matchedDubStyle ? (
+                        <p className="text-[11px] text-emerald-700 font-medium">
+                          Matched style: {matchedDubStyle}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-slate-500">
+                          {voiceSampleUrl
+                            ? 'Reference recorded — we will analyze your pacing, energy, and tone when generating the dub.'
+                            : 'Record 5–10s of your voice so AI matches your pacing, energy, and tone with the selected studio voice.'}
+                        </p>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
