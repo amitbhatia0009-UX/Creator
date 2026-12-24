@@ -218,13 +218,8 @@ Features still in progress:
 2. When use "youtube url" to create a reel, export is not working. video and sound is not coming properly.
 ---
 
-## 📄 License
-
-This project is currently under development. Add your preferred open-source license before distributing it.
-
----
-
 **Built for creators, marketers, influencers, and businesses who want to create more content with less effort.** 🚀
 
 Screen Shot of application:
-<img width="1338" height="637" alt="image" src="https://github.com/user-attachments/assets/e639f3b3-86e8-4c61-be4c-916948be02fd" />
+<img width="1340" height="670" alt="image" src="https://github.com/user-attachments/assets/1183c581-a025-4d29-be9b-9ad71b5e5117" />
+
