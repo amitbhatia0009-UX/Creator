@@ -61,6 +61,8 @@ export interface CaptionStyle {
   fontSize: number;
   placement: CaptionPlacement;
   verticalOffset: number; // 10 - 88 (%)
+  horizontalOffset?: number; // 10 - 90 (%, default 50 = center)
+  maxWidthPct?: number; // 28 - 94 (% of frame width)
   alignment: CaptionAlignment;
   preset: CaptionPreset;
   textColor: string;

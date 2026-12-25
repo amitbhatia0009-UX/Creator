@@ -24,6 +24,7 @@ import {
   type ReelMixerPrefs,
 } from '../lib/customSfxStore';
 import type { BrollClip } from '../lib/brollStore';
+import type { TimelineAudioClip, TimelineVideoClip } from '../lib/timelineClipsStore';
 import { getVideoExtension, type SavedVideoRecord } from '../lib/savedVideosStore';
 import {
   getExportFormatMeta,
@@ -116,6 +117,17 @@ interface ReelCanvasPreviewProps {
   mixerPrefs?: ReelMixerPrefs;
   customSfxBlobs?: Record<string, Blob>;
   brollClips?: BrollClip[];
+  timelineVideoClips?: TimelineVideoClip[];
+  timelineAudioClips?: TimelineAudioClip[];
+  canvasBackgroundColor?: string;
+  customCssAspectRatio?: string | null;
+  onPlayStateChange?: (playing: boolean) => void;
+  onCaptionTransform?: (patch: {
+    horizontalOffset?: number;
+    verticalOffset?: number;
+    alignment?: CaptionStyle['alignment'];
+  }) => void;
+  onSelectActiveCaption?: (captionIdx: number) => void;
 }
 
 export function ReelCanvasPreview({
@@ -141,6 +153,13 @@ export function ReelCanvasPreview({
   mixerPrefs,
   customSfxBlobs,
   brollClips = [],
+  timelineVideoClips = [],
+  timelineAudioClips = [],
+  canvasBackgroundColor,
+  customCssAspectRatio = null,
+  onPlayStateChange,
+  onCaptionTransform,
+  onSelectActiveCaption,
 }: ReelCanvasPreviewProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -165,9 +184,16 @@ export function ReelCanvasPreview({
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
-  const duration = Math.max(5, reel.durationSec || 30);
+  const duration = useMemo(() => {
+    const baseDur = Math.max(5, reel.durationSec || 30);
+    const vEnd = timelineVideoClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
+    const aEnd = timelineAudioClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
+    return Math.max(baseDur, vEnd, aEnd);
+  }, [reel.durationSec, timelineVideoClips, timelineAudioClips]);
   const isAudioSource = Boolean(reel.sourceIsAudio && reel.localVideoUrl);
   const hasCustomVisual = Boolean(reel.visualMediaUrl && reel.visualMediaType);
+  const timelineVideoRef = useRef<HTMLVideoElement | null>(null);
+  const timelineAudioRefs = useRef<Map<string, HTMLAudioElement>>(new Map());
   const effectiveSfxPrefs = useMemo(
     () => sfxPrefs ?? readReelSfxPrefs(reel.id),
     [sfxPrefs, reel.id]
@@ -202,6 +228,9 @@ export function ReelCanvasPreview({
   const [isDraggingFrame, setIsDraggingFrame] = useState(false);
   const [dragScale, setDragScale] = useState<number | null>(null);
   const [isResizingFrame, setIsResizingFrame] = useState(false);
+  const [isCaptionSelected, setIsCaptionSelected] = useState(false);
+  const [dragCaptionPos, setDragCaptionPos] = useState<{ x: number; y: number } | null>(null);
+  const [isDraggingCaption, setIsDraggingCaption] = useState(false);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     pointerId: number;
@@ -212,6 +241,16 @@ export function ReelCanvasPreview({
     moved: boolean;
     lastX: number;
     lastY: number;
+  } | null>(null);
+  const captionDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    baseX: number;
+    baseY: number;
+    lastX: number;
+    lastY: number;
+    moved: boolean;
   } | null>(null);
   const resizeRef = useRef<{
     pointerId: number;
@@ -249,6 +288,15 @@ export function ReelCanvasPreview({
   const audioPreset = style.audioPreset || 'studio_voice';
   const canDragFrame = !compact && Boolean(onReposition);
   const canResizeFrame = !compact && Boolean(onResize);
+  const canDragCaption = !compact && Boolean(onCaptionTransform);
+  const captionX = style.horizontalOffset ?? 50;
+  const captionY = style.verticalOffset ?? 76;
+  const effectiveCaptionX = dragCaptionPos ? dragCaptionPos.x : captionX;
+  const effectiveCaptionY = dragCaptionPos ? dragCaptionPos.y : captionY;
+  const captionMaxWidthPct = Math.max(
+    28,
+    Math.min(94, style.maxWidthPct ?? (aspectMeta.id === '16:9' ? 80 : 88))
+  );
 
   const narrationScript = useMemo(() => buildNarrationScript(reel), [reel]);
   const cacheKey = `${reel.id}:${narrationScript}`;
@@ -319,6 +367,10 @@ export function ReelCanvasPreview({
   useEffect(() => {
     setDragScale(null);
   }, [videoScale]);
+
+  useEffect(() => {
+    setDragCaptionPos(null);
+  }, [captionX, captionY]);
 
   // Listen for official YouTube player time/state updates to keep animated captions tightly synced
   useEffect(() => {
@@ -521,6 +573,67 @@ export function ReelCanvasPreview({
   useEffect(() => {
     onTimeUpdate?.(currentTime);
   }, [currentTime, onTimeUpdate]);
+
+  useEffect(() => {
+    onPlayStateChange?.(isPlaying);
+  }, [isPlaying, onPlayStateChange]);
+
+  const activeTimelineClip = useMemo(
+    () =>
+      timelineVideoClips.find(
+        (c) => currentTime >= c.startSec && currentTime < c.startSec + c.durationSec
+      ) ?? null,
+    [timelineVideoClips, currentTime]
+  );
+
+  // Keep active V1 video clip synced with playhead, speed, trim offset & volume
+  useEffect(() => {
+    const vEl = timelineVideoRef.current;
+    if (!vEl || !activeTimelineClip || activeTimelineClip.kind !== 'video' || !activeTimelineClip.url) return;
+    const speed = Math.max(0.5, Math.min(2, activeTimelineClip.speed || 1));
+    vEl.playbackRate = speed;
+    vEl.muted = Boolean(isMuted || activeTimelineClip.muted);
+    vEl.volume = Math.max(0, Math.min(1, (activeTimelineClip.volume ?? 1) * volume));
+    const expectedTime = (activeTimelineClip.trimInSec || 0) + Math.max(0, currentTime - activeTimelineClip.startSec) * speed;
+    if (Math.abs(vEl.currentTime - expectedTime) > 0.35) {
+      try {
+        vEl.currentTime = expectedTime;
+      } catch {
+        // ignore until metadata loads
+      }
+    }
+    if (isPlaying) {
+      void vEl.play().catch(() => {});
+    } else {
+      vEl.pause();
+    }
+  }, [activeTimelineClip, currentTime, isPlaying, isMuted, volume]);
+
+  // Keep A1 timeline audio clips synced with playhead, mute & volume
+  useEffect(() => {
+    for (const clip of timelineAudioClips) {
+      const el = timelineAudioRefs.current.get(clip.id);
+      if (!el) continue;
+      const inRange = currentTime >= clip.startSec && currentTime < clip.startSec + clip.durationSec;
+      el.muted = Boolean(isMuted || clip.muted);
+      el.volume = Math.max(0, Math.min(1, (clip.volume ?? 0.85) * volume));
+      if (!inRange || !isPlaying) {
+        if (!el.paused) el.pause();
+        continue;
+      }
+      const expected = (clip.trimInSec || 0) + Math.max(0, currentTime - clip.startSec);
+      if (Math.abs(el.currentTime - expected) > 0.4) {
+        try {
+          el.currentTime = expected;
+        } catch {
+          // ignore
+        }
+      }
+      if (el.paused) {
+        void el.play().catch(() => {});
+      }
+    }
+  }, [timelineAudioClips, currentTime, isPlaying, isMuted, volume]);
 
   const ensureVoiceoverUrl = useCallback(async (): Promise<string> => {
     if (reel.dubbedAudioUrl) return reel.dubbedAudioUrl;
@@ -1769,53 +1882,69 @@ export function ReelCanvasPreview({
 
   const renderCaptionText = (seg: CaptionSegment) => {
     const emphasis = seg.emphasisWord?.trim().toLowerCase();
-    const words = seg.text.split(' ');
-    const visibleWordCount =
+    const lines = seg.text.split(/\r?\n/);
+    const allWords = seg.text.split(/\s+/).filter(Boolean);
+    const totalWords = Math.max(1, allWords.length);
+    const visibleWordLimit =
       animation === 'typewriter' && isPlaying
-        ? Math.max(1, Math.ceil(words.length * Math.min(1, captionProgress * 1.15)))
-        : words.length;
+        ? Math.max(1, Math.ceil(totalWords * Math.min(1, captionProgress * 1.15)))
+        : totalWords;
     const karaokeIdx = Math.min(
-      words.length - 1,
-      Math.floor(captionProgress * words.length)
+      totalWords - 1,
+      Math.floor(captionProgress * totalWords)
     );
+    let globalIdx = 0;
 
-    return words.slice(0, visibleWordCount).map((word, idx) => {
-      const clean = word.replace(/[^a-zA-Z0-9'-]/g, '').toLowerCase();
-      const isKaraokeActive = animation === 'karaoke' && idx === karaokeIdx;
-      const isEmphasized =
-        (style.preset === 'highlight_active' && emphasis && clean === emphasis) ||
-        isKaraokeActive;
-      const isKaraokeFuture = animation === 'karaoke' && isPlaying && idx > karaokeIdx;
-      const isWave = animation === 'wave';
-
+    return lines.map((line, lineIdx) => {
+      const lineWords = line.length > 0 ? line.split(' ') : [];
       return (
-        <span
-          key={`${idx}-${word}`}
-          className={`transition-all duration-150 ${
-            isEmphasized ? 'px-1.5 py-0.5 rounded-[4px] mx-0.5 inline-block' : ''
-          } ${isWave ? 'caption-word-wave inline-block' : ''}`}
-          style={{
-            backgroundColor: isEmphasized ? style.accentColor : undefined,
-            color: isEmphasized ? '#FFFFFF' : undefined,
-            opacity: isKaraokeFuture ? 0.55 : 1,
-            animationDelay: isWave ? `${idx * 70}ms` : undefined,
-          }}
-        >
-          {word}
-          {idx < visibleWordCount - 1 ? ' ' : ''}
-        </span>
+        <React.Fragment key={`line-${lineIdx}`}>
+          {lineWords.map((word, wordIdx) => {
+            if (word.length === 0) {
+              return <React.Fragment key={`sp-${lineIdx}-${wordIdx}`}>{' '}</React.Fragment>;
+            }
+            const thisIdx = globalIdx;
+            globalIdx += 1;
+            if (thisIdx >= visibleWordLimit) return null;
+            const clean = word.replace(/[^a-zA-Z0-9'-]/g, '').toLowerCase();
+            const isKaraokeActive = animation === 'karaoke' && thisIdx === karaokeIdx;
+            const isEmphasized =
+              (style.preset === 'highlight_active' && emphasis && clean === emphasis) ||
+              isKaraokeActive;
+            const isKaraokeFuture = animation === 'karaoke' && isPlaying && thisIdx > karaokeIdx;
+            const isWave = animation === 'wave';
+
+            return (
+              <span
+                key={`${lineIdx}-${wordIdx}-${word}`}
+                className={`transition-all duration-150 ${
+                  isEmphasized ? 'px-1.5 py-0.5 rounded-[4px] mx-0.5 inline-block' : ''
+                } ${isWave ? 'caption-word-wave inline-block' : ''}`}
+                style={{
+                  backgroundColor: isEmphasized ? style.accentColor : undefined,
+                  color: isEmphasized ? '#FFFFFF' : undefined,
+                  opacity: isKaraokeFuture ? 0.55 : 1,
+                  animationDelay: isWave ? `${thisIdx * 70}ms` : undefined,
+                }}
+              >
+                {word}
+                {wordIdx < lineWords.length - 1 ? ' ' : ''}
+              </span>
+            );
+          })}
+          {lineIdx < lines.length - 1 && <br />}
+        </React.Fragment>
       );
     });
   };
 
   const captionContainerStyle: React.CSSProperties = {
-    top: `${style.verticalOffset}%`,
-    transform: 'translateY(-50%)',
     textAlign: style.alignment,
     fontFamily: style.fontFamily,
     fontSize: `${computedFontPx}px`,
     color: style.textColor,
-    lineHeight: 1.16,
+    lineHeight: 1.2,
+    whiteSpace: 'pre-line',
     textShadow:
       style.preset === 'bold_outline'
         ? '-2px -2px 0 #020617, 2px -2px 0 #020617, -2px 2px 0 #020617, 2px 2px 0 #020617, 0 4px 14px rgba(0,0,0,0.65)'
@@ -1836,6 +1965,7 @@ export function ReelCanvasPreview({
 
   const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (isCaptionSelected) setIsCaptionSelected(false);
     if (!canDragFrame) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
@@ -1848,6 +1978,63 @@ export function ReelCanvasPreview({
       lastX: effectiveFocalX,
       lastY: effectiveFocalY,
     };
+  };
+
+  const handleCaptionPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!canDragCaption) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.stopPropagation();
+    setIsCaptionSelected(true);
+    onSelectActiveCaption?.(activeCaptionIndex);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    captionDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      baseX: effectiveCaptionX,
+      baseY: effectiveCaptionY,
+      lastX: effectiveCaptionX,
+      lastY: effectiveCaptionY,
+      moved: false,
+    };
+  };
+
+  const handleCaptionPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = captionDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId || !frameRef.current) return;
+    e.stopPropagation();
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) <= 3) return;
+    drag.moved = true;
+    setIsDraggingCaption(true);
+    const rect = frameRef.current.getBoundingClientRect();
+    const nextX = Math.max(8, Math.min(92, drag.baseX + (dx / Math.max(1, rect.width)) * 100));
+    const nextY = Math.max(8, Math.min(92, drag.baseY + (dy / Math.max(1, rect.height)) * 100));
+    drag.lastX = nextX;
+    drag.lastY = nextY;
+    setDragCaptionPos({ x: nextX, y: nextY });
+  };
+
+  const handleCaptionPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = captionDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore release errors
+    }
+    captionDragRef.current = null;
+    setIsDraggingCaption(false);
+    if (drag.moved) {
+      const rx = Math.round(drag.lastX);
+      const ry = Math.round(drag.lastY);
+      setDragCaptionPos({ x: rx, y: ry });
+      onCaptionTransform?.({ horizontalOffset: rx, verticalOffset: ry });
+    }
   };
 
   const handleSurfacePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1970,7 +2157,10 @@ export function ReelCanvasPreview({
         className={`relative w-full overflow-hidden bg-slate-950 select-none transition-all duration-200 ${frameMaxWidth} ${
           compact ? 'rounded-xl shadow-md ring-1 ring-slate-900/10' : 'rounded-2xl shadow-[0_24px_50px_-12px_rgba(0,0,0,0.65)] ring-1 ring-white/15'
         }`}
-        style={{ aspectRatio: aspectMeta.cssRatio }}
+        style={{
+          aspectRatio: customCssAspectRatio || aspectMeta.cssRatio,
+          backgroundColor: canvasBackgroundColor || '#020617',
+        }}
       >
         {/* Optional blurred fill backdrop for fitMode === 'contain_blur' */}
         {fitMode === 'contain_blur' && (
@@ -2118,6 +2308,56 @@ export function ReelCanvasPreview({
           </div>
         )}
 
+        {/* Hidden synced A1 audio track elements */}
+        {timelineAudioClips.map((clip) =>
+          clip.url ? (
+            <audio
+              key={clip.id}
+              ref={(el) => {
+                if (el) timelineAudioRefs.current.set(clip.id, el);
+                else timelineAudioRefs.current.delete(clip.id);
+              }}
+              src={clip.url}
+              preload="auto"
+              className="hidden"
+            />
+          ) : null
+        )}
+
+        {/* Active Premiere-style V1 Scene / Clip Override Layer */}
+        {activeTimelineClip && (
+          <div
+            style={{
+              opacity: Math.max(0.1, Math.min(1, activeTimelineClip.opacity ?? 1)),
+              backgroundColor: activeTimelineClip.kind === 'blank' ? activeTimelineClip.color : '#000000',
+            }}
+            className="absolute inset-0 z-[4] overflow-hidden flex items-center justify-center"
+          >
+            {activeTimelineClip.kind === 'video' && activeTimelineClip.url ? (
+              <video
+                ref={timelineVideoRef}
+                key={activeTimelineClip.id}
+                src={activeTimelineClip.url}
+                playsInline
+                className="w-full h-full object-cover"
+              />
+            ) : activeTimelineClip.kind === 'image' && activeTimelineClip.url ? (
+              <img
+                key={activeTimelineClip.id}
+                src={activeTimelineClip.url}
+                alt={activeTimelineClip.label}
+                className={`w-full h-full object-cover reel-ken-burns ${isPlaying ? '' : 'reel-ken-burns-paused'}`}
+              />
+            ) : (
+              <div className="p-6 text-center select-none">
+                <p className="text-lg font-bold tracking-tight text-white drop-shadow-sm">
+                  {activeTimelineClip.label}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Automated B-roll Cutaway Layer (sits cleanly beneath captions & watermark) */}
         {(() => {
           const activeBroll = brollClips.find(
@@ -2202,18 +2442,82 @@ export function ReelCanvasPreview({
           </div>
         )}
 
-        {/* Live Animated Caption Overlay */}
+        {/* Live Animated Caption Overlay (selectable & draggable on canvas) */}
         {captionsVisible && activeCaption && (
           <div
-            className="absolute left-4 right-4 pointer-events-none transition-[top] duration-150"
-            style={{ top: `${style.verticalOffset}%`, transform: 'translateY(-50%)' }}
+            role={canDragCaption ? 'button' : undefined}
+            tabIndex={canDragCaption ? 0 : undefined}
+            aria-label={canDragCaption ? 'Drag caption text to position on screen' : undefined}
+            title={canDragCaption ? 'Click to select or drag to move caption text' : undefined}
+            onPointerDown={canDragCaption ? handleCaptionPointerDown : undefined}
+            onPointerMove={canDragCaption ? handleCaptionPointerMove : undefined}
+            onPointerUp={canDragCaption ? handleCaptionPointerEnd : undefined}
+            onPointerCancel={canDragCaption ? handleCaptionPointerEnd : undefined}
+            onClick={canDragCaption ? (e) => e.stopPropagation() : undefined}
+            onKeyDown={
+              canDragCaption
+                ? (e) => {
+                    const step = e.shiftKey ? 5 : 2;
+                    if (e.key === 'ArrowLeft') {
+                      e.preventDefault();
+                      onCaptionTransform?.({ horizontalOffset: Math.max(8, Math.round(captionX - step)) });
+                    } else if (e.key === 'ArrowRight') {
+                      e.preventDefault();
+                      onCaptionTransform?.({ horizontalOffset: Math.min(92, Math.round(captionX + step)) });
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      onCaptionTransform?.({ verticalOffset: Math.max(8, Math.round(captionY - step)) });
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      onCaptionTransform?.({ verticalOffset: Math.min(92, Math.round(captionY + step)) });
+                    } else if (e.key === 'Escape') {
+                      setIsCaptionSelected(false);
+                    }
+                  }
+                : undefined
+            }
+            className={`group/caption absolute select-none touch-none ${
+              canDragCaption
+                ? `z-[15] pointer-events-auto outline-none ${
+                    isDraggingCaption ? 'cursor-grabbing' : 'cursor-move'
+                  }`
+                : 'z-[15] pointer-events-none'
+            } ${
+              isDraggingCaption ? '' : 'transition-[left,top,width] duration-150'
+            }`}
+            style={{
+              left: `${effectiveCaptionX}%`,
+              top: `${effectiveCaptionY}%`,
+              width: `${captionMaxWidthPct}%`,
+              transform: 'translate(-50%, -50%)',
+            }}
           >
+            {canDragCaption && (
+              <div
+                className={`pointer-events-none absolute -top-5 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600 text-white text-[9px] font-mono font-semibold whitespace-nowrap shadow-sm transition-opacity ${
+                  isDraggingCaption || isCaptionSelected
+                    ? 'opacity-100'
+                    : 'opacity-0 group-hover/caption:opacity-100'
+                }`}
+              >
+                <Move className="w-2.5 h-2.5" />
+                {isDraggingCaption
+                  ? `X ${Math.round(effectiveCaptionX)}% · Y ${Math.round(effectiveCaptionY)}%`
+                  : 'Drag text'}
+              </div>
+            )}
             <div
               key={`${activeCaptionIndex}-${animation}`}
-              className={`px-2 ${animClass} ${
+              className={`px-2 break-words ${animClass} ${
                 style.preset === 'clean_box' ? 'py-2 rounded-lg bg-slate-950/78 backdrop-blur-xs' : ''
+              } ${
+                canDragCaption
+                  ? isCaptionSelected || isDraggingCaption
+                    ? 'rounded-lg ring-2 ring-blue-500 ring-offset-1 ring-offset-black/20'
+                    : 'rounded-lg group-hover/caption:ring-1 group-hover/caption:ring-dashed group-hover/caption:ring-white/80'
+                  : ''
               }`}
-              style={{ ...captionContainerStyle, position: 'static', transform: 'none' }}
+              style={captionContainerStyle}
             >
               {renderCaptionText(activeCaption)}
             </div>

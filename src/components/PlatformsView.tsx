@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  KeyRound,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -38,6 +39,13 @@ import {
   type SocialAuthStatusMap,
   type SocialOAuthProvider,
 } from '../lib/socialOAuth';
+import {
+  clearPlatformCredentialOverride,
+  fetchPlatformCredentials,
+  savePlatformCredential,
+  type PlatformCredentialStatus,
+} from '../lib/platformConfigApi';
+import { PlatformConnectModal } from './PlatformConnectModal';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface PlatformsViewProps {
@@ -206,6 +214,14 @@ export function PlatformsView({
   const [uploadResultsById, setUploadResultsById] = useState<Record<string, PlatformUploadResultItem[]>>({});
   const [uploadErrorById, setUploadErrorById] = useState<Record<string, string>>({});
   const [showYtFixGuide, setShowYtFixGuide] = useState(false);
+  const [credentialList, setCredentialList] = useState<PlatformCredentialStatus[]>([]);
+  const [configModalPlatform, setConfigModalPlatform] = useState<SocialPlatform | null>(null);
+
+  const credentialsByPlatform = useMemo(() => {
+    const map = new Map<SocialPlatform, PlatformCredentialStatus>();
+    for (const c of credentialList) map.set(c.provider, c);
+    return map;
+  }, [credentialList]);
 
   const firebaseProjectId = firebaseConfig.projectId || '';
   const callbackUrl =
@@ -283,8 +299,18 @@ export function PlatformsView({
     }
   };
 
+  const refreshCredentials = async () => {
+    try {
+      const list = await fetchPlatformCredentials();
+      setCredentialList(list);
+    } catch {
+      // Keep UI usable on transient errors
+    }
+  };
+
   useEffect(() => {
     void refreshSocialStatus(false);
+    void refreshCredentials();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -958,21 +984,33 @@ export function PlatformsView({
                 </button>
               </div>
 
-              {/* Expandable Connection Guide */}
-              <div className="pt-2 border-t border-slate-100">
+              {/* Expandable Connection Guide & Quick Credential Modal Trigger */}
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
                 <button
                   type="button"
                   onClick={() =>
                     setOpenCardSetup((prev) => ({ ...prev, [conn.platform]: !prev[conn.platform] }))
                   }
                   aria-expanded={isExpanded}
-                  className="w-full flex items-center justify-between text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 cursor-pointer"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 cursor-pointer"
                 >
-                  <span>How to connect {meta.label}</span>
-                  {isExpanded ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                  <span>How to connect</span>
+                  {isExpanded ? <ChevronUp className="w-3.5 h-3.5 text-slate-400" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-400" />}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setConfigModalPlatform(conn.platform)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-[11px] font-semibold text-slate-700 hover:text-blue-700 cursor-pointer transition-colors"
+                >
+                  <KeyRound className="w-3 h-3" />
+                  {credentialsByPlatform.get(conn.platform)?.hasClientId &&
+                  credentialsByPlatform.get(conn.platform)?.hasClientSecret
+                    ? 'Edit keys'
+                    : 'Configure keys'}
+                </button>
+              </div>
 
-                {isExpanded && (
+              {isExpanded && (
                   <div className="mt-2.5 rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2.5 text-xs text-slate-700">
                     <p className="leading-relaxed">{setup.note}</p>
 
@@ -1034,7 +1072,6 @@ export function PlatformsView({
                     </p>
                   </div>
                 )}
-              </div>
             </section>
           );
         })}
@@ -1237,6 +1274,55 @@ export function PlatformsView({
           </div>
         )}
       </section>
+
+      <PlatformConnectModal
+        open={configModalPlatform !== null}
+        platform={configModalPlatform}
+        credential={configModalPlatform ? credentialsByPlatform.get(configModalPlatform) ?? null : null}
+        callbackUrl={callbackUrl}
+        portalName={configModalPlatform ? PLATFORM_SETUP_INFO[configModalPlatform].portalName : ''}
+        portalUrl={configModalPlatform ? PLATFORM_SETUP_INFO[configModalPlatform].portalUrl : ''}
+        isYouTube={configModalPlatform === 'youtube'}
+        isConnected={
+          configModalPlatform === 'youtube'
+            ? Boolean(youtubeChannel)
+            : configModalPlatform
+              ? Boolean(socialStatus[configModalPlatform]?.connected)
+              : false
+        }
+        isConnecting={
+          configModalPlatform === 'youtube'
+            ? youtubeConnecting
+            : configModalPlatform
+              ? connectingProvider === configModalPlatform
+              : false
+        }
+        onClose={() => setConfigModalPlatform(null)}
+        onSaveCredentials={async (payload) => {
+          const saved = await savePlatformCredential(payload);
+          setCredentialList((prev) =>
+            prev.some((item) => item.provider === saved.provider)
+              ? prev.map((item) => (item.provider === saved.provider ? saved : item))
+              : [...prev, saved]
+          );
+          await refreshSocialStatus(false);
+          showBanner(`Saved ${PLATFORM_META[payload.provider].label} credentials on server.`);
+        }}
+        onResetOverride={async (provider) => {
+          await clearPlatformCredentialOverride(provider);
+          await refreshCredentials();
+          await refreshSocialStatus(false);
+          showBanner(`Reset ${PLATFORM_META[provider].label} credentials to server environment.`);
+        }}
+        onStartOAuth={async (provider) => {
+          setConfigModalPlatform(null);
+          if (provider === 'youtube') {
+            await onConnectYouTube();
+          } else {
+            await handleConnectSocial(provider);
+          }
+        }}
+      />
     </div>
   );
 }

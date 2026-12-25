@@ -13,7 +13,7 @@ interface HelpGuideModalProps {
   onResetTips?: () => void;
 }
 
-const CATEGORIES = ['All', 'Workspace', 'Studio tabs', 'Audio & AI'] as const;
+const CATEGORIES = ['All', 'Workspace', 'Studio tabs', 'Timeline & Resize', 'Audio & AI'] as const;
 
 export function HelpGuideModal({
   open,

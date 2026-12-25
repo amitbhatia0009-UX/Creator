@@ -1,11 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { HelpCircle, X } from 'lucide-react';
-import {
-  FEATURE_GUIDES,
-  readDismissedGuides,
-  setGuideDismissed,
-  type FeatureGuideId,
-} from '../lib/featureGuides';
+import { FEATURE_GUIDES, type FeatureGuideId } from '../lib/featureGuides';
 
 interface FeatureHelpBannerProps {
   guideId: FeatureGuideId;
@@ -19,29 +14,27 @@ export function FeatureHelpBanner({
   onOpenAllGuides,
 }: FeatureHelpBannerProps) {
   const guide = FEATURE_GUIDES[guideId];
-  const [dismissed, setDismissed] = useState<boolean>(() => readDismissedGuides().has(guideId));
+  // Help always starts minimized as a compact icon button and expands only when clicked.
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
-    setDismissed(readDismissedGuides().has(guideId));
+    setExpanded(false);
   }, [guideId]);
 
   if (!guide) return null;
 
-  const handleToggle = (nextDismissed: boolean) => {
-    setGuideDismissed(guideId, nextDismissed);
-    setDismissed(nextDismissed);
-  };
-
-  if (dismissed) {
+  if (!expanded) {
     return (
       <div className="flex items-center justify-end">
         <button
           type="button"
-          onClick={() => handleToggle(false)}
-          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-500 hover:text-blue-600 transition-colors cursor-pointer"
+          onClick={() => setExpanded(true)}
+          aria-expanded={false}
+          aria-label={`Show help for ${guide.title}`}
+          title={`Help: ${guide.title}`}
+          className="inline-flex items-center justify-center w-7 h-7 rounded-full border border-slate-200 bg-white text-slate-500 hover:text-blue-600 hover:border-blue-300 hover:bg-blue-50/70 shadow-2xs transition-colors cursor-pointer"
         >
-          <HelpCircle className="w-3.5 h-3.5" />
-          How to use {guide.title}
+          <HelpCircle className="w-4 h-4" />
         </button>
       </div>
     );
@@ -49,7 +42,7 @@ export function FeatureHelpBanner({
 
   return (
     <div
-      className={`rounded-xl border border-blue-200/80 bg-blue-50/60 text-slate-800 ${
+      className={`rounded-xl border border-blue-200/80 bg-blue-50/70 text-slate-800 shadow-xs ${
         compact ? 'p-3' : 'px-4 py-3.5'
       }`}
     >
@@ -90,8 +83,9 @@ export function FeatureHelpBanner({
         </div>
         <button
           type="button"
-          aria-label={`Hide ${guide.title} help`}
-          onClick={() => handleToggle(true)}
+          aria-label={`Minimize ${guide.title} help`}
+          title="Minimize help"
+          onClick={() => setExpanded(false)}
           className="p-1 text-slate-400 hover:text-slate-700 rounded-md hover:bg-white/70 shrink-0 cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />

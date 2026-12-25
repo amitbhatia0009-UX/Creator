@@ -220,14 +220,28 @@ const SOCIAL_PROVIDER_CONFIG: Record<SocialOAuthProvider, ProviderConfig> = {
   },
 };
 
-function getEffectiveProviderUrls(provider: SocialOAuthProvider): {
-  authorizeUrl: string;
-  tokenUrl: string;
-} {
-  const cfg = SOCIAL_PROVIDER_CONFIG[provider];
-  const authorizeUrl = (cfg.authUrlEnv ? process.env[cfg.authUrlEnv]?.trim() : '') || cfg.authorizeUrl;
-  const tokenUrl = (cfg.tokenUrlEnv ? process.env[cfg.tokenUrlEnv]?.trim() : '') || cfg.tokenUrl;
-  return { authorizeUrl, tokenUrl };
+function isSafeOAuthEndpointUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      /^169\.254\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return Boolean(host);
+  } catch {
+    return false;
+  }
 }
 
 // In-memory runtime credential overrides (never persisted to disk or returned in GET responses).
@@ -242,11 +256,48 @@ const ALLOWED_CREDENTIAL_PLATFORMS = new Set<CredentialPlatform>([
   'tiktok',
   'snapchat',
 ]);
-const runtimePlatformCreds = new Map<CredentialPlatform, { clientId?: string; clientSecret?: string }>();
+const runtimePlatformCreds = new Map<
+  CredentialPlatform,
+  {
+    clientId?: string;
+    clientSecret?: string;
+    authorizeUrl?: string;
+    tokenUrl?: string;
+    scope?: string;
+  }
+>();
 
-const PLATFORM_CREDENTIAL_ENV_NAMES: Record<CredentialPlatform, { idEnv: string; secretEnv: string; label: string }> = {
+function getEffectiveProviderUrls(provider: SocialOAuthProvider): {
+  authorizeUrl: string;
+  tokenUrl: string;
+  scope: string;
+} {
+  const cfg = SOCIAL_PROVIDER_CONFIG[provider];
+  const override = runtimePlatformCreds.get(provider);
+  const authorizeUrl =
+    override?.authorizeUrl?.trim() ||
+    (cfg.authUrlEnv ? process.env[cfg.authUrlEnv]?.trim() : '') ||
+    cfg.authorizeUrl;
+  const tokenUrl =
+    override?.tokenUrl?.trim() ||
+    (cfg.tokenUrlEnv ? process.env[cfg.tokenUrlEnv]?.trim() : '') ||
+    cfg.tokenUrl;
+  const scope = override?.scope?.trim() || cfg.scope;
+  return { authorizeUrl, tokenUrl, scope };
+}
+
+const PLATFORM_CREDENTIAL_ENV_NAMES: Record<
+  CredentialPlatform,
+  { idEnv: string; secretEnv: string; authUrlEnv?: string; tokenUrlEnv?: string; label: string }
+> = {
   facebook: { idEnv: 'FACEBOOK_CLIENT_ID', secretEnv: 'FACEBOOK_CLIENT_SECRET', label: 'Facebook Reels' },
-  mojo: { idEnv: 'MOJO_CLIENT_ID', secretEnv: 'MOJO_CLIENT_SECRET', label: 'Mojo' },
+  mojo: {
+    idEnv: 'MOJO_CLIENT_ID',
+    secretEnv: 'MOJO_CLIENT_SECRET',
+    authUrlEnv: 'MOJO_AUTHORIZE_URL',
+    tokenUrlEnv: 'MOJO_TOKEN_URL',
+    label: 'Mojo',
+  },
   youtube: { idEnv: 'YOUTUBE_CLIENT_ID', secretEnv: 'YOUTUBE_API_KEY', label: 'YouTube Shorts' },
   instagram: { idEnv: 'INSTAGRAM_CLIENT_ID', secretEnv: 'INSTAGRAM_CLIENT_SECRET', label: 'Instagram Reels' },
   linkedin: { idEnv: 'LINKEDIN_CLIENT_ID', secretEnv: 'LINKEDIN_CLIENT_SECRET', label: 'LinkedIn Video' },
@@ -266,7 +317,11 @@ function getEffectiveProviderCreds(provider: CredentialPlatform): {
   const clientId = override?.clientId?.trim() || envId;
   const clientSecret = override?.clientSecret?.trim() || envSecret;
   const source: 'settings' | 'env' | 'none' =
-    override?.clientId || override?.clientSecret
+    override?.clientId ||
+    override?.clientSecret ||
+    override?.authorizeUrl ||
+    override?.tokenUrl ||
+    override?.scope
       ? 'settings'
       : envId || envSecret
         ? 'env'
@@ -413,11 +468,11 @@ app.get('/api/auth/url', (req, res) => {
   }
 
   const cfg = SOCIAL_PROVIDER_CONFIG[rawProvider];
-  const { authorizeUrl } = getEffectiveProviderUrls(rawProvider);
+  const { authorizeUrl, scope } = getEffectiveProviderUrls(rawProvider);
   const missingEnv = getMissingProviderSecrets(rawProvider);
   if (missingEnv.length > 0 || !authorizeUrl) {
     res.status(400).json({
-      error: `Add ${missingEnv.join(', ')} in Settings > Secrets to connect ${cfg.label}.`,
+      error: `Add ${missingEnv.join(', ')} in Settings > Secrets or Configure dialog to connect ${cfg.label}.`,
       setupRequired: true,
       missingEnv,
     });
@@ -441,7 +496,7 @@ app.get('/api/auth/url', (req, res) => {
   }
   params.set('redirect_uri', getRedirectUri('/auth/callback'));
   params.set('response_type', 'code');
-  params.set('scope', cfg.scope);
+  params.set('scope', scope);
   params.set('state', state);
   if (pkce) {
     params.set('code_challenge', pkce.codeChallenge);
@@ -580,7 +635,7 @@ app.get('/api/auth/status', (req, res) => {
   >;
   for (const p of ALLOWED_SOCIAL_PROVIDERS) {
     const cfg = SOCIAL_PROVIDER_CONFIG[p];
-    const { authorizeUrl, tokenUrl } = getEffectiveProviderUrls(p);
+    const { authorizeUrl, tokenUrl, scope } = getEffectiveProviderUrls(p);
     const missingSecrets = getMissingProviderSecrets(p);
     const profile = connectedProfiles[p] || null;
     providers[p] = {
@@ -589,7 +644,7 @@ app.get('/api/auth/status', (req, res) => {
       profile,
       missingSecrets,
       developerPortalUrl: cfg.developerPortalUrl,
-      scope: cfg.scope,
+      scope,
       supportsDirectOAuth: Boolean(authorizeUrl && tokenUrl),
     };
   }
@@ -715,15 +770,24 @@ app.get('/api/platforms/credentials', (_req, res) => {
         : eff.clientId
           ? '••••'
           : '';
+    const urls =
+      provider === 'youtube'
+        ? { authorizeUrl: '', tokenUrl: '', scope: 'https://www.googleapis.com/auth/youtube.upload' }
+        : getEffectiveProviderUrls(provider);
     return {
       provider,
       label: names.label,
       clientIdPreview: idPreview,
       hasClientId: Boolean(eff.clientId),
       hasClientSecret: Boolean(eff.clientSecret),
+      authorizeUrl: urls.authorizeUrl,
+      tokenUrl: urls.tokenUrl,
+      scope: urls.scope,
       source: eff.source,
       idEnv: names.idEnv,
       secretEnv: names.secretEnv,
+      authUrlEnv: names.authUrlEnv,
+      tokenUrlEnv: names.tokenUrlEnv,
       redirectUri: provider === 'youtube' ? redirectUri.replace(/\/auth\/callback\/?$/, '') : redirectUri,
     };
   });
@@ -731,7 +795,7 @@ app.get('/api/platforms/credentials', (_req, res) => {
 });
 
 app.post('/api/platforms/credentials', (req, res) => {
-  if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
@@ -739,6 +803,9 @@ app.post('/api/platforms/credentials', (req, res) => {
     provider?: unknown;
     clientId?: unknown;
     clientSecret?: unknown;
+    authorizeUrl?: unknown;
+    tokenUrl?: unknown;
+    scope?: unknown;
   };
   const rawProvider = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
   if (!ALLOWED_CREDENTIAL_PLATFORMS.has(rawProvider as CredentialPlatform)) {
@@ -747,25 +814,58 @@ app.post('/api/platforms/credentials', (req, res) => {
   }
   const provider = rawProvider as CredentialPlatform;
   const existing = runtimePlatformCreds.get(provider) || {};
+
+  const rawAuthUrl = typeof body.authorizeUrl === 'string' ? body.authorizeUrl.trim() : undefined;
+  const rawTokenUrl = typeof body.tokenUrl === 'string' ? body.tokenUrl.trim() : undefined;
+
+  if (rawAuthUrl && !isSafeOAuthEndpointUrl(rawAuthUrl)) {
+    res.status(400).json({ error: 'Authorization URL must be a valid public https:// URL.' });
+    return;
+  }
+  if (rawTokenUrl && !isSafeOAuthEndpointUrl(rawTokenUrl)) {
+    res.status(400).json({ error: 'Token URL must be a valid public https:// URL.' });
+    return;
+  }
+
   const nextId =
-    typeof body.clientId === 'string' ? body.clientId.trim().slice(0, 240) : existing.clientId;
+    typeof body.clientId === 'string' && body.clientId.trim().length > 0
+      ? body.clientId.trim().slice(0, 240)
+      : existing.clientId;
   const nextSecret =
     typeof body.clientSecret === 'string' && body.clientSecret.trim().length > 0
       ? body.clientSecret.trim().slice(0, 400)
       : existing.clientSecret;
+  const nextAuthUrl = rawAuthUrl ? rawAuthUrl.slice(0, 400) : existing.authorizeUrl;
+  const nextTokenUrl = rawTokenUrl ? rawTokenUrl.slice(0, 400) : existing.tokenUrl;
+  const nextScope =
+    typeof body.scope === 'string' && body.scope.trim().length > 0
+      ? body.scope.trim().slice(0, 400)
+      : existing.scope;
 
   runtimePlatformCreds.set(provider, {
     clientId: nextId,
     clientSecret: nextSecret,
+    authorizeUrl: nextAuthUrl,
+    tokenUrl: nextTokenUrl,
+    scope: nextScope,
   });
 
   const eff = getEffectiveProviderCreds(provider);
   const names = PLATFORM_CREDENTIAL_ENV_NAMES[provider];
+  const urls =
+    provider === 'youtube'
+      ? { authorizeUrl: '', tokenUrl: '', scope: 'https://www.googleapis.com/auth/youtube.upload' }
+      : getEffectiveProviderUrls(provider);
+  const redirectUri = getRedirectUri('/auth/callback');
   res.json({
     ok: true,
     provider,
+    label: names.label,
     hasClientId: Boolean(eff.clientId),
     hasClientSecret: Boolean(eff.clientSecret),
+    authorizeUrl: urls.authorizeUrl,
+    tokenUrl: urls.tokenUrl,
+    scope: urls.scope,
     clientIdPreview:
       eff.clientId.length > 8
         ? `${eff.clientId.slice(0, 4)}…${eff.clientId.slice(-4)}`
@@ -775,6 +875,9 @@ app.post('/api/platforms/credentials', (req, res) => {
     source: eff.source,
     idEnv: names.idEnv,
     secretEnv: names.secretEnv,
+    authUrlEnv: names.authUrlEnv,
+    tokenUrlEnv: names.tokenUrlEnv,
+    redirectUri: provider === 'youtube' ? redirectUri.replace(/\/auth\/callback\/?$/, '') : redirectUri,
   });
 });
 

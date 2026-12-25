@@ -13,6 +13,9 @@ export type FeatureGuideId =
   | 'tab_audio'
   | 'tab_schedule'
   | 'studio_importer'
+  | 'studio_timeline'
+  | 'studio_resize'
+  | 'studio_shortcuts'
   | 'studio_chapters'
   | 'studio_variations'
   | 'studio_broll'
@@ -21,7 +24,7 @@ export type FeatureGuideId =
 
 export interface FeatureGuide {
   id: FeatureGuideId;
-  category: 'Workspace' | 'Studio tabs' | 'Audio & AI';
+  category: 'Workspace' | 'Studio tabs' | 'Timeline & Resize' | 'Audio & AI';
   title: string;
   summary: string;
   steps: string[];
@@ -33,23 +36,63 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
     id: 'view_studio',
     category: 'Workspace',
     title: 'Reel Studio',
-    summary: 'Turn long videos, audio files, or YouTube links into captioned short-form reels.',
+    summary: 'Turn long videos, audio files, or YouTube links into polished reels with a multi-track timeline.',
     steps: [
-      'Click "Import long video" to upload a video/MP3, paste a YouTube link, or add a transcript.',
-      'Select a clip from the left reel queue to preview it, scrub the timeline, or adjust start and duration.',
-      'Use the right-hand tabs (Style, Reframe, Captions, Audio, Publish) to customize your reel and export it.',
+      'Click "Import long video" to open the popup importer and upload a video/MP3, paste a YouTube link, or add a transcript.',
+      'Use the left tool rail (Clips, Edit, Resize, Media) to switch clips, pick a custom background color, resize for any social platform, or upload media.',
+      'Click and drag captions directly on the preview screen to position them, and edit video, audio, captions, and SFX on the multi-track timeline below.',
+      'Press the keyboard shortcut icon (or ?) for play/pause, trimming, undo/redo, and timeline hotkeys.',
     ],
-    tip: 'Click any SFX pin on the timeline below the preview to change its sound, nudge timing, mute, or delete it.',
+    tip: 'Click the Help icon anytime to open feature instructions—help stays minimized until you need it.',
   },
   studio_importer: {
     id: 'studio_importer',
     category: 'Studio tabs',
-    title: 'Import Long Video & Audio',
-    summary: 'Bring in source footage, MP3 podcasts, or YouTube links to generate clips.',
+    title: 'Import Long Video & Audio (Popup)',
+    summary: 'Bring in source footage, MP3 podcasts, or YouTube links inside the popup importer.',
     steps: [
-      'Choose Upload file (MP4/MOV/WebM/MP3/WAV), YouTube link, or Paste transcript.',
-      'If uploading an audio-only file, optionally attach a background image or video loop.',
+      'Click "Import long video" to open the video selection popup dialog.',
+      'Choose Upload file (MP4/MOV/WebM/MP3/WAV) or YouTube URL, and optionally attach a background image or video loop for audio-only files.',
       'Set your starting time and target reel duration, then click "Generate reels".',
+    ],
+    tip: 'Press Escape or click outside the popup to close it anytime.',
+  },
+  studio_timeline: {
+    id: 'studio_timeline',
+    category: 'Timeline & Resize',
+    title: 'Multi-Track Timeline (Float & Inline Edit)',
+    summary: 'Edit video scenes, B-roll, captions, separate audio files, and SFX on a draggable timeline.',
+    steps: [
+      'Drop MP4/MOV/PNG/JPG/MP3/WAV files directly onto the timeline or click "+ Add media" to add video clips, blank color scenes, or audio tracks.',
+      'Drag clip edges to trim, move the playhead and click "Split" to cut a clip in two, or click a clip to adjust speed, volume, mute, opacity, duplicate, reorder, or delete.',
+      'Click any block on the C1 Text track to open the inline multiline caption editor (text, highlight word, start/end timing, add/delete).',
+      'Click any SFX pin on A2 SFX to swap between all built-in and uploaded sounds via dropdown, nudge timing, mute, or delete—or toggle "SFX On / Off" to mute all SFX at once.',
+      'Drag the top handle bar up or down to resize the timeline height, or click "Float" to detach and drag the timeline anywhere on screen.',
+    ],
+    tip: 'Use Zoom (- / +), S/M/L height presets, CC caption toggle, and Hide to customize your workspace.',
+  },
+  studio_resize: {
+    id: 'studio_resize',
+    category: 'Timeline & Resize',
+    title: '7-Platform Resize, 16:9 Text & Background',
+    summary: 'Resize for Facebook, Instagram, YouTube, TikTok, Mojo, LinkedIn, and Snapchat with full widescreen text control.',
+    steps: [
+      'Open the Resize tool on the left rail and pick any of the 7 social platform cards to view all formats and sizes (9:16, 4:5, 1:1, 16:9, and 2:3 including Reels, Stories, Posts, Carousels, Shorts, and Spotlight).',
+      'Or enter custom Width, Height, and Unit (px/in/cm) with aspect-ratio lock and click "Apply size".',
+      'In 16:9 (and any ratio), use Text layout & position to snap text to Screen Left, Center, or Right, adjust Horizontal/Vertical/Box Width sliders, choose text alignment, and type multiline text.',
+      'Click and drag caption text directly on the preview canvas to position it visually, or use arrow keys when selected.',
+      'Open the Edit tool on the left rail to pick a preset or custom hex background color behind your video.',
+    ],
+  },
+  studio_shortcuts: {
+    id: 'studio_shortcuts',
+    category: 'Timeline & Resize',
+    title: 'Keyboard Shortcuts Guide',
+    summary: 'Work faster with hotkeys for playback, trimming, and undo/redo history.',
+    steps: [
+      'Click the Keyboard icon in the Studio header to open the shortcuts guide modal.',
+      'Use hotkeys to toggle play/pause, nudge or trim timeline clips, and undo/redo edits.',
+      'Click Undo or Redo directly inside the shortcuts modal if you want to step backward or forward.',
     ],
   },
   studio_chapters: {
@@ -58,7 +101,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
     title: 'AI Auto Chapters',
     summary: 'Automatically break a long video into thematic highlights with timestamps.',
     steps: [
-      'Import a video with a transcript or paste a transcript in the importer.',
+      'Import a video with a transcript or paste a transcript in the importer popup.',
       'Pick a chapter density (Auto, 4, 6, 8, or 10) and click "Generate chapters".',
       'Click "Create reels from all chapters" to turn every chapter into a draft reel, or copy YouTube timestamps.',
     ],
@@ -77,58 +120,60 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
   studio_broll: {
     id: 'studio_broll',
     category: 'Audio & AI',
-    title: 'Automated B-Roll Finder',
-    summary: 'Finds relevant stock photos and footage from caption keywords and inserts cutaways automatically.',
+    title: 'Automated B-Roll, Vector & Stock Finder',
+    summary: 'Searches free stock photos, vectors, and videos based on caption keywords.',
     steps: [
-      'Choose whether to search for a Mix of footage & photos, Photos only, or Videos only.',
-      'Click "Find B-roll for highlights" to analyze your captions and pull matching media onto the timeline.',
-      'Toggle any cutaway on/off, click Swap to try an alternate result, upload your own photo/video, or delete it.',
+      'Choose a media mode (Mix, Photos, Vectors, or Videos) and click "Find B-roll".',
+      'Browse matching free stock images, vectors, and videos and insert the ones you want onto the V2 B-roll track.',
+      'Toggle any cutaway on/off, swap results, upload your own photo/video, or delete it from the timeline.',
     ],
-    tip: 'Enabled B-roll cutaways appear on the teal timeline track and animate right behind your captions during preview.',
+    tip: 'Enabled B-roll and vector cutaways appear on the V2 track and play smoothly behind your captions.',
   },
   tab_style: {
     id: 'tab_style',
     category: 'Studio tabs',
-    title: 'Style & Brand Kits',
-    summary: 'Customize caption look, animation, colors, watermark, and reusable Brand Kits.',
+    title: 'Style, Fonts, Animations & Brand Kits',
+    summary: 'Customize caption font style, animation dropdowns, colors, watermark, and reusable Brand Kits.',
     steps: [
-      'Apply a saved Brand Kit in one click to set font, colors, watermark, and outro CTA text.',
-      'Pick a caption animation, preset, text/accent color, and placement.',
-      'Enter a kit name and click "Save current style as kit" to reuse your look on future reels.',
+      'Choose your font style and caption animation directly from the dropdown menus.',
+      'Adjust caption preset, text/accent color, placement, alignment, and watermark handle.',
+      'Apply a saved Brand Kit in one click, or save your current look as a reusable kit for future reels.',
     ],
   },
   tab_reframe: {
     id: 'tab_reframe',
     category: 'Studio tabs',
-    title: 'Reframe & Aspect Ratio',
-    summary: 'Fit horizontal footage cleanly into vertical 9:16, 4:5, 1:1, or 16:9 frames.',
+    title: 'Reframe, Timing & Brand Templates',
+    summary: 'Adjust clip start time, duration, fit mode, focal crop, and reusable brand templates.',
     steps: [
-      'Choose your target aspect ratio (9:16 for Reels/TikTok/Shorts, 16:9 for YouTube).',
-      'Switch between Fit with blurred background or Fill frame (crop).',
-      'Drag the video preview directly to move the focal point and use the scale slider to zoom.',
+      'Set the starting time and duration for the active reel using the mm:ss input or quick +/-5s buttons.',
+      'Switch between Fit with blurred background or Fill frame (crop) and drag the video preview to adjust the focal point.',
+      'Use the Resize tool on the left rail to change platform aspect ratios and 16:9 text layout.',
     ],
   },
   tab_captions: {
     id: 'tab_captions',
     category: 'Studio tabs',
-    title: 'Captions & Highlight Words',
-    summary: 'Edit timed subtitles, highlight emphasis words, and download SRT files.',
+    title: 'Multiline Captions & Highlight Words',
+    summary: 'Write multiline subtitles, highlight emphasis words, and download SRT files.',
     steps: [
-      'Click any caption line to edit text, timing, or its highlighted emphasis word.',
-      'Toggle captions on/off for the current reel using the preview visibility toggle.',
-      'Download a clean .srt subtitle file for uploading separately to YouTube or LinkedIn.',
+      'Edit captions right in the Captions tab OR click any block on the C1 Text timeline track.',
+      'Press Enter inside any caption text box to create clean multiline subtitles.',
+      'Drag text directly on the preview screen to place it on the left, center, right, top, or bottom.',
+      'Download a clean .srt subtitle file anytime.',
     ],
-    tip: 'Emphasis words automatically drive the synced SFX highlights in the Audio tab.',
+    tip: 'Emphasis words automatically drive the synced SFX highlights on the A2 SFX track.',
   },
   tab_audio: {
     id: 'tab_audio',
     category: 'Studio tabs',
-    title: 'Audio, Mixer, SFX & Dubbing',
-    summary: 'Balance audio channels, sync custom or built-in SFX, master speech, and dub into other languages.',
+    title: 'Audio, Mixer, All SFX & Dubbing',
+    summary: 'Balance audio channels, manage separate A1 audio tracks, swap SFX from a full dropdown, and dub into 8 languages.',
     steps: [
-      'Use the Audio mixer sliders (0%–150%) and mute toggles to balance Voice, Background music, SFX, and Original audio.',
-      'Upload your own MP3/WAV/M4A sound effect or open the waveform preview player to audition risers, whooshes, and pops.',
-      'Use Studio audio enhancement to clean up rumble and boost speech clarity, or scroll down to Dub video into another language.',
+      'Use the Audio mixer sliders (0%–150%) and mute toggles to balance Voice, Music, SFX, and Original audio.',
+      'Use "SFX On / Off" to enable or disable all audio SFX sounds at once, or click any SFX pin on the timeline to pick a replacement from the grouped dropdown of all sounds.',
+      'Add separate MP3/WAV/M4A music or voice tracks directly onto the A1 Audio timeline lane.',
+      'Use Studio audio enhancement to polish speech or Dub video into another language.',
     ],
   },
   audio_enhancement: {
@@ -163,7 +208,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
     steps: [
       'Toggle target social platforms (Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, Snapchat).',
       'Pick a scheduled date and time, refine your hook and description, or generate AI social copy.',
-      'Click "Send for approval" to queue the reel for review before publishing.',
+      'Click "Send for approval" to queue the reel for mandatory review before uploading.',
     ],
   },
   view_downloads: {
@@ -173,7 +218,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
     summary: 'Manage source videos you imported or downloaded and send them straight back into Studio.',
     steps: [
       'Browse previously saved source clips or YouTube references stored locally.',
-      'Click "Open in Studio" on any video to load it straight into the importer.',
+      'Click "Open in Studio" on any video to load it straight into the importer popup.',
       'Keep large files cleaned up here anytime to free browser storage.',
     ],
   },
@@ -224,23 +269,23 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
   view_thumbnails: {
     id: 'view_thumbnails',
     category: 'Workspace',
-    title: 'YouTube Thumbnail Studio',
-    summary: 'Generate and customize high-contrast thumbnails for your long videos and shorts.',
+    title: 'AI Auto Thumbnail Studio',
+    summary: 'Auto-pick the most engaging frame from the timeline and generate thumbnails for all 7 social platforms.',
     steps: [
-      'Select a project or type a thumbnail headline and visual concept.',
-      'Generate crisp cover options and fine-tune title text and layout.',
-      'Download your finished thumbnail directly to upload with your video.',
+      'Select a reel and let the auto thumbnail generator pick the most engaging frame.',
+      'Switch between YouTube, Facebook, Instagram, Mojo, TikTok, Snapchat, and LinkedIn sizes.',
+      'Download your finished thumbnail in PNG, JPEG, GIF, WebP, or EPS format.',
     ],
   },
   view_platforms: {
     id: 'view_platforms',
     category: 'Workspace',
-    title: 'Connected Platforms & Scheduler',
-    summary: 'Connect Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, and Snapchat with mandatory manual approval and upload scheduling.',
+    title: 'Connected Platforms & Credentials',
+    summary: 'Connect Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, and Snapchat with guided credential setup, manual approval, and scheduling.',
     steps: [
-      'Open "How to connect apps" to copy your OAuth callback URL and see the required Settings > Secrets variables for each platform.',
-      'Keep "Require manual approval before upload" enabled so every reel must be signed off in Approvals before upload.',
-      'Use "Schedule reels for upload" below the cards to pick dates, times, and destination platforms, or click "Reset platforms" to restore clean defaults.',
+      'Click "Configure keys" on any platform card to enter its Client ID, Client Secret, Token URL, Authorization URL, and Scopes, and copy your OAuth Redirect URI or .env snippet.',
+      'Keep "Require manual approval before upload" enabled so every reel must be approved in Approvals before upload.',
+      'Use "Schedule reels for upload" below the cards to pick dates, times, and destination platforms, or click "Reset platforms" to restore defaults.',
     ],
   },
 };

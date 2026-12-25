@@ -45,6 +45,12 @@ import {
   Waves,
   ChevronLeft,
   ChevronRight,
+  Lock,
+  Unlock,
+  Palette,
+  SlidersHorizontal,
+  FolderOpen,
+  X,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -114,6 +120,8 @@ import { KeyboardShortcutsModal } from './KeyboardShortcutsModal';
 import { StudioTimeline, type TimelineSfxOption } from './StudioTimeline';
 import { AudioMixerPanel } from './AudioMixerPanel';
 import { FeatureHelpBanner } from './FeatureHelpBanner';
+import { SocialPlatformLogo } from './SocialPlatformLogo';
+import { getRatioWireframeClass, SOCIAL_RESIZE_SPECS } from '../lib/socialResizePresets';
 import type { FeatureGuideId } from '../lib/featureGuides';
 import {
   readReelBroll,
@@ -140,6 +148,23 @@ import {
   writeStoredChapters,
   type VideoChapter,
 } from '../lib/chaptersStore';
+import {
+  createBlankSceneClip,
+  DEFAULT_SEQUENCE,
+  deleteTimelineBlob,
+  isAudioFile,
+  isImageFile,
+  isVideoFile,
+  probeMediaDuration,
+  readReelTimelineSequence,
+  rehydrateTimelineSequence,
+  saveTimelineBlob,
+  SCENE_COLOR_SWATCHES,
+  writeReelTimelineSequence,
+  type ReelTimelineSequence,
+  type TimelineAudioClip,
+  type TimelineVideoClip,
+} from '../lib/timelineClipsStore';
 
 export interface IncomingDownloadedSource {
   nonce: number;
@@ -599,6 +624,105 @@ export function StudioView({
     }
   };
 
+  // Floating / draggable timeline state (persisted locally)
+  const [timelineFloating, setTimelineFloating] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('reel_creator_timeline_floating_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [timelineFloatPos, setTimelineFloatPos] = useState<{ left: number; top: number } | null>(() => {
+    try {
+      const raw = window.localStorage.getItem('reel_creator_timeline_pos_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { left?: number; top?: number };
+      if (typeof parsed.left === 'number' && typeof parsed.top === 'number') {
+        return { left: parsed.left, top: parsed.top };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+  const timelineFloatDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origLeft: number;
+    origTop: number;
+    lastLeft: number;
+    lastTop: number;
+  } | null>(null);
+  const timelineContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const toggleTimelineFloating = () => {
+    setTimelineFloating((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('reel_creator_timeline_floating_v1', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      if (next && !timelineFloatPos && typeof window !== 'undefined') {
+        const panelWidth = Math.min(1240, window.innerWidth - 32);
+        const left = Math.max(16, Math.round((window.innerWidth - panelWidth) / 2));
+        const top = Math.max(80, window.innerHeight - 290);
+        setTimelineFloatPos({ left, top });
+      }
+      return next;
+    });
+  };
+
+  const handleTimelineFloatPointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (!timelineFloating) return;
+    e.preventDefault();
+    const rect = timelineContainerRef.current?.getBoundingClientRect();
+    const origLeft = timelineFloatPos?.left ?? rect?.left ?? 16;
+    const origTop = timelineFloatPos?.top ?? rect?.top ?? Math.max(80, window.innerHeight - 290);
+    timelineFloatDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origLeft,
+      origTop,
+      lastLeft: origLeft,
+      lastTop: origTop,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleTimelineFloatPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const drag = timelineFloatDragRef.current;
+    if (!drag) return;
+    const rect = timelineContainerRef.current?.getBoundingClientRect();
+    const w = rect?.width ?? Math.min(1240, window.innerWidth - 32);
+    const maxLeft = Math.max(12, window.innerWidth - Math.min(w, window.innerWidth - 24));
+    const maxTop = Math.max(70, window.innerHeight - 72);
+    const nextLeft = Math.max(12, Math.min(maxLeft, drag.origLeft + (e.clientX - drag.startX)));
+    const nextTop = Math.max(56, Math.min(maxTop, drag.origTop + (e.clientY - drag.startY)));
+    drag.lastLeft = nextLeft;
+    drag.lastTop = nextTop;
+    setTimelineFloatPos({ left: Math.round(nextLeft), top: Math.round(nextTop) });
+  };
+
+  const handleTimelineFloatPointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    const drag = timelineFloatDragRef.current;
+    if (!drag) return;
+    timelineFloatDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore release error
+    }
+    try {
+      window.localStorage.setItem(
+        'reel_creator_timeline_pos_v1',
+        JSON.stringify({ left: Math.round(drag.lastLeft), top: Math.round(drag.lastTop) })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const changeRightPanelHeight = (nextHeight: number | 'auto') => {
     const value =
       nextHeight === 'auto'
@@ -615,12 +739,314 @@ export function StudioView({
   // Keyboard shortcuts modal, play toggle signal, and Undo/Redo edit history
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [playToggleSeq, setPlayToggleSeq] = useState(0);
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [studioTool, setStudioTool] = useState<'clips' | 'edit' | 'resize' | 'media'>('clips');
+  const [selectedVideoClipId, setSelectedVideoClipId] = useState<string | null>(null);
+  const [selectedAudioClipId, setSelectedAudioClipId] = useState<string | null>(null);
+  const [selectedCaptionIdx, setSelectedCaptionIdx] = useState<number | null>(null);
+  const [selectedResizePlatform, setSelectedResizePlatform] = useState<SocialPlatform>('facebook');
+  const [selectedResizePresetId, setSelectedResizePresetId] = useState<string | null>(null);
+  const [timelineSeq, setTimelineSeq] = useState<ReelTimelineSequence>({ ...DEFAULT_SEQUENCE });
+  const [customWidth, setCustomWidth] = useState<number>(1080);
+  const [customHeight, setCustomHeight] = useState<number>(1920);
+  const [customUnit, setCustomUnit] = useState<'px' | 'in' | 'cm'>('px');
+  const [lockAspect, setLockAspect] = useState<boolean>(true);
+  const [customCssAspectRatio, setCustomCssAspectRatio] = useState<string | null>(null);
+  const quickVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const quickAudioInputRef = useRef<HTMLInputElement | null>(null);
   const undoStackRef = useRef<ReelRecord[]>([]);
   const redoStackRef = useRef<ReelRecord[]>([]);
   const lastHistoryReelRef = useRef<ReelRecord | null>(null);
   const lastHistorySigRef = useRef<string>('');
   const skipNextHistoryRef = useRef<boolean>(false);
   const [historyTick, setHistoryTick] = useState(0);
+
+  // Load and rehydrate multi-track timeline clips when switching active reel
+  useEffect(() => {
+    const rid = activeReelId || '';
+    if (!rid) {
+      setTimelineSeq({ ...DEFAULT_SEQUENCE });
+      return;
+    }
+    const stored = readReelTimelineSequence(rid);
+    setTimelineSeq(stored);
+    setSelectedVideoClipId(null);
+    setSelectedAudioClipId(null);
+    setSelectedCaptionIdx(null);
+    let cancelled = false;
+    void rehydrateTimelineSequence(stored).then((hydrated) => {
+      if (!cancelled) setTimelineSeq(hydrated);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeReelId]);
+
+  const commitTimelineSeq = (updater: (prev: ReelTimelineSequence) => ReelTimelineSequence) => {
+    setTimelineSeq((prev) => {
+      const next = updater(prev);
+      if (activeReelId) writeReelTimelineSequence(activeReelId, next);
+      return next;
+    });
+  };
+
+  const handleAddTimelineMediaFiles = async (files: FileList | File[], atSec?: number) => {
+    const list = Array.from(files);
+    if (list.length === 0 || !activeReelId) return;
+    let cursorSec = Math.max(0, Number((atSec ?? currentPlaySec ?? 0).toFixed(2)));
+    const addedVideo: TimelineVideoClip[] = [];
+    const addedAudio: TimelineAudioClip[] = [];
+
+    for (const file of list) {
+      const cleanLabel = file.name.replace(/\.[^.]+$/, '').slice(0, 42) || file.name;
+      if (isAudioFile(file)) {
+        const dur = await probeMediaDuration(file, 'audio');
+        const id = `aclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        await saveTimelineBlob(id, file);
+        const url = URL.createObjectURL(file);
+        addedAudio.push({
+          id,
+          label: cleanLabel,
+          url,
+          startSec: cursorSec,
+          durationSec: Math.min(300, Math.max(0.5, dur)),
+          trimInSec: 0,
+          volume: 0.9,
+          muted: false,
+          hasBlob: true,
+          fileName: file.name,
+          mimeType: file.type,
+        });
+      } else if (isVideoFile(file)) {
+        const dur = await probeMediaDuration(file, 'video');
+        const id = `vclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        await saveTimelineBlob(id, file);
+        const url = URL.createObjectURL(file);
+        const clipDur = Math.min(120, Math.max(0.5, dur));
+        addedVideo.push({
+          id,
+          kind: 'video',
+          label: cleanLabel,
+          url,
+          color: '#0F172A',
+          startSec: cursorSec,
+          durationSec: clipDur,
+          trimInSec: 0,
+          speed: 1,
+          volume: 1,
+          muted: false,
+          opacity: 1,
+          hasBlob: true,
+          fileName: file.name,
+          mimeType: file.type,
+        });
+        cursorSec = Number((cursorSec + clipDur).toFixed(2));
+      } else if (isImageFile(file)) {
+        const id = `vclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        await saveTimelineBlob(id, file);
+        const url = URL.createObjectURL(file);
+        addedVideo.push({
+          id,
+          kind: 'image',
+          label: cleanLabel,
+          url,
+          color: '#0F172A',
+          startSec: cursorSec,
+          durationSec: 4,
+          trimInSec: 0,
+          speed: 1,
+          volume: 1,
+          opacity: 1,
+          hasBlob: true,
+          fileName: file.name,
+          mimeType: file.type,
+        });
+        cursorSec = Number((cursorSec + 4).toFixed(2));
+      }
+    }
+
+    if (addedVideo.length > 0 || addedAudio.length > 0) {
+      commitTimelineSeq((prev) => ({
+        ...prev,
+        videoClips: [...prev.videoClips, ...addedVideo].sort((a, b) => a.startSec - b.startSec),
+        audioClips: [...prev.audioClips, ...addedAudio].sort((a, b) => a.startSec - b.startSec),
+      }));
+      if (addedVideo[0]) setSelectedVideoClipId(addedVideo[0].id);
+      else if (addedAudio[0]) setSelectedAudioClipId(addedAudio[0].id);
+      notify(
+        `Added ${addedVideo.length + addedAudio.length} file${addedVideo.length + addedAudio.length === 1 ? '' : 's'} to timeline`
+      );
+    }
+  };
+
+  const handleAddBlankScene = (atSec?: number) => {
+    const start = Math.max(
+      0,
+      Number(
+        (
+          atSec ??
+          timelineSeq.videoClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0)
+        ).toFixed(2)
+      )
+    );
+    const scene = createBlankSceneClip(
+      start,
+      4,
+      timelineSeq.backgroundColor || '#1E293B',
+      `Scene ${timelineSeq.videoClips.length + 1}`
+    );
+    commitTimelineSeq((prev) => ({
+      ...prev,
+      videoClips: [...prev.videoClips, scene].sort((a, b) => a.startSec - b.startSec),
+    }));
+    setSelectedVideoClipId(scene.id);
+    setSelectedAudioClipId(null);
+    setSelectedTimelineCueId(null);
+    setSeekSec(scene.startSec);
+    notify('Added blank scene to timeline');
+  };
+
+  const handleUpdateVideoClip = (clipId: string, patch: Partial<TimelineVideoClip>) => {
+    commitTimelineSeq((prev) => ({
+      ...prev,
+      videoClips: prev.videoClips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+    }));
+  };
+
+  const handleDeleteVideoClip = (clipId: string) => {
+    void deleteTimelineBlob(clipId);
+    commitTimelineSeq((prev) => ({
+      ...prev,
+      videoClips: prev.videoClips.filter((c) => c.id !== clipId),
+    }));
+    if (selectedVideoClipId === clipId) setSelectedVideoClipId(null);
+  };
+
+  const handleDuplicateVideoClip = (clipId: string) => {
+    const src = timelineSeq.videoClips.find((c) => c.id === clipId);
+    if (!src) return;
+    const dup: TimelineVideoClip = {
+      ...src,
+      id: `vclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      label: `${src.label} copy`.slice(0, 48),
+      startSec: Number((src.startSec + src.durationSec).toFixed(2)),
+    };
+    commitTimelineSeq((prev) => ({
+      ...prev,
+      videoClips: [...prev.videoClips, dup].sort((a, b) => a.startSec - b.startSec),
+    }));
+    setSelectedVideoClipId(dup.id);
+  };
+
+  const handleReorderVideoClip = (clipId: string, direction: -1 | 1) => {
+    commitTimelineSeq((prev) => {
+      const sorted = [...prev.videoClips].sort((a, b) => a.startSec - b.startSec);
+      const idx = sorted.findIndex((c) => c.id === clipId);
+      const targetIdx = idx + direction;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= sorted.length) return prev;
+      const tmpStart = sorted[idx].startSec;
+      sorted[idx] = { ...sorted[idx], startSec: sorted[targetIdx].startSec };
+      sorted[targetIdx] = { ...sorted[targetIdx], startSec: tmpStart };
+      return {
+        ...prev,
+        videoClips: sorted.sort((a, b) => a.startSec - b.startSec),
+      };
+    });
+  };
+
+  const handleUpdateAudioClip = (clipId: string, patch: Partial<TimelineAudioClip>) => {
+    commitTimelineSeq((prev) => ({
+      ...prev,
+      audioClips: prev.audioClips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+    }));
+  };
+
+  const handleDeleteAudioClip = (clipId: string) => {
+    void deleteTimelineBlob(clipId);
+    commitTimelineSeq((prev) => ({
+      ...prev,
+      audioClips: prev.audioClips.filter((c) => c.id !== clipId),
+    }));
+    if (selectedAudioClipId === clipId) setSelectedAudioClipId(null);
+  };
+
+  const handleSplitAtPlayhead = () => {
+    const t = currentPlaySec;
+    if (selectedVideoClipId) {
+      const target = timelineSeq.videoClips.find((c) => c.id === selectedVideoClipId);
+      if (target && t > target.startSec + 0.3 && t < target.startSec + target.durationSec - 0.3) {
+        const firstDur = Number((t - target.startSec).toFixed(2));
+        const secondDur = Number((target.durationSec - firstDur).toFixed(2));
+        const second: TimelineVideoClip = {
+          ...target,
+          id: `vclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          label: `${target.label} (2)`.slice(0, 48),
+          startSec: Number(t.toFixed(2)),
+          durationSec: secondDur,
+          trimInSec: Number(((target.trimInSec || 0) + firstDur * (target.speed || 1)).toFixed(2)),
+        };
+        commitTimelineSeq((prev) => ({
+          ...prev,
+          videoClips: [
+            ...prev.videoClips.map((c) => (c.id === target.id ? { ...c, durationSec: firstDur } : c)),
+            second,
+          ].sort((a, b) => a.startSec - b.startSec),
+        }));
+        setSelectedVideoClipId(second.id);
+        notify('Split video clip at playhead');
+        return;
+      }
+    }
+    if (selectedAudioClipId) {
+      const target = timelineSeq.audioClips.find((c) => c.id === selectedAudioClipId);
+      if (target && t > target.startSec + 0.3 && t < target.startSec + target.durationSec - 0.3) {
+        const firstDur = Number((t - target.startSec).toFixed(2));
+        const secondDur = Number((target.durationSec - firstDur).toFixed(2));
+        const second: TimelineAudioClip = {
+          ...target,
+          id: `aclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          label: `${target.label} (2)`.slice(0, 48),
+          startSec: Number(t.toFixed(2)),
+          durationSec: secondDur,
+          trimInSec: Number(((target.trimInSec || 0) + firstDur).toFixed(2)),
+        };
+        commitTimelineSeq((prev) => ({
+          ...prev,
+          audioClips: [
+            ...prev.audioClips.map((c) => (c.id === target.id ? { ...c, durationSec: firstDur } : c)),
+            second,
+          ].sort((a, b) => a.startSec - b.startSec),
+        }));
+        setSelectedAudioClipId(second.id);
+        notify('Split audio clip at playhead');
+      }
+    }
+  };
+
+  const handleSetCanvasBackgroundColor = (hex: string) => {
+    commitTimelineSeq((prev) => ({ ...prev, backgroundColor: hex }));
+  };
+
+  useEffect(() => {
+    if (!sourceOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSourceOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sourceOpen]);
+
+  const handleApplyCustomCanvasSize = () => {
+    const w = Math.max(100, Math.min(4096, Number(customWidth) || 1080));
+    const h = Math.max(100, Math.min(4096, Number(customHeight) || 1920));
+    setCustomCssAspectRatio(`${w} / ${h}`);
+    const ratio = w / h;
+    if (Math.abs(ratio - 9 / 16) < 0.08) handleStyleChange({ aspectRatio: '9:16' });
+    else if (Math.abs(ratio - 4 / 5) < 0.08) handleStyleChange({ aspectRatio: '4:5' });
+    else if (Math.abs(ratio - 1) < 0.08) handleStyleChange({ aspectRatio: '1:1' });
+    else if (Math.abs(ratio - 16 / 9) < 0.12) handleStyleChange({ aspectRatio: '16:9' });
+    notify(`Canvas resized to ${w} × ${h} ${customUnit}`);
+  };
 
   const getReelHistorySig = (reel: ReelRecord): string =>
     JSON.stringify({
@@ -2640,15 +3066,34 @@ export function StudioView({
 
   const handleAddCaptionLine = () => {
     if (!activeReel || activeReel.captions.length >= 40) return;
+    const nextIdx = activeReel.captions.length;
     const lastEnd = activeReel.captions[activeReel.captions.length - 1]?.endSec ?? 0;
-    const startSec = Math.min(lastEnd, activeReel.durationSec - 1);
+    const startSec = Math.min(lastEnd, Math.max(0, activeReel.durationSec - 1));
     const endSec = Math.min(activeReel.durationSec, startSec + 4);
     void onUpdateReel({
       ...activeReel,
       captions: [
         ...activeReel.captions,
-        { startSec: Number(startSec.toFixed(1)), endSec: Number(endSec.toFixed(1)), text: 'New caption line', emphasisWord: '' },
+        {
+          startSec: Number(startSec.toFixed(1)),
+          endSec: Number(Math.max(startSec + 0.5, endSec).toFixed(1)),
+          text: 'New caption line',
+          emphasisWord: '',
+        },
       ],
+    });
+    setSelectedCaptionIdx(nextIdx);
+  };
+
+  const handleDeleteCaptionLine = (idx: number) => {
+    if (!activeReel) return;
+    const nextCaptions = activeReel.captions.filter((_, i) => i !== idx);
+    void onUpdateReel({ ...activeReel, captions: nextCaptions });
+    setSelectedCaptionIdx((cur) => {
+      if (cur === null) return null;
+      if (nextCaptions.length === 0) return null;
+      if (cur === idx) return null;
+      return cur > idx ? cur - 1 : cur;
     });
   };
 
@@ -3084,7 +3529,7 @@ export function StudioView({
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
           >
             <Upload className="w-4 h-4" />
-            {sourceOpen ? 'Hide importer' : 'Import long video'}
+            Import long video
           </button>
           <button
             type="button"
@@ -3833,19 +4278,38 @@ export function StudioView({
 
       {/* Long Video Importer */}
       {sourceOpen && (
-        <section className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900">Convert long video into polished reels</h2>
-              <p className="text-sm text-slate-500 mt-0.5">
-                Paste a YouTube video URL, upload an MP4/MOV/WebM file, or enter your script below.
-              </p>
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Import long video"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSourceOpen(false);
+          }}
+        >
+          <section className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-white border border-slate-200/90 rounded-2xl p-6 shadow-2xl space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Import long video</h2>
+                <p className="text-sm text-slate-500 mt-0.5">
+                  Paste a YouTube video URL, upload an MP4/MOV/WebM/MP3 file, or enter your script below.
+                </p>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="hidden sm:inline text-xs text-slate-500 font-medium">
+                  01 Import · 02 Auto-caption · 03 Reframe &amp; polish
+                </span>
+                <button
+                  type="button"
+                  aria-label="Close import video dialog"
+                  onClick={() => setSourceOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 cursor-pointer transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
-            <span className="text-xs text-slate-500 font-medium">
-              01 Import · 02 Auto-caption · 03 Reframe & polish
-            </span>
-          </div>
-          <FeatureHelpBanner guideId="studio_importer" compact />
+            <FeatureHelpBanner guideId="studio_importer" compact />
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-4 space-y-3">
@@ -4348,7 +4812,8 @@ export function StudioView({
               </div>
             </div>
           </div>
-        </section>
+          </section>
+        </div>
       )}
 
       {/* Reel Variations Builder Panel */}
@@ -4577,9 +5042,619 @@ export function StudioView({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          {/* Left: Clips List with Multi-Select & Delete */}
-          <aside className="xl:col-span-3 space-y-2.5">
+        <div className="space-y-4">
+          {/* Hidden quick-upload inputs for left drawer */}
+          <input
+            ref={quickVideoInputRef}
+            type="file"
+            multiple
+            accept="video/*,image/*"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) void handleAddTimelineMediaFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={quickAudioInputRef}
+            type="file"
+            multiple
+            accept="audio/*,.mp3,.wav,.m4a,.ogg,.aac,.flac"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) void handleAddTimelineMediaFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          {/* Left: Slim Tool Rail + Contextual Drawer (Clips / Edit / Resize / Media) */}
+          <aside className="xl:col-span-3 flex gap-2 min-w-0">
+            {/* Slim Vertical Tool Rail */}
+            <div className="w-[58px] shrink-0 rounded-2xl bg-white border border-slate-200/90 p-1.5 flex flex-col items-center gap-1 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+              {(
+                [
+                  { id: 'clips', label: 'Clips', Icon: Film },
+                  { id: 'edit', label: 'Edit', Icon: SlidersHorizontal },
+                  { id: 'resize', label: 'Resize', Icon: Maximize2 },
+                  { id: 'media', label: 'Media', Icon: FolderOpen },
+                ] as const
+              ).map(({ id, label, Icon }) => {
+                const active = studioTool === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setStudioTool(id)}
+                    className={`w-full py-2.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-slate-900 text-white shadow-xs'
+                        : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Contextual Tool Drawer */}
+            <div className="flex-1 min-w-0 space-y-2.5">
+              {studioTool === 'edit' && (
+                <div className="rounded-2xl bg-white border border-slate-200/90 p-4 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">Edit canvas</h2>
+                    <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                      {customCssAspectRatio ? `${customWidth} × ${customHeight}${customUnit}` : activeReel.captionStyle.aspectRatio || '9:16'}
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStudioTool('resize')}
+                      className="p-3 rounded-xl bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-200/70 text-left space-y-1.5 cursor-pointer transition-colors"
+                    >
+                      <Maximize2 className="w-4 h-4 text-emerald-700" />
+                      <span className="block text-[11px] font-semibold text-emerald-950">Resize</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('style')}
+                      className="p-3 rounded-xl bg-indigo-50 hover:bg-indigo-100/80 border border-indigo-200/70 text-left space-y-1.5 cursor-pointer transition-colors"
+                    >
+                      <Sparkles className="w-4 h-4 text-indigo-700" />
+                      <span className="block text-[11px] font-semibold text-indigo-950">Animate text</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => quickVideoInputRef.current?.click()}
+                      className="p-3 rounded-xl bg-sky-50 hover:bg-sky-100/80 border border-sky-200/70 text-left space-y-1.5 cursor-pointer transition-colors"
+                    >
+                      <Upload className="w-4 h-4 text-sky-700" />
+                      <span className="block text-[11px] font-semibold text-sky-950">Quick replace</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('audio')}
+                      className="p-3 rounded-xl bg-amber-50 hover:bg-amber-100/80 border border-amber-200/70 text-left space-y-1.5 cursor-pointer transition-colors"
+                    >
+                      <Languages className="w-4 h-4 text-amber-700" />
+                      <span className="block text-[11px] font-semibold text-amber-950">Translate &amp; dub</span>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleAddBlankScene()}
+                    className="w-full py-2 px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add blank scene to timeline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('reframe')}
+                    className="w-full py-2 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    Crop &amp; reframe clip
+                  </button>
+                  <div className="pt-3 border-t border-slate-100 space-y-2">
+                    <ColorPanel
+                      label="Background color"
+                      value={timelineSeq.backgroundColor || '#0F172A'}
+                      presets={[...SCENE_COLOR_SWATCHES]}
+                      onChange={handleSetCanvasBackgroundColor}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {studioTool === 'resize' && (
+                <div className="rounded-2xl bg-white border border-slate-200/90 p-4 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">Resize canvas</h2>
+                    <p className="text-[11px] text-slate-500 mt-0.5">Custom dimensions or platform presets</p>
+                  </div>
+                  <div className="space-y-2">
+                    <span className="block text-[11px] font-semibold text-slate-700">Custom size</span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <label className="block">
+                        <span className="block text-[10px] text-slate-500 mb-0.5">Width</span>
+                        <input
+                          type="number"
+                          min={100}
+                          max={4096}
+                          value={customWidth}
+                          onChange={(e) => {
+                            const nextW = Math.max(1, Number(e.target.value) || 1);
+                            if (lockAspect && customWidth > 0) {
+                              setCustomHeight(Math.round((nextW / customWidth) * customHeight));
+                            }
+                            setCustomWidth(nextW);
+                          }}
+                          className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-lg"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[10px] text-slate-500 mb-0.5">Height</span>
+                        <input
+                          type="number"
+                          min={100}
+                          max={4096}
+                          value={customHeight}
+                          onChange={(e) => {
+                            const nextH = Math.max(1, Number(e.target.value) || 1);
+                            if (lockAspect && customHeight > 0) {
+                              setCustomWidth(Math.round((nextH / customHeight) * customWidth));
+                            }
+                            setCustomHeight(nextH);
+                          }}
+                          className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-lg"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[10px] text-slate-500 mb-0.5">Unit</span>
+                        <select
+                          value={customUnit}
+                          onChange={(e) => setCustomUnit(e.target.value as 'px' | 'in' | 'cm')}
+                          className="w-full px-1.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                        >
+                          <option value="px">px</option>
+                          <option value="in">in</option>
+                          <option value="cm">cm</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setLockAspect((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      >
+                        {lockAspect ? <Lock className="w-3.5 h-3.5 text-blue-600" /> : <Unlock className="w-3.5 h-3.5" />}
+                        {lockAspect ? 'Aspect locked' : 'Unlocked'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleApplyCustomCanvasSize}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800 cursor-pointer"
+                      >
+                        Apply size
+                      </button>
+                    </div>
+                  </div>
+                  <div className="pt-3 border-t border-slate-100 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-slate-700">Social platforms</span>
+                      <span className="text-[10px] text-slate-400">Select a platform</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {SOCIAL_RESIZE_SPECS.map((spec) => {
+                        const isActive = selectedResizePlatform === spec.platform;
+                        return (
+                          <button
+                            key={spec.platform}
+                            type="button"
+                            aria-pressed={isActive}
+                            onClick={() => {
+                              setSelectedResizePlatform(spec.platform);
+                              setSelectedResizePresetId(null);
+                            }}
+                            className={`flex items-center gap-2 px-2 py-2 rounded-xl border text-left cursor-pointer transition-all ${
+                              isActive
+                                ? 'border-blue-600 bg-blue-50/80 ring-1 ring-blue-500/30 shadow-xs'
+                                : 'border-slate-200 bg-slate-50/70 hover:border-slate-300 hover:bg-white'
+                            }`}
+                          >
+                            <span
+                              style={{ background: spec.brandBg, color: spec.brandFg }}
+                              className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 shadow-xs"
+                            >
+                              <SocialPlatformLogo platform={spec.platform} className="w-4 h-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <span className="block text-[11px] font-semibold text-slate-900 truncate">
+                                {spec.name}
+                              </span>
+                              <span className="block text-[9.5px] text-slate-500 truncate">
+                                {spec.presets.length} sizes
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(() => {
+                      const activeSpec =
+                        SOCIAL_RESIZE_SPECS.find((s) => s.platform === selectedResizePlatform) ||
+                        SOCIAL_RESIZE_SPECS[0];
+                      return (
+                        <div className="pt-2 border-t border-slate-100 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                style={{ background: activeSpec.brandBg, color: activeSpec.brandFg }}
+                                className="w-4.5 h-4.5 rounded flex items-center justify-center shrink-0"
+                              >
+                                <SocialPlatformLogo platform={activeSpec.platform} className="w-3 h-3" />
+                              </span>
+                              <span className="text-[11px] font-bold text-slate-800 truncate">
+                                {activeSpec.name} sizes
+                              </span>
+                            </div>
+                            <span className="text-[9.5px] font-mono text-slate-400 shrink-0">
+                              16:9 · 1:1 · 4:5 · 2:3 · 9:16
+                            </span>
+                          </div>
+                          <div className="space-y-1.5 max-h-[280px] overflow-y-auto studio-scroll pr-0.5">
+                            {activeSpec.presets.map((preset) => {
+                              const isSelected =
+                                selectedResizePresetId === preset.id ||
+                                (selectedResizePresetId === null &&
+                                  !customCssAspectRatio &&
+                                  preset.ratioLabel === (activeReel.captionStyle.aspectRatio || '9:16') &&
+                                  customWidth === preset.width &&
+                                  customHeight === preset.height);
+                              const isExactStandardRatio = ['9:16', '4:5', '1:1', '16:9'].includes(preset.ratioLabel);
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedResizePresetId(preset.id);
+                                    setCustomWidth(preset.width);
+                                    setCustomHeight(preset.height);
+                                    setCustomUnit('px');
+                                    setCustomCssAspectRatio(
+                                      isExactStandardRatio ? null : `${preset.width} / ${preset.height}`
+                                    );
+                                    handleStyleChange({ aspectRatio: preset.aspectRatio });
+                                    notify(`Resized to ${activeSpec.name} ${preset.label} (${preset.ratioLabel})`);
+                                  }}
+                                  className={`w-full flex items-center gap-2.5 p-2 rounded-xl border text-left cursor-pointer transition-colors ${
+                                    isSelected
+                                      ? 'border-blue-600 bg-blue-50/75 shadow-xs'
+                                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70'
+                                  }`}
+                                >
+                                  <div className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center shrink-0">
+                                    <div
+                                      className={`rounded-[3px] border-2 ${getRatioWireframeClass(preset.width, preset.height)} ${
+                                        isSelected ? 'border-blue-600 bg-blue-100/70' : 'border-slate-400 bg-white'
+                                      }`}
+                                    />
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="text-[11px] font-semibold text-slate-900 truncate">
+                                        {preset.label}
+                                      </span>
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold shrink-0 ${
+                                          isSelected
+                                            ? 'bg-blue-600 text-white'
+                                            : 'bg-slate-100 text-slate-700'
+                                        }`}
+                                      >
+                                        {preset.ratioLabel}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-1 mt-0.5 text-[9.5px] text-slate-500">
+                                      <span className="truncate">{preset.note}</span>
+                                      <span className="font-mono tabular-nums shrink-0">
+                                        {preset.width}×{preset.height}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  {/* Text alignment, screen position & multiline editor (highlighted for 16:9 widescreen) */}
+                  {(() => {
+                    const isWidescreen =
+                      (activeReel.captionStyle.aspectRatio || '9:16') === '16:9' ||
+                      customWidth / Math.max(1, customHeight) > 1.35;
+                    const capX = Math.round(activeReel.captionStyle.horizontalOffset ?? 50);
+                    const capY = Math.round(activeReel.captionStyle.verticalOffset ?? 76);
+                    const capW = Math.round(
+                      activeReel.captionStyle.maxWidthPct ?? (isWidescreen ? 80 : 88)
+                    );
+                    const activeIdx =
+                      selectedCaptionIdx !== null &&
+                      selectedCaptionIdx >= 0 &&
+                      selectedCaptionIdx < activeReel.captions.length
+                        ? selectedCaptionIdx
+                        : 0;
+                    const activeSeg = activeReel.captions[activeIdx] ?? null;
+
+                    return (
+                      <div
+                        className={`pt-3 border-t space-y-2.5 ${
+                          isWidescreen ? 'border-blue-200' : 'border-slate-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-800">
+                            <Type className="w-3.5 h-3.5 text-blue-600" />
+                            Text layout &amp; position
+                          </span>
+                          {isWidescreen && (
+                            <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[9.5px] font-semibold text-blue-700">
+                              16:9 ready
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-[10px] text-slate-500">
+                          Move text left/right on screen or drag it directly on the preview.
+                        </p>
+
+                        {/* Screen position presets */}
+                        <div className="space-y-1">
+                          <span className="block text-[10px] font-semibold text-slate-600">Screen position</span>
+                          <div className="grid grid-cols-3 gap-1">
+                            {[
+                              {
+                                label: 'Left',
+                                x: 24,
+                                align: 'left' as CaptionAlignment,
+                                width: isWidescreen ? 42 : 72,
+                              },
+                              {
+                                label: 'Center',
+                                x: 50,
+                                align: 'center' as CaptionAlignment,
+                                width: isWidescreen ? 76 : 88,
+                              },
+                              {
+                                label: 'Right',
+                                x: 76,
+                                align: 'right' as CaptionAlignment,
+                                width: isWidescreen ? 42 : 72,
+                              },
+                            ].map((pos) => {
+                              const active =
+                                Math.abs(capX - pos.x) <= 6 &&
+                                activeReel.captionStyle.alignment === pos.align;
+                              return (
+                                <button
+                                  key={pos.label}
+                                  type="button"
+                                  onClick={() =>
+                                    handleStyleChange({
+                                      horizontalOffset: pos.x,
+                                      alignment: pos.align,
+                                      maxWidthPct: pos.width,
+                                    })
+                                  }
+                                  className={`py-1.5 px-2 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors ${
+                                    active
+                                      ? 'border-blue-600 bg-blue-50 text-blue-700'
+                                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                                  }`}
+                                >
+                                  {pos.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Fine X / Y / Width sliders */}
+                        <div className="space-y-2">
+                          <label className="block">
+                            <div className="flex items-center justify-between text-[10px] text-slate-600 mb-0.5">
+                              <span>Horizontal (Left ↔ Right)</span>
+                              <span className="font-mono tabular-nums">{capX}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={8}
+                              max={92}
+                              value={capX}
+                              onChange={(e) =>
+                                handleStyleChange({ horizontalOffset: Number(e.target.value) })
+                              }
+                              className="w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <div className="flex items-center justify-between text-[10px] text-slate-600 mb-0.5">
+                              <span>Vertical (Top ↕ Bottom)</span>
+                              <span className="font-mono tabular-nums">{capY}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={8}
+                              max={92}
+                              value={capY}
+                              onChange={(e) =>
+                                handleStyleChange({ verticalOffset: Number(e.target.value) })
+                              }
+                              className="w-full"
+                            />
+                          </label>
+                          <label className="block">
+                            <div className="flex items-center justify-between text-[10px] text-slate-600 mb-0.5">
+                              <span>Text box width</span>
+                              <span className="font-mono tabular-nums">{capW}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={28}
+                              max={94}
+                              value={capW}
+                              onChange={(e) =>
+                                handleStyleChange({ maxWidthPct: Number(e.target.value) })
+                              }
+                              className="w-full"
+                            />
+                          </label>
+                        </div>
+
+                        {/* Text alignment buttons */}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold text-slate-600">Text align</span>
+                          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                            {(
+                              [
+                                { id: 'left', Icon: AlignLeft },
+                                { id: 'center', Icon: AlignCenter },
+                                { id: 'right', Icon: AlignRight },
+                              ] as Array<{ id: CaptionAlignment; Icon: React.ComponentType<{ className?: string }> }>
+                            ).map(({ id, Icon }) => (
+                              <button
+                                key={id}
+                                type="button"
+                                aria-label={`Align text ${id}`}
+                                onClick={() => handleStyleChange({ alignment: id })}
+                                className={`p-1.5 rounded-md cursor-pointer ${
+                                  activeReel.captionStyle.alignment === id
+                                    ? 'bg-white text-blue-700 shadow-xs'
+                                    : 'text-slate-500 hover:text-slate-900'
+                                }`}
+                              >
+                                <Icon className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Multiline text editor */}
+                        <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[10px] font-semibold text-slate-700">Multiline text</span>
+                            {activeReel.captions.length > 1 && (
+                              <select
+                                aria-label="Select caption line"
+                                value={activeIdx}
+                                onChange={(e) => setSelectedCaptionIdx(Number(e.target.value))}
+                                className="px-1.5 py-0.5 text-[10px] border border-slate-200 rounded bg-white text-slate-700 cursor-pointer"
+                              >
+                                {activeReel.captions.map((_, i) => (
+                                  <option key={i} value={i}>
+                                    Line #{i + 1}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                          {activeSeg ? (
+                            <textarea
+                              rows={3}
+                              aria-label="Multiline caption text"
+                              value={activeSeg.text}
+                              placeholder="Type caption text (press Enter for new line)..."
+                              onChange={(e) =>
+                                handleCaptionEdit(activeIdx, { text: e.target.value })
+                              }
+                              className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 resize-y leading-snug focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={handleAddCaptionLine}
+                              className="w-full py-2 rounded-lg border border-dashed border-slate-300 text-[11px] font-semibold text-blue-600 hover:bg-blue-50/50 cursor-pointer"
+                            >
+                              + Add caption text
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {studioTool === 'media' && (
+                <div className="rounded-2xl bg-white border border-slate-200/90 p-4 space-y-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">Add media</h2>
+                    <p className="text-[11px] text-slate-500 mt-0.5">Drop files straight onto the timeline below</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => quickVideoInputRef.current?.click()}
+                    className="w-full flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-left cursor-pointer transition-colors"
+                  >
+                    <Upload className="w-4 h-4 text-blue-600 shrink-0" />
+                    <div>
+                      <span className="block text-xs font-semibold text-slate-900">Upload video or image</span>
+                      <span className="block text-[10.5px] text-slate-500">MP4, MOV, WebM, PNG, JPG</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => quickAudioInputRef.current?.click()}
+                    className="w-full flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-emerald-50 hover:border-emerald-300 text-left cursor-pointer transition-colors"
+                  >
+                    <Music2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <div>
+                      <span className="block text-xs font-semibold text-slate-900">Add audio track</span>
+                      <span className="block text-[10.5px] text-slate-500">MP3, WAV, M4A, OGG</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddBlankScene()}
+                    className="w-full flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 text-left cursor-pointer transition-colors"
+                  >
+                    <Square className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <div>
+                      <span className="block text-xs font-semibold text-slate-900">Add blank scene</span>
+                      <span className="block text-[10.5px] text-slate-500">Color title block</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightTab('captions');
+                      void handleFindBroll();
+                    }}
+                    className="w-full flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 text-left cursor-pointer transition-colors"
+                  >
+                    <Search className="w-4 h-4 text-sky-600 shrink-0" />
+                    <div>
+                      <span className="block text-xs font-semibold text-slate-900">Free stock library</span>
+                      <span className="block text-[10.5px] text-slate-500">Photos, vectors &amp; videos</span>
+                    </div>
+                  </button>
+                  <p className="text-[10.5px] text-slate-500 pt-1">
+                    {timelineSeq.videoClips.length} scenes · {timelineSeq.audioClips.length} audio clips on timeline
+                  </p>
+                </div>
+              )}
+
+              {studioTool === 'clips' && (
+                <>
             <div className="flex items-center justify-between px-1">
               <span className="text-xs font-semibold text-slate-600">Clips ({reels.length})</span>
               <div className="flex items-center gap-3">
@@ -4939,29 +6014,53 @@ export function StudioView({
                 );
               })}
             </div>
+                </>
+              )}
+            </div>
           </aside>
 
-          {/* Center: Dark Screening Stage Live Preview */}
-          <div className="xl:col-span-4 flex flex-col items-center screening-stage rounded-2xl p-5 sm:p-6 shadow-[0_14px_34px_-16px_rgba(15,23,42,0.55)] ring-1 ring-white/[0.06]">
-            <div className="w-full flex items-center justify-between mb-5">
-              <div className="flex items-center gap-2 text-xs text-slate-300">
-                <span className="font-semibold text-white">
-                  {STATUS_META[activeReel.status].label}
-                </span>
-                <span aria-hidden="true" className="text-slate-600">·</span>
-                <span className="font-mono tabular-nums text-slate-400">
-                  {activeReel.captionStyle.aspectRatio || '9:16'}
-                </span>
+          {/* Center: Modern Screening Stage with Floating Quick Toolbar */}
+          <div className="xl:col-span-4 flex flex-col items-center screening-stage rounded-2xl p-4 sm:p-5 shadow-[0_14px_34px_-16px_rgba(15,23,42,0.55)] ring-1 ring-white/[0.06]">
+            {/* Floating Compact Action Bar above Canvas */}
+            <div className="w-full flex items-center justify-between gap-2 mb-4">
+              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-white/[0.08] border border-white/[0.1] backdrop-blur-sm">
+                <button
+                  type="button"
+                  onClick={() => setStudioTool('edit')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-colors cursor-pointer ${
+                    studioTool === 'edit' ? 'bg-white text-slate-900' : 'text-slate-200 hover:bg-white/10'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3 h-3" />
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStudioTool('resize')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-colors cursor-pointer ${
+                    studioTool === 'resize' ? 'bg-white text-slate-900' : 'text-slate-200 hover:bg-white/10'
+                  }`}
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  Resize
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowSafeZones((s) => !s)}
-                className={`text-xs font-medium cursor-pointer transition-colors ${
-                  showSafeZones ? 'text-blue-400' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {showSafeZones ? 'Hide guides' : 'Safe guides'}
-              </button>
+              <div className="flex items-center gap-2 text-[11px]">
+                <span className="font-mono tabular-nums text-slate-300 hidden sm:inline">
+                  {customCssAspectRatio ? `${customWidth}×${customHeight}` : activeReel.captionStyle.aspectRatio || '9:16'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowSafeZones((s) => !s)}
+                  className={`px-2 py-1 rounded-lg font-medium cursor-pointer transition-colors ${
+                    showSafeZones
+                      ? 'bg-blue-500/20 text-blue-300'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5'
+                  }`}
+                >
+                  {showSafeZones ? 'Hide guides' : 'Guides'}
+                </button>
+              </div>
             </div>
 
             <ReelCanvasPreview
@@ -4986,33 +6085,14 @@ export function StudioView({
               mixerPrefs={activeMixerPrefs}
               customSfxBlobs={customSfxBlobs}
               brollClips={activeBrollClips}
+              timelineVideoClips={timelineSeq.videoClips}
+              timelineAudioClips={timelineSeq.audioClips}
+              canvasBackgroundColor={timelineSeq.backgroundColor}
+              customCssAspectRatio={customCssAspectRatio}
+              onPlayStateChange={setPreviewPlaying}
+              onCaptionTransform={(patch) => handleStyleChange(patch)}
+              onSelectActiveCaption={(idx) => setSelectedCaptionIdx(idx)}
             />
-
-            <div className="w-full mt-4">
-              <StudioTimeline
-                startSec={activeReel.startSec || 0}
-                durationSec={activeReel.durationSec || 30}
-                currentTimeSec={currentPlaySec}
-                captions={activeReel.captions}
-                sfxCues={activeSfxCues}
-                sfxEnabled={activeSfxPrefs.enabled}
-                brollClips={activeBrollClips}
-                selectedCueId={selectedTimelineCueId}
-                sfxOptions={timelineSfxOptions}
-                onSeek={(sec) => setSeekSec(sec)}
-                onSelectCue={setSelectedTimelineCueId}
-                onAuditionCue={auditionCueNow}
-                onChangeCueSfx={changeSfxCueEffect}
-                onNudgeCue={nudgeSfxCue}
-                onToggleMuteCue={toggleMuteSfxCue}
-                onDeleteCue={deleteSfxCue}
-                onToggleAllSfx={handleToggleAllSfx}
-                isHidden={timelineHidden}
-                onToggleHide={toggleTimelineHidden}
-                heightScale={timelineHeightScale}
-                onChangeHeightScale={changeTimelineHeightScale}
-              />
-            </div>
 
             <div className="w-full mt-3">
               <AudioMixerPanel
@@ -5403,54 +6483,10 @@ export function StudioView({
                 </>
               )}
 
-              {/* TAB 2: Multi-Platform Resize + One-Click Brand Templates */}
+              {/* TAB 2: Timing, Framing & One-Click Brand Templates */}
               {rightTab === 'reframe' && (
                 <div className="space-y-6">
-                  <div>
-                    <div className="flex items-center gap-1.5 mb-2">
-                      <Maximize2 className="w-3.5 h-3.5 text-slate-500" />
-                      <span className="text-xs font-semibold text-slate-800">Resize for any platform</span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2.5">
-                      {ASPECT_RATIO_OPTIONS.map((opt) => {
-                        const selected = (activeReel.captionStyle.aspectRatio || '9:16') === opt.id;
-                        const wireClass =
-                          opt.id === '9:16'
-                            ? 'w-4 h-7'
-                            : opt.id === '4:5'
-                              ? 'w-5 h-6'
-                              : opt.id === '1:1'
-                                ? 'w-6 h-6'
-                                : 'w-8 h-[18px]';
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => handleStyleChange({ aspectRatio: opt.id })}
-                            className={`p-3 rounded-xl border text-left transition-all flex items-center gap-3 cursor-pointer ${
-                              selected
-                                ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600/20'
-                                : 'border-slate-200 bg-white hover:border-slate-300'
-                            }`}
-                          >
-                            <span className="w-9 h-8 flex items-center justify-center shrink-0">
-                              <span
-                                className={`${wireClass} rounded-[3px] border-2 transition-colors ${
-                                  selected ? 'border-blue-600 bg-blue-100/70' : 'border-slate-300 bg-slate-50'
-                                }`}
-                              />
-                            </span>
-                            <span className="min-w-0">
-                              <span className="block text-xs font-semibold text-slate-900">{opt.label}</span>
-                              <span className="block text-[11px] text-slate-500 mt-0.5 truncate">{opt.platforms}</span>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="space-y-2.5 pt-4 border-t border-slate-100">
+                  <div className="space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                         <Clock className="w-3.5 h-3.5 text-slate-500" />
@@ -6218,11 +7254,12 @@ export function StudioView({
                               </button>
                             </div>
                           </div>
-                          <input
-                            type="text"
+                          <textarea
+                            rows={2}
                             value={seg.text}
+                            placeholder="Type caption (Enter for new line)..."
                             onChange={(e) => handleCaptionEdit(idx, { text: e.target.value })}
-                            className="w-full px-2.5 py-1.5 text-sm border border-slate-200 rounded-md bg-white text-slate-900"
+                            className="w-full px-2.5 py-1.5 text-sm border border-slate-200 rounded-md bg-white text-slate-900 resize-y leading-snug"
                           />
                         </div>
                       );
@@ -7213,6 +8250,84 @@ export function StudioView({
               <span>Drag to adjust height</span>
             </div>
           </section>
+          </div>
+
+          {/* Full-Width Docked or Draggable Floating Premiere-Style Multi-Track Timeline */}
+          {timelineFloating && <div className="h-56" aria-hidden="true" />}
+          <div
+            ref={timelineContainerRef}
+            style={
+              timelineFloating
+                ? {
+                    left: timelineFloatPos ? `${timelineFloatPos.left}px` : '16px',
+                    top: timelineFloatPos ? `${timelineFloatPos.top}px` : undefined,
+                    bottom: timelineFloatPos ? undefined : '16px',
+                  }
+                : undefined
+            }
+            className={
+              timelineFloating
+                ? 'fixed z-40 w-[min(1240px,calc(100vw-24px))] shadow-[0_24px_64px_-12px_rgba(15,23,42,0.35)] rounded-2xl ring-1 ring-slate-900/15'
+                : 'w-full'
+            }
+          >
+            <StudioTimeline
+              startSec={activeReel.startSec || 0}
+              durationSec={activeReel.durationSec || 30}
+              currentTimeSec={currentPlaySec}
+              isPlaying={previewPlaying}
+              onTogglePlay={() => setPlayToggleSeq((n) => n + 1)}
+              showCaptions={showActiveCaptions}
+              onToggleCaptions={() => handleToggleReelCaptions(activeReel.id, !showActiveCaptions)}
+              captions={activeReel.captions}
+              sfxCues={activeSfxCues}
+              sfxEnabled={activeSfxPrefs.enabled}
+              brollClips={activeBrollClips}
+              videoClips={timelineSeq.videoClips}
+              audioClips={timelineSeq.audioClips}
+              selectedCueId={selectedTimelineCueId}
+              selectedVideoClipId={selectedVideoClipId}
+              selectedAudioClipId={selectedAudioClipId}
+              selectedCaptionIdx={selectedCaptionIdx}
+              sfxOptions={timelineSfxOptions}
+              onSeek={(sec) => setSeekSec(sec)}
+              onSelectCue={setSelectedTimelineCueId}
+              onSelectVideoClip={setSelectedVideoClipId}
+              onSelectAudioClip={setSelectedAudioClipId}
+              onSelectCaption={setSelectedCaptionIdx}
+              onUpdateCaption={handleCaptionEdit}
+              onDeleteCaption={handleDeleteCaptionLine}
+              onAddCaption={handleAddCaptionLine}
+              onAddMediaFiles={(files, atSec) => void handleAddTimelineMediaFiles(files, atSec)}
+              onAddBlankScene={handleAddBlankScene}
+              onOpenStockMedia={() => {
+                setRightTab('captions');
+                void handleFindBroll();
+              }}
+              onUpdateVideoClip={handleUpdateVideoClip}
+              onDeleteVideoClip={handleDeleteVideoClip}
+              onDuplicateVideoClip={handleDuplicateVideoClip}
+              onReorderVideoClip={handleReorderVideoClip}
+              onSplitAtPlayhead={handleSplitAtPlayhead}
+              onUpdateAudioClip={handleUpdateAudioClip}
+              onDeleteAudioClip={handleDeleteAudioClip}
+              onAuditionCue={auditionCueNow}
+              onChangeCueSfx={changeSfxCueEffect}
+              onNudgeCue={nudgeSfxCue}
+              onToggleMuteCue={toggleMuteSfxCue}
+              onDeleteCue={deleteSfxCue}
+              onToggleAllSfx={handleToggleAllSfx}
+              isHidden={timelineHidden}
+              onToggleHide={toggleTimelineHidden}
+              heightScale={timelineHeightScale}
+              onChangeHeightScale={changeTimelineHeightScale}
+              isFloating={timelineFloating}
+              onToggleFloat={toggleTimelineFloating}
+              onDragBarPointerDown={handleTimelineFloatPointerDown}
+              onDragBarPointerMove={handleTimelineFloatPointerMove}
+              onDragBarPointerUp={handleTimelineFloatPointerUp}
+            />
+          </div>
         </div>
       )}
 
