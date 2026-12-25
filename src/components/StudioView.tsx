@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlignCenter,
   AlignLeft,
@@ -169,7 +170,7 @@ import {
 export interface IncomingDownloadedSource {
   nonce: number;
   record: DownloadedVideoRecord;
-  blob: Blob;
+  blob: Blob | null;
   objectUrl: string;
 }
 
@@ -273,7 +274,7 @@ export function StudioView({
   const uploadedSourceFileRef = useRef<File | null>(null);
 
   // Source long-video importer state
-  const [sourceOpen, setSourceOpen] = useState(reels.length === 0);
+  const [sourceOpen, setSourceOpen] = useState(false);
   const [importMode, setImportMode] = useState<'youtube' | 'upload'>('youtube');
   const [youtubeUrl, setYoutubeUrl] = useState('');
   const [isFetchingYoutube, setIsFetchingYoutube] = useState(false);
@@ -790,10 +791,71 @@ export function StudioView({
     });
   };
 
+  const mainReelOffsetSec = Math.max(0, Number(timelineSeq.mainReelOffsetSec || 0));
+
+  const getMainReelEndSec = (seq: ReelTimelineSequence = timelineSeq) =>
+    Math.max(0, Number(seq.mainReelOffsetSec || 0)) + Math.max(1, activeReel?.durationSec || 30);
+
+  const getNextVideoAppendSec = (seq: ReelTimelineSequence = timelineSeq) => {
+    const mainEnd = getMainReelEndSec(seq);
+    const vEnd = seq.videoClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
+    return Number(Math.max(mainEnd, vEnd).toFixed(2));
+  };
+
+  const getNextAudioAppendSec = (seq: ReelTimelineSequence = timelineSeq) => {
+    const mainEnd = getMainReelEndSec(seq);
+    const aEnd = seq.audioClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
+    return Number(Math.max(mainEnd, aEnd).toFixed(2));
+  };
+
+  const handleUpdateMainReelOffset = (nextOffsetSec: number) => {
+    const clamped = Math.max(0, Number(nextOffsetSec.toFixed(2)));
+    commitTimelineSeq((prev) => ({ ...prev, mainReelOffsetSec: clamped }));
+  };
+
+  const handleUpdateMainReelDuration = (nextDurSec: number) => {
+    if (!activeReel) return;
+    const clamped = Math.max(1, Math.min(600, Number(nextDurSec.toFixed(2))));
+    const baseStart = Math.max(0, activeReel.startSec || 0);
+    void onUpdateReel({
+      ...activeReel,
+      durationSec: clamped,
+      endSec: Number((baseStart + clamped).toFixed(2)),
+    });
+  };
+
+  const hiddenTracks = timelineSeq.hiddenTracks ?? {};
+  const showV1Track = !hiddenTracks.v1;
+  const showV2Track = !hiddenTracks.v2;
+  const showA1Track = !hiddenTracks.a1;
+
+  const handleToggleTrackVisible = (track: 'v1' | 'v2' | 'a1') => {
+    commitTimelineSeq((prev) => ({
+      ...prev,
+      hiddenTracks: {
+        ...(prev.hiddenTracks ?? {}),
+        [track]: !(prev.hiddenTracks?.[track]),
+      },
+    }));
+  };
+
+  const handleUpdateBrollClip = (clipId: string, patch: Partial<BrollClip>) => {
+    updateBrollList(
+      activeBrollClips.map((c) => (c.id === clipId ? { ...c, ...patch } : c))
+    );
+  };
+
+  const handleDeleteBrollClip = (clipId: string) => {
+    updateBrollList(activeBrollClips.filter((c) => c.id !== clipId));
+  };
+
   const handleAddTimelineMediaFiles = async (files: FileList | File[], atSec?: number) => {
     const list = Array.from(files);
     if (list.length === 0 || !activeReelId) return;
-    let cursorSec = Math.max(0, Number((atSec ?? currentPlaySec ?? 0).toFixed(2)));
+    let videoCursorSec =
+      atSec !== undefined ? Math.max(0, Number(atSec.toFixed(2))) : getNextVideoAppendSec();
+    let audioCursorSec =
+      atSec !== undefined ? Math.max(0, Number(atSec.toFixed(2))) : getNextAudioAppendSec();
     const addedVideo: TimelineVideoClip[] = [];
     const addedAudio: TimelineAudioClip[] = [];
 
@@ -804,12 +866,13 @@ export function StudioView({
         const id = `aclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         await saveTimelineBlob(id, file);
         const url = URL.createObjectURL(file);
+        const clipDur = Math.min(300, Math.max(0.5, dur));
         addedAudio.push({
           id,
           label: cleanLabel,
           url,
-          startSec: cursorSec,
-          durationSec: Math.min(300, Math.max(0.5, dur)),
+          startSec: audioCursorSec,
+          durationSec: clipDur,
           trimInSec: 0,
           volume: 0.9,
           muted: false,
@@ -817,6 +880,7 @@ export function StudioView({
           fileName: file.name,
           mimeType: file.type,
         });
+        audioCursorSec = Number((audioCursorSec + clipDur).toFixed(2));
       } else if (isVideoFile(file)) {
         const dur = await probeMediaDuration(file, 'video');
         const id = `vclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -829,7 +893,7 @@ export function StudioView({
           label: cleanLabel,
           url,
           color: '#0F172A',
-          startSec: cursorSec,
+          startSec: videoCursorSec,
           durationSec: clipDur,
           trimInSec: 0,
           speed: 1,
@@ -840,7 +904,7 @@ export function StudioView({
           fileName: file.name,
           mimeType: file.type,
         });
-        cursorSec = Number((cursorSec + clipDur).toFixed(2));
+        videoCursorSec = Number((videoCursorSec + clipDur).toFixed(2));
       } else if (isImageFile(file)) {
         const id = `vclip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         await saveTimelineBlob(id, file);
@@ -851,7 +915,7 @@ export function StudioView({
           label: cleanLabel,
           url,
           color: '#0F172A',
-          startSec: cursorSec,
+          startSec: videoCursorSec,
           durationSec: 4,
           trimInSec: 0,
           speed: 1,
@@ -861,7 +925,7 @@ export function StudioView({
           fileName: file.name,
           mimeType: file.type,
         });
-        cursorSec = Number((cursorSec + 4).toFixed(2));
+        videoCursorSec = Number((videoCursorSec + 4).toFixed(2));
       }
     }
 
@@ -871,24 +935,22 @@ export function StudioView({
         videoClips: [...prev.videoClips, ...addedVideo].sort((a, b) => a.startSec - b.startSec),
         audioClips: [...prev.audioClips, ...addedAudio].sort((a, b) => a.startSec - b.startSec),
       }));
-      if (addedVideo[0]) setSelectedVideoClipId(addedVideo[0].id);
-      else if (addedAudio[0]) setSelectedAudioClipId(addedAudio[0].id);
+      if (addedVideo[0]) {
+        setSelectedVideoClipId(addedVideo[0].id);
+        setSeekSec(addedVideo[0].startSec);
+      } else if (addedAudio[0]) {
+        setSelectedAudioClipId(addedAudio[0].id);
+        setSeekSec(addedAudio[0].startSec);
+      }
       notify(
-        `Added ${addedVideo.length + addedAudio.length} file${addedVideo.length + addedAudio.length === 1 ? '' : 's'} to timeline`
+        `Added ${addedVideo.length + addedAudio.length} file${addedVideo.length + addedAudio.length === 1 ? '' : 's'} next to main reel`
       );
     }
   };
 
   const handleAddBlankScene = (atSec?: number) => {
-    const start = Math.max(
-      0,
-      Number(
-        (
-          atSec ??
-          timelineSeq.videoClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0)
-        ).toFixed(2)
-      )
-    );
+    const start =
+      atSec !== undefined ? Math.max(0, Number(atSec.toFixed(2))) : getNextVideoAppendSec();
     const scene = createBlankSceneClip(
       start,
       4,
@@ -903,7 +965,7 @@ export function StudioView({
     setSelectedAudioClipId(null);
     setSelectedTimelineCueId(null);
     setSeekSec(scene.startSec);
-    notify('Added blank scene to timeline');
+    notify('Added blank scene next to main reel');
   };
 
   const handleUpdateVideoClip = (clipId: string, patch: Partial<TimelineVideoClip>) => {
@@ -1027,14 +1089,60 @@ export function StudioView({
     commitTimelineSeq((prev) => ({ ...prev, backgroundColor: hex }));
   };
 
+  const [importModalOffset, setImportModalOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const importModalRef = useRef<HTMLElement | null>(null);
+  const importModalDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origDx: number;
+    origDy: number;
+  } | null>(null);
+
   useEffect(() => {
     if (!sourceOpen) return;
+    setImportModalOffset({ dx: 0, dy: 0 });
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setSourceOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [sourceOpen]);
+
+  const handleImportModalDragDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+    e.preventDefault();
+    importModalDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origDx: importModalOffset.dx,
+      origDy: importModalOffset.dy,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleImportModalDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = importModalDragRef.current;
+    if (!drag) return;
+    const rect = importModalRef.current?.getBoundingClientRect();
+    const halfW = (rect?.width ?? 900) / 2;
+    const halfH = (rect?.height ?? 560) / 2;
+    const maxDx = Math.max(80, window.innerWidth / 2 - Math.min(halfW - 60, window.innerWidth / 2 - 40));
+    const maxDy = Math.max(40, window.innerHeight / 2 - Math.min(halfH, window.innerHeight / 2 - 16));
+    const minDy = -Math.max(0, window.innerHeight / 2 - Math.min(halfH, window.innerHeight / 2 - 16));
+    const nextDx = Math.max(-maxDx, Math.min(maxDx, drag.origDx + (e.clientX - drag.startX)));
+    const nextDy = Math.max(minDy, Math.min(maxDy, drag.origDy + (e.clientY - drag.startY)));
+    setImportModalOffset({ dx: Math.round(nextDx), dy: Math.round(nextDy) });
+  };
+
+  const handleImportModalDragUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!importModalDragRef.current) return;
+    importModalDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore release errors
+    }
+  };
 
   const handleApplyCustomCanvasSize = () => {
     const w = Math.max(100, Math.min(4096, Number(customWidth) || 1080));
@@ -1367,7 +1475,7 @@ export function StudioView({
       if (data.provider) setBrollProvider(data.provider);
       setBrollNotice(
         items.length > 0
-          ? `Found ${items.length} free stock item${items.length === 1 ? '' : 's'} for "${q}". Click any item to insert it at the playhead.`
+          ? `Found ${items.length} free stock item${items.length === 1 ? '' : 's'} for "${q}". Click any item to add it next to the main reel.`
           : `No free stock matches for "${q}". Try a simpler keyword.`
       );
     } catch (err) {
@@ -1379,9 +1487,11 @@ export function StudioView({
 
   const handleInsertBrollCandidate = (item: BrollCandidate) => {
     if (!activeReel) return;
-    const dur = Math.max(5, activeReel.durationSec || 30);
-    const startSec = Number(Math.max(0, Math.min(dur - 1.5, currentPlaySec)).toFixed(2));
-    const endSec = Number(Math.min(dur, startSec + 3).toFixed(2));
+    const mainEnd = getMainReelEndSec();
+    const lastBrollEnd = activeBrollClips.reduce((m, c) => Math.max(m, c.endSec || 0), 0);
+    const lastVideoEnd = timelineSeq.videoClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
+    const startSec = Number(Math.max(mainEnd, lastBrollEnd, lastVideoEnd).toFixed(2));
+    const endSec = Number((startSec + 3).toFixed(2));
     const clip: BrollClip = {
       id: `broll_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       keyword: (item.keyword || item.title || 'B-roll').slice(0, 32),
@@ -1400,8 +1510,8 @@ export function StudioView({
     };
     updateBrollList([...activeBrollClips, clip]);
     setSeekSec(startSec);
-    setBrollNotice(`Inserted ${item.mediaType === 'vector' ? 'vector' : item.mediaType} "${clip.keyword}" at ${formatTimecode(startSec)}.`);
-    notify(`Inserted ${item.mediaType} at ${formatTimecode(startSec)}`);
+    setBrollNotice(`Added ${item.mediaType === 'vector' ? 'vector' : item.mediaType} "${clip.keyword}" next to main reel at ${formatTimecode(startSec)}.`);
+    notify(`Added ${item.mediaType} next to main reel at ${formatTimecode(startSec)}`);
   };
 
   const handleFindBroll = async () => {
@@ -1838,7 +1948,7 @@ export function StudioView({
     window.setTimeout(() => setBatchExportStatus(''), 6000);
   };
 
-  // Load a video selected from the "Downloaded videos" page straight into Studio's importer
+  // Load a video selected from the "Import & Downloaded video" page straight into Studio's importer
   useEffect(() => {
     if (!incomingDownloadedSource) return;
     const { record, blob, objectUrl } = incomingDownloadedSource;
@@ -1866,9 +1976,9 @@ export function StudioView({
         transcriptSource: record.transcript && record.transcript.trim().length > 15 ? 'captions' : 'none',
       });
       setStudioNotice(
-        `Loaded "${record.title}" from Downloaded videos. Click "Create reel from link" or "Generate reels" to create shorts.`
+        `Loaded "${record.title}" from Import & Downloaded video. Adjust settings and click "Generate reels".`
       );
-    } else {
+    } else if (blob) {
       const reconstructedFile = new File([blob], record.fileName || `${record.title}.mp4`, {
         type: record.mimeType || blob.type || 'video/mp4',
       });
@@ -1879,7 +1989,7 @@ export function StudioView({
       setUploadedVideoUrl(objectUrl);
       setUploadedSourceIsAudio(isAudioFileOrMime(reconstructedFile.name, reconstructedFile.type));
       setStudioNotice(
-        `Loaded "${record.title}" from Downloaded videos. Click "Generate reels" to create shorts.`
+        `Loaded "${record.title}" from Import & Downloaded video. Adjust settings and click "Generate reels".`
       );
     }
 
@@ -3517,23 +3627,6 @@ export function StudioView({
           <button
             type="button"
             onClick={() => {
-              setSourceOpen((o) => {
-                const next = !o;
-                if (next) {
-                  setVariationsOpen(false);
-                  setChaptersOpen(false);
-                }
-                return next;
-              });
-            }}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-          >
-            <Upload className="w-4 h-4" />
-            Import long video
-          </button>
-          <button
-            type="button"
-            onClick={() => {
               setChaptersOpen((o) => {
                 const next = !o;
                 if (next) {
@@ -4115,12 +4208,16 @@ export function StudioView({
                   type="button"
                   onClick={() => {
                     setChaptersOpen(false);
-                    setSourceOpen(true);
+                    if (onOpenDownloadedVideos) {
+                      onOpenDownloadedVideos();
+                    } else {
+                      setSourceOpen(true);
+                    }
                   }}
                   className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap cursor-pointer"
                 >
-                  <Upload className="w-4 h-4" />
-                  Open importer
+                  <FolderOpen className="w-4 h-4" />
+                  Import &amp; Downloaded video
                 </button>
               )}
             </div>
@@ -4276,545 +4373,568 @@ export function StudioView({
         </section>
       )}
 
-      {/* Long Video Importer */}
-      {sourceOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Import long video"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setSourceOpen(false);
-          }}
-        >
-          <section className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-white border border-slate-200/90 rounded-2xl p-6 shadow-2xl space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">Import long video</h2>
-                <p className="text-sm text-slate-500 mt-0.5">
-                  Paste a YouTube video URL, upload an MP4/MOV/WebM/MP3 file, or enter your script below.
-                </p>
-              </div>
-              <div className="flex items-center gap-3 shrink-0">
-                <span className="hidden sm:inline text-xs text-slate-500 font-medium">
-                  01 Import · 02 Auto-caption · 03 Reframe &amp; polish
-                </span>
-                <button
-                  type="button"
-                  aria-label="Close import video dialog"
-                  onClick={() => setSourceOpen(false)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 cursor-pointer transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-            <FeatureHelpBanner guideId="studio_importer" compact />
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-4 space-y-3">
-              {/* Source Mode Toggle: YouTube URL vs Upload File */}
-              <div className="flex p-1 bg-slate-100 rounded-lg border border-slate-200/80">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportMode('youtube');
-                    setStudioError('');
-                  }}
-                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
-                    importMode === 'youtube'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <Link2 className="w-3.5 h-3.5" />
-                  YouTube URL
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportMode('upload');
-                    setStudioError('');
-                  }}
-                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
-                    importMode === 'upload'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  Upload file
-                </button>
-              </div>
-
-              {importMode === 'youtube' ? (
-                <div className="space-y-2.5">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="url"
-                      value={youtubeUrl}
-                      onChange={(e) => setYoutubeUrl(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          void handleImportYouTube();
-                        }
-                      }}
-                      placeholder="https://www.youtube.com/watch?v=..."
-                      aria-label="YouTube video URL"
-                      className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
-                    />
-                    <button
-                      type="button"
-                      disabled={isFetchingYoutube || isGenerating}
-                      onClick={() => void handleImportYouTube()}
-                      className="px-3 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                    >
-                      {isFetchingYoutube ? 'Fetching...' : 'Get video'}
-                    </button>
+      {/* Importing Video Popup (portaled to body so it always centers cleanly in viewport) */}
+      {sourceOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] bg-slate-950/55 backdrop-blur-[2px] flex items-center justify-center p-4 sm:p-6"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Import video"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setSourceOpen(false);
+            }}
+          >
+            <section
+              ref={importModalRef}
+              style={{
+                transform: `translate3d(${importModalOffset.dx}px, ${importModalOffset.dy}px, 0)`,
+              }}
+              className="w-full max-w-5xl max-h-[88vh] flex flex-col bg-white border border-slate-200/90 rounded-2xl shadow-2xl overflow-hidden"
+            >
+              {/* Fixed, draggable header bar — Close icon is always visible */}
+              <div
+                onPointerDown={handleImportModalDragDown}
+                onPointerMove={handleImportModalDragMove}
+                onPointerUp={handleImportModalDragUp}
+                onPointerCancel={handleImportModalDragUp}
+                title="Drag header to move popup"
+                className="shrink-0 flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200 bg-white cursor-grab active:cursor-grabbing select-none touch-none"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
+                    <GripHorizontal className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-slate-900 truncate tracking-tight">
+                      Import video
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5 truncate">
+                      Configure reel count, duration, and script for your selected video.
+                    </p>
                   </div>
-
-                  {savedToDownloadsNotice && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800">
-                      <span className="truncate">{savedToDownloadsNotice}</span>
-                      {onOpenDownloadedVideos && (
-                        <button
-                          type="button"
-                          onClick={onOpenDownloadedVideos}
-                          className="font-semibold text-emerald-700 hover:text-emerald-900 underline shrink-0 cursor-pointer"
-                        >
-                          View
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {youtubeMeta ? (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
-                      <div className="relative aspect-video bg-slate-900">
-                        <img
-                          src={youtubeMeta.thumbnailUrl}
-                          alt={youtubeMeta.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-mono tabular-nums text-white">
-                          {formatTimecode(youtubeMeta.durationSec)}
-                        </span>
-                      </div>
-                      <div className="p-2.5 space-y-1">
-                        <p className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug">
-                          {youtubeMeta.title}
-                        </p>
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                          <span className="truncate">
-                            {youtubeMeta.author || 'YouTube'}
-                            <span aria-hidden="true" className="mx-1">·</span>
-                            <span
-                              className={
-                                youtubeMeta.transcriptSource === 'captions'
-                                  ? 'text-emerald-700 font-medium'
-                                  : 'text-amber-700 font-medium'
-                              }
-                            >
-                              {youtubeMeta.transcriptSource === 'captions'
-                                ? `Captions (${youtubeMeta.captionLanguage || 'en'})`
-                                : youtubeMeta.transcriptSource === 'description'
-                                  ? 'Description loaded'
-                                  : youtubeMeta.transcriptSource === 'url_context'
-                                    ? 'Summary loaded'
-                                    : 'Add notes'}
-                            </span>
-                          </span>
-                          {youtubeMeta.canonicalUrl.startsWith('https://www.youtube.com/watch?v=') && (
-                            <a
-                              href={youtubeMeta.canonicalUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-medium shrink-0"
-                            >
-                              Open
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          disabled={isGenerating}
-                          onClick={() => void handleCreateSingleYouTubeReel()}
-                          className="mt-2 w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors cursor-pointer"
-                        >
-                          <Film className="w-3.5 h-3.5" />
-                          {isGenerating ? 'Creating reel...' : 'Create reel from link'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="h-24 border border-dashed border-slate-200 rounded-xl bg-slate-50/60 flex flex-col items-center justify-center gap-1 px-4 text-center">
-                      <Link2 className="w-5 h-5 text-slate-400" />
-                      <span className="text-xs font-medium text-slate-700">
-                        Paste a public YouTube link
-                      </span>
-                      <span className="text-[11px] text-slate-500">
-                        Supports watch, youtu.be, and Shorts URLs
-                      </span>
-                    </div>
-                  )}
                 </div>
-              ) : (
-                <>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="video/*,audio/*"
-                    onChange={handleVideoUpload}
-                    className="hidden"
-                  />
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="hidden md:inline text-xs text-slate-400">
+                    Drag to move
+                  </span>
                   <button
                     type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="w-full h-36 border border-dashed border-slate-300 rounded-xl bg-slate-50/70 hover:bg-slate-100/70 transition-colors flex flex-col items-center justify-center gap-2 px-4 text-center cursor-pointer"
+                    aria-label="Close import video dialog"
+                    title="Close (Esc)"
+                    onClick={() => setSourceOpen(false)}
+                    className="w-9 h-9 rounded-lg flex items-center justify-center bg-slate-50 border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer transition-colors"
                   >
-                    {uploadedFileName ? (
-                      <>
-                        <Film className="w-6 h-6 text-blue-600" />
-                        <span className="text-sm font-medium text-slate-900 truncate max-w-full">
-                          {uploadedFileName}
-                        </span>
-                        <span className="text-xs text-slate-500 tabular-nums">
-                          {formatTimecode(sourceDuration)} · Click to replace
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <FileAudio className="w-6 h-6 text-slate-500" />
-                        <span className="text-sm font-medium text-slate-800">Upload long video</span>
-                        <span className="text-xs text-slate-500">MP4, MOV, WebM, MP3, or audio</span>
-                      </>
-                    )}
+                    <X className="w-4 h-4" />
                   </button>
-                  {uploadedSourceIsAudio && (
-                    <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-2.5 space-y-2">
-                      <input
-                        ref={bgVisualInputRef}
-                        type="file"
-                        accept="image/*,video/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          e.target.value = '';
-                          if (!file) return;
-                          const isImg =
-                            file.type.startsWith('image/') ||
-                            /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
-                          const isVid =
-                            file.type.startsWith('video/') ||
-                            /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
-                          if (!isImg && !isVid) {
-                            setStudioError('Choose an image (JPG, PNG, WebP) or video (MP4, MOV, WebM) file.');
-                            return;
-                          }
-                          setStudioError('');
-                          bgVisualFileRef.current = file;
-                          setBgVisualUrl(URL.createObjectURL(file));
-                          setBgVisualType(isImg ? 'image' : 'video');
-                          setBgVisualName(file.name);
-                        }}
-                      />
+                </div>
+              </div>
+
+              {/* Scrollable modal body */}
+              <div className="flex-1 min-h-0 overflow-y-auto studio-scroll">
+                <div className="grid grid-cols-1 lg:grid-cols-12 lg:divide-x lg:divide-slate-100">
+                  {/* Left Column: Selected Video & Reel Settings */}
+                  <div className="lg:col-span-5 p-6 space-y-6 bg-slate-50/40">
+                    {/* Selected Video Summary */}
+                    <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-blue-900">
-                          <Music2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                          Audio file detected · Add image or video
-                        </span>
-                        {bgVisualUrl && (
+                        <h3 className="text-xs font-semibold text-slate-900">Selected video</h3>
+                        {onOpenDownloadedVideos && (youtubeMeta || uploadedFileName) && (
                           <button
                             type="button"
                             onClick={() => {
-                              bgVisualFileRef.current = null;
-                              setBgVisualUrl('');
-                              setBgVisualType(null);
-                              setBgVisualName('');
+                              setSourceOpen(false);
+                              onOpenDownloadedVideos();
                             }}
-                            className="text-[11px] font-medium text-blue-700 hover:text-red-600 cursor-pointer"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer whitespace-nowrap"
                           >
-                            Remove
+                            Change video
+                            <ChevronRight className="w-3.5 h-3.5" />
                           </button>
                         )}
                       </div>
-                      {bgVisualUrl && bgVisualType ? (
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-blue-200">
-                            {bgVisualType === 'image' ? (
-                              <img src={bgVisualUrl} alt={bgVisualName} className="w-full h-full object-cover" />
-                            ) : (
-                              <video src={bgVisualUrl} muted playsInline className="w-full h-full object-cover" />
-                            )}
+
+                      {youtubeMeta ? (
+                        <div className="space-y-3">
+                          <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-900">
+                            <img
+                              src={youtubeMeta.thumbnailUrl}
+                              alt={youtubeMeta.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                            <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/80 via-black/35 to-transparent" />
+                            <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between gap-2 text-xs text-white">
+                              <span className="truncate font-medium">
+                                {youtubeMeta.author || 'YouTube'}
+                              </span>
+                              <span className="font-mono tabular-nums text-white/95 shrink-0">
+                                {formatTimecode(youtubeMeta.durationSec)}
+                              </span>
+                            </div>
                           </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-medium text-slate-900 truncate">{bgVisualName}</p>
-                            <p className="text-[10px] text-slate-500 capitalize">
-                              {bgVisualType} backdrop ready for reels
+                          <div className="space-y-1.5">
+                            <p className="text-sm font-semibold text-slate-900 line-clamp-2 leading-snug">
+                              {youtubeMeta.title}
                             </p>
+                            <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                              <span className="truncate">
+                                YouTube reference
+                                <span aria-hidden="true" className="mx-1.5">·</span>
+                                <span
+                                  className={
+                                    youtubeMeta.transcriptSource === 'captions'
+                                      ? 'text-emerald-700 font-medium'
+                                      : 'text-amber-700 font-medium'
+                                  }
+                                >
+                                  {youtubeMeta.transcriptSource === 'captions'
+                                    ? `Captions (${youtubeMeta.captionLanguage || 'en'})`
+                                    : youtubeMeta.transcriptSource === 'description'
+                                      ? 'Description loaded'
+                                      : youtubeMeta.transcriptSource === 'url_context'
+                                        ? 'Summary loaded'
+                                        : 'Add transcript notes'}
+                                </span>
+                              </span>
+                              {youtubeMeta.canonicalUrl.startsWith('https://www.youtube.com/watch?v=') && (
+                                <a
+                                  href={youtubeMeta.canonicalUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-medium shrink-0 whitespace-nowrap"
+                                >
+                                  Open
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
                           </div>
                           <button
                             type="button"
-                            onClick={() => bgVisualInputRef.current?.click()}
-                            className="px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer shrink-0"
+                            disabled={isGenerating}
+                            onClick={() => void handleCreateSingleYouTubeReel()}
+                            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 hover:border-slate-300 rounded-lg disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
                           >
-                            Change
+                            <Film className="w-3.5 h-3.5" />
+                            {isGenerating ? 'Creating reel...' : 'Create single reel from link'}
                           </button>
                         </div>
+                      ) : uploadedFileName ? (
+                        <div className="space-y-3">
+                          <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-900 flex items-center justify-center">
+                            {uploadedVideoUrl && !uploadedSourceIsAudio ? (
+                              <video
+                                src={uploadedVideoUrl}
+                                muted
+                                playsInline
+                                preload="metadata"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : sourceThumbnailUrl && !uploadedSourceIsAudio ? (
+                              <img
+                                src={sourceThumbnailUrl}
+                                alt={uploadedFileName}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="flex flex-col items-center gap-2 text-slate-300 px-4 text-center">
+                                {uploadedSourceIsAudio ? (
+                                  <FileAudio className="w-8 h-8 text-blue-400" />
+                                ) : (
+                                  <Film className="w-8 h-8 text-slate-400" />
+                                )}
+                                <span className="text-xs font-medium text-slate-200 truncate max-w-full">
+                                  {uploadedSourceIsAudio ? 'Audio source loaded' : 'Local video loaded'}
+                                </span>
+                              </div>
+                            )}
+                            <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/80 via-black/35 to-transparent" />
+                            <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between gap-2 text-xs text-white">
+                              <span className="truncate font-medium">
+                                {uploadedSourceIsAudio ? 'Audio file' : 'Local video'}
+                              </span>
+                              <span className="font-mono tabular-nums text-white/95 shrink-0">
+                                {formatTimecode(sourceDuration)}
+                              </span>
+                            </div>
+                          </div>
+                          <p className="text-sm font-semibold text-slate-900 truncate" title={uploadedFileName}>
+                            {uploadedFileName}
+                          </p>
+
+                          {uploadedSourceIsAudio && (
+                            <div className="pt-2 border-t border-slate-200/80 space-y-2.5">
+                              <input
+                                ref={bgVisualInputRef}
+                                type="file"
+                                accept="image/*,video/*"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (!file) return;
+                                  const isImg =
+                                    file.type.startsWith('image/') ||
+                                    /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
+                                  const isVid =
+                                    file.type.startsWith('video/') ||
+                                    /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
+                                  if (!isImg && !isVid) {
+                                    setStudioError('Choose an image (JPG, PNG, WebP) or video (MP4, MOV, WebM) file.');
+                                    return;
+                                  }
+                                  setStudioError('');
+                                  bgVisualFileRef.current = file;
+                                  setBgVisualUrl(URL.createObjectURL(file));
+                                  setBgVisualType(isImg ? 'image' : 'video');
+                                  setBgVisualName(file.name);
+                                }}
+                              />
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                                  <Music2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                  Backdrop visual for audio
+                                </span>
+                                {bgVisualUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      bgVisualFileRef.current = null;
+                                      setBgVisualUrl('');
+                                      setBgVisualType(null);
+                                      setBgVisualName('');
+                                    }}
+                                    className="text-xs font-medium text-slate-500 hover:text-red-600 cursor-pointer"
+                                  >
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
+                              {bgVisualUrl && bgVisualType ? (
+                                <div className="flex items-center gap-3">
+                                  <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-900 shrink-0">
+                                    {bgVisualType === 'image' ? (
+                                      <img src={bgVisualUrl} alt={bgVisualName} className="w-full h-full object-cover" />
+                                    ) : (
+                                      <video src={bgVisualUrl} muted playsInline className="w-full h-full object-cover" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-medium text-slate-900 truncate">{bgVisualName}</p>
+                                    <p className="text-xs text-slate-500 capitalize">
+                                      {bgVisualType} backdrop ready
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => bgVisualInputRef.current?.click()}
+                                    className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer shrink-0 whitespace-nowrap"
+                                  >
+                                    Change
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => bgVisualInputRef.current?.click()}
+                                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-blue-700 bg-blue-50/70 border border-dashed border-blue-300 hover:bg-blue-50 rounded-lg cursor-pointer transition-colors whitespace-nowrap"
+                                >
+                                  <ImagePlus className="w-3.5 h-3.5" />
+                                  Add background image or video
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => bgVisualInputRef.current?.click()}
-                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-white border border-dashed border-blue-300 hover:bg-blue-50 rounded-lg cursor-pointer transition-colors"
-                        >
-                          <ImagePlus className="w-3.5 h-3.5" />
-                          Upload image or video backdrop
-                        </button>
+                        <div className="rounded-xl border border-dashed border-slate-300 bg-white px-5 py-7 text-center space-y-3">
+                          <div className="w-10 h-10 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center mx-auto">
+                            <FolderOpen className="w-5 h-5" />
+                          </div>
+                          <div className="space-y-1">
+                            <p className="text-sm font-medium text-slate-900">No video selected yet</p>
+                            <p className="text-xs text-slate-500 leading-relaxed">
+                              Pick a video from Import &amp; Downloaded video, or paste your script on the right to generate reels.
+                            </p>
+                          </div>
+                          {onOpenDownloadedVideos && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSourceOpen(false);
+                                onOpenDownloadedVideos();
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer transition-colors whitespace-nowrap"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                              Go to Import &amp; Downloaded video
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-                  )}
-                  {savedToDownloadsNotice && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800">
-                      <span className="truncate">{savedToDownloadsNotice}</span>
-                      {onOpenDownloadedVideos && (
+
+                    {/* Reel Generation Settings */}
+                    <div className="pt-5 border-t border-slate-200/80 space-y-4">
+                      <h3 className="text-xs font-semibold text-slate-900">Reel settings</h3>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <label className="block">
+                          <span className="text-xs font-medium text-slate-600">Video length (sec)</span>
+                          <input
+                            type="number"
+                            min={30}
+                            max={14400}
+                            value={sourceDuration}
+                            onChange={(e) => setSourceDuration(clampNumber(Number(e.target.value), 30, 14400))}
+                            className="mt-1.5 w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                          />
+                        </label>
+
+                        <label className="block">
+                          <span className="text-xs font-medium text-slate-600">Start time</span>
+                          <div className="mt-1.5 flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              aria-label="Reel start time"
+                              value={targetStartDraft}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setTargetStartDraft(raw);
+                                const parsed = parseTimecodeToSeconds(raw);
+                                if (parsed !== null) {
+                                  const maxStart = sourceDuration > 5 ? Math.max(0, Math.floor(sourceDuration - 5)) : 86395;
+                                  setTargetStartSec(clampNumber(parsed, 0, maxStart));
+                                }
+                              }}
+                              onBlur={() => {
+                                const parsed = parseTimecodeToSeconds(targetStartDraft);
+                                applyTargetStartSec(parsed !== null ? parsed : targetStartSec);
+                              }}
+                              placeholder="00:00"
+                              className="flex-1 min-w-0 px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                            />
+                            <button
+                              type="button"
+                              title="Reset start time to 00:00"
+                              onClick={() => applyTargetStartSec(0)}
+                              className="p-2 text-slate-500 hover:text-slate-800 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer shrink-0 transition-colors"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </label>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium text-slate-600">Reels to create (1–20)</span>
+                          <span className="text-xs font-mono tabular-nums text-blue-600 font-semibold">
+                            {targetReelCount}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {[3, 5, 8, 12].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setTargetReelCount(preset)}
+                              className={`flex-1 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                                targetReelCount === preset
+                                  ? 'border-blue-600 bg-blue-50 text-blue-700'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                          <input
+                            type="number"
+                            aria-label="Custom reel count"
+                            min={1}
+                            max={20}
+                            value={targetReelCount}
+                            onChange={(e) => setTargetReelCount(clampNumber(Math.round(Number(e.target.value) || 1), 1, 20))}
+                            className="w-16 px-2 py-2 text-xs font-mono tabular-nums text-center border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                            <Clock className="w-3.5 h-3.5 text-slate-400" />
+                            Reel duration (5–120s)
+                          </span>
+                          <span className="text-xs font-mono tabular-nums text-blue-600 font-semibold">
+                            {targetReelDurationSec}s
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {REEL_DURATION_PRESETS.map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => applyTargetReelDuration(preset)}
+                              className={`flex-1 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                                targetReelDurationSec === preset
+                                  ? 'border-blue-600 bg-blue-50 text-blue-700'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                              }`}
+                            >
+                              {preset}s
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <input
+                            type="number"
+                            aria-label="Custom reel duration in seconds"
+                            min={5}
+                            max={120}
+                            value={customDurationDraft}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setCustomDurationDraft(raw);
+                              const parsed = Number(raw);
+                              if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 120) {
+                                setTargetReelDurationSec(Math.round(parsed));
+                              }
+                            }}
+                            onBlur={() => applyTargetReelDuration(Number(customDurationDraft) || targetReelDurationSec)}
+                            placeholder="Custom sec"
+                            className="w-28 px-3 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                          />
+                          <span className="text-xs text-slate-500 whitespace-nowrap">custom seconds</span>
+                        </div>
+                      </div>
+
+                      <label className="flex items-start gap-2.5 pt-1 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={autoAnalyzeOnUpload}
+                          onChange={(e) => setAutoAnalyzeOnUpload(e.target.checked)}
+                          className="mt-0.5 w-4 h-4 accent-blue-600 rounded shrink-0"
+                        />
+                        <span className="text-xs text-slate-600 leading-relaxed">
+                          Automatically pick the highest-engagement moments when generating reels.
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Right Column: Title & Transcript Editor */}
+                  <div className="lg:col-span-7 p-6 flex flex-col gap-5">
+                    <FeatureHelpBanner guideId="studio_importer" compact />
+
+                    {!studioError && studioNotice && (
+                      <div className="rounded-xl bg-blue-50/70 border border-blue-100 px-3.5 py-2.5 text-xs text-blue-800 flex items-start gap-2">
+                        <Check className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                        <span className="leading-relaxed">{studioNotice}</span>
+                      </div>
+                    )}
+
+                    <label className="block space-y-1.5">
+                      <span className="text-xs font-semibold text-slate-700">Source video title</span>
+                      <input
+                        type="text"
+                        value={sourceTitle}
+                        onChange={(e) => setSourceTitle(e.target.value)}
+                        placeholder="e.g., Founder Q&A: Scaling Product Teams Without Burnout"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                      />
+                    </label>
+
+                    <div className="flex-1 flex flex-col space-y-1.5 min-h-[240px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-700">
+                          Transcript or script notes
+                          {isFetchingYoutube
+                            ? ' · Fetching captions...'
+                            : isTranscribing
+                              ? ' · Transcribing speech...'
+                              : isGenerating
+                                ? ' · Selecting best moments...'
+                                : ''}
+                        </span>
                         <button
                           type="button"
-                          onClick={onOpenDownloadedVideos}
-                          className="font-semibold text-emerald-700 hover:text-emerald-900 underline shrink-0 cursor-pointer"
+                          onClick={() => {
+                            setYoutubeMeta(null);
+                            setSourceThumbnailUrl('');
+                            setSourceTitle('How Small Creative Teams Win With Editorial Cadence');
+                            setSourceTranscript(
+                              'Every creator thinks they need to film every single day to stay visible. In reality, publishing rushed clips hurts retention faster than taking a quiet week. When we record one thoughtful 20-minute session per week, pull six crisp insights, and burn clean captions into each vertical cut, our watch rate jumps from 38% to 72%. The real secret is opening with the sharpest opinion in the first two seconds, cutting every throat-clearing pause, and ending with a single clear takeaway your viewers want to save and share.'
+                            );
+                            setSourceDuration(1200);
+                          }}
+                          className="text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer whitespace-nowrap"
                         >
-                          View
+                          Fill sample
                         </button>
-                      )}
+                      </div>
+                      <textarea
+                        rows={10}
+                        value={sourceTranscript}
+                        onChange={(e) => setSourceTranscript(e.target.value)}
+                        placeholder="Review extracted captions or paste your transcript notes here to guide reel selection and burned-in captions..."
+                        className="flex-1 min-h-[220px] w-full px-3.5 py-3 text-sm leading-relaxed border border-slate-200 rounded-xl bg-white text-slate-900 placeholder:text-slate-400 resize-y focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                      />
+                      <div className="flex items-center justify-between text-xs text-slate-500 pt-0.5 tabular-nums">
+                        <span>
+                          {sourceTranscript.trim()
+                            ? `${sourceTranscript.trim().split(/\s+/).length} words`
+                            : '0 words'}
+                          <span aria-hidden="true" className="mx-1.5">·</span>
+                          {sourceTranscript.length} characters
+                        </span>
+                        <span>Used to extract hooks &amp; captions</span>
+                      </div>
                     </div>
-                  )}
-                </>
-              )}
-
-              <div className="space-y-3">
-                <label className="block">
-                  <span className="text-xs font-medium text-slate-600">Video length (sec)</span>
-                  <input
-                    type="number"
-                    min={30}
-                    max={14400}
-                    value={sourceDuration}
-                    onChange={(e) => setSourceDuration(clampNumber(Number(e.target.value), 30, 14400))}
-                    className="mt-1 w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg bg-white text-slate-900"
-                  />
-                </label>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-slate-600">Reels to create (1–20)</span>
-                    <span className="text-[11px] font-mono tabular-nums text-blue-600 font-semibold">
-                      {targetReelCount} reels
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {[3, 5, 8, 12].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setTargetReelCount(preset)}
-                        className={`flex-1 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer ${
-                          targetReelCount === preset
-                            ? 'border-blue-600 bg-blue-50 text-blue-700'
-                            : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
-                        }`}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                    <input
-                      type="number"
-                      aria-label="Custom reel count"
-                      min={1}
-                      max={20}
-                      value={targetReelCount}
-                      onChange={(e) => setTargetReelCount(clampNumber(Math.round(Number(e.target.value) || 1), 1, 20))}
-                      className="w-16 px-2 py-1.5 text-xs font-mono tabular-nums text-center border border-slate-200 rounded-md bg-white text-slate-900"
-                    />
                   </div>
                 </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
-                      <Clock className="w-3.5 h-3.5 text-slate-400" />
-                      Reel duration (5–120s)
-                    </span>
-                    <span className="text-[11px] font-mono tabular-nums text-blue-600 font-semibold">
-                      {targetReelDurationSec}s
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {REEL_DURATION_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => applyTargetReelDuration(preset)}
-                        className={`flex-1 py-1.5 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer ${
-                          targetReelDurationSec === preset
-                            ? 'border-blue-600 bg-blue-50 text-blue-700'
-                            : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
-                        }`}
-                      >
-                        {preset}s
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <input
-                      type="number"
-                      aria-label="Custom reel duration in seconds"
-                      min={5}
-                      max={120}
-                      value={customDurationDraft}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setCustomDurationDraft(raw);
-                        const parsed = Number(raw);
-                        if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 120) {
-                          setTargetReelDurationSec(Math.round(parsed));
-                        }
-                      }}
-                      onBlur={() => applyTargetReelDuration(Number(customDurationDraft) || targetReelDurationSec)}
-                      placeholder="Custom sec"
-                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md bg-white text-slate-900 placeholder:text-slate-400"
-                    />
-                    <span className="text-xs text-slate-500 whitespace-nowrap">seconds (custom)</span>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
-                      <Clock className="w-3.5 h-3.5 text-slate-400" />
-                      Start time (mm:ss or sec)
-                    </span>
-                    <span className="text-[11px] font-mono tabular-nums text-blue-600 font-semibold">
-                      {formatTimecode(targetStartSec)}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      aria-label="Reel start time"
-                      value={targetStartDraft}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setTargetStartDraft(raw);
-                        const parsed = parseTimecodeToSeconds(raw);
-                        if (parsed !== null) {
-                          const maxStart = sourceDuration > 5 ? Math.max(0, Math.floor(sourceDuration - 5)) : 86395;
-                          setTargetStartSec(clampNumber(parsed, 0, maxStart));
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsed = parseTimecodeToSeconds(targetStartDraft);
-                        applyTargetStartSec(parsed !== null ? parsed : targetStartSec);
-                      }}
-                      placeholder="00:00 or 45"
-                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md bg-white text-slate-900 placeholder:text-slate-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => applyTargetStartSec(0)}
-                      className="px-2.5 py-1.5 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer shrink-0"
-                    >
-                      00:00
-                    </button>
-                  </div>
-                </div>
-
-                <label className="flex items-start gap-2.5 pt-1 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoAnalyzeOnUpload}
-                    onChange={(e) => setAutoAnalyzeOnUpload(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 accent-blue-600 rounded shrink-0"
-                  />
-                  <span className="text-xs text-slate-600 leading-snug">
-                    Auto-analyze on upload and create reels from best high-view, high-like moments
-                  </span>
-                </label>
               </div>
-            </div>
 
-            <div className="lg:col-span-8 space-y-3">
-              <label className="block">
-                <span className="text-xs font-medium text-slate-600">Source video title</span>
-                <input
-                  type="text"
-                  value={sourceTitle}
-                  onChange={(e) => setSourceTitle(e.target.value)}
-                  placeholder="e.g., Founder Q&A: Scaling Product Teams Without Burnout"
-                  className="mt-1 w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900"
-                />
-              </label>
-
-              <label className="block">
-                <span className="text-xs font-medium text-slate-600">
-                  Transcript{' '}
-                  {isFetchingYoutube
-                    ? '(fetching YouTube captions...)'
-                    : isTranscribing
-                      ? '(transcribing speech...)'
-                      : isGenerating
-                        ? '(AI picking best moments...)'
-                        : ''}
-                </span>
-                <textarea
-                  rows={4}
-                  value={sourceTranscript}
-                  onChange={(e) => setSourceTranscript(e.target.value)}
-                  placeholder="Paste a YouTube link or upload a video to extract captions automatically, or paste your transcript notes..."
-                  className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 resize-y"
-                />
-              </label>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="text-xs">
-                  {studioError && <span className="text-red-600 font-medium">{studioError}</span>}
-                  {!studioError && studioNotice && (
-                    <span className="text-blue-700 font-medium">{studioNotice}</span>
+              {/* Pinned footer bar — primary Generate action always reachable */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-slate-200 bg-slate-50/90">
+                <div className="text-xs min-w-0">
+                  {studioError ? (
+                    <span className="text-red-600 font-medium">{studioError}</span>
+                  ) : (
+                    <span className="text-slate-600 tabular-nums">
+                      {targetReelCount} reels
+                      <span aria-hidden="true" className="mx-1.5">·</span>
+                      {targetReelDurationSec}s each
+                      <span aria-hidden="true" className="mx-1.5">·</span>
+                      Starts at {formatTimecode(targetStartSec)}
+                    </span>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      setYoutubeMeta(null);
-                      setSourceThumbnailUrl('');
-                      setSourceTitle('How Small Creative Teams Win With Editorial Cadence');
-                      setSourceTranscript(
-                        'Every creator thinks they need to film every single day to stay visible. In reality, publishing rushed clips hurts retention faster than taking a quiet week. When we record one thoughtful 20-minute session per week, pull six crisp insights, and burn clean captions into each vertical cut, our watch rate jumps from 38% to 72%. The real secret is opening with the sharpest opinion in the first two seconds, cutting every throat-clearing pause, and ending with a single clear takeaway your viewers want to save and share.'
-                      );
-                      setSourceDuration(1200);
-                    }}
-                    className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                    onClick={() => setSourceOpen(false)}
+                    className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    Fill sample
+                    Cancel
                   </button>
                   <button
                     type="button"
                     disabled={isGenerating || isTranscribing || isFetchingYoutube}
                     onClick={handleGenerateReels}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap cursor-pointer transition-colors shadow-xs"
                   >
                     <Wand2 className="w-4 h-4" />
                     {isGenerating ? 'Analyzing best parts...' : `Generate ${targetReelCount} reels`}
                   </button>
                 </div>
               </div>
-            </div>
-          </div>
-          </section>
-        </div>
-      )}
+            </section>
+          </div>,
+          document.body
+        )}
 
       {/* Reel Variations Builder Panel */}
       {variationsOpen && (
@@ -5034,12 +5154,24 @@ export function StudioView({
 
       {/* Main 3-Column Studio Workspace */}
       {!activeReel ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
-          <Scissors className="w-8 h-8 text-slate-400 mx-auto mb-3" />
-          <h2 className="text-lg font-semibold text-slate-900">No reels yet</h2>
-          <p className="text-sm text-slate-600 mt-1 max-w-md mx-auto">
-            Upload a long video or paste a transcript above to automatically generate polished reels.
-          </p>
+        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-4">
+          <Scissors className="w-8 h-8 text-slate-400 mx-auto" />
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900">No reels yet</h2>
+            <p className="text-sm text-slate-600 mt-1 max-w-md mx-auto">
+              Open Import &amp; Downloaded video to add a YouTube link or upload a video, then click &ldquo;Open in studio&rdquo; to create reels.
+            </p>
+          </div>
+          {onOpenDownloadedVideos && (
+            <button
+              type="button"
+              onClick={onOpenDownloadedVideos}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <FolderOpen className="w-4 h-4" />
+              Go to Import &amp; Downloaded video
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-4">
@@ -6087,6 +6219,10 @@ export function StudioView({
               brollClips={activeBrollClips}
               timelineVideoClips={timelineSeq.videoClips}
               timelineAudioClips={timelineSeq.audioClips}
+              mainReelOffsetSec={mainReelOffsetSec}
+              showV1={showV1Track}
+              showV2={showV2Track}
+              showA1={showA1Track}
               canvasBackgroundColor={timelineSeq.backgroundColor}
               customCssAspectRatio={customCssAspectRatio}
               onPlayStateChange={setPreviewPlaying}
@@ -8285,6 +8421,16 @@ export function StudioView({
               brollClips={activeBrollClips}
               videoClips={timelineSeq.videoClips}
               audioClips={timelineSeq.audioClips}
+              mainReelOffsetSec={mainReelOffsetSec}
+              mainReelTitle={activeReel.title}
+              showV1={showV1Track}
+              showV2={showV2Track}
+              showA1={showA1Track}
+              onToggleTrackVisible={handleToggleTrackVisible}
+              onUpdateMainReelOffset={handleUpdateMainReelOffset}
+              onUpdateMainReelDuration={handleUpdateMainReelDuration}
+              onUpdateBrollClip={handleUpdateBrollClip}
+              onDeleteBrollClip={handleDeleteBrollClip}
               selectedCueId={selectedTimelineCueId}
               selectedVideoClipId={selectedVideoClipId}
               selectedAudioClipId={selectedAudioClipId}
@@ -8301,8 +8447,10 @@ export function StudioView({
               onAddMediaFiles={(files, atSec) => void handleAddTimelineMediaFiles(files, atSec)}
               onAddBlankScene={handleAddBlankScene}
               onOpenStockMedia={() => {
-                setRightTab('captions');
-                void handleFindBroll();
+                setBrollOpen(true);
+                if (brollLibrary.length === 0 && !isSearchingStock) {
+                  void handleSearchFreeStock(deriveStockSeedQuery(), 'all');
+                }
               }}
               onUpdateVideoClip={handleUpdateVideoClip}
               onDeleteVideoClip={handleDeleteVideoClip}

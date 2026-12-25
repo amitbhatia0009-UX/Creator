@@ -375,7 +375,7 @@ function DownloadedVideoCard({
             ) : (
               <Scissors className="w-3.5 h-3.5" />
             )}
-            {isOpeningShorts ? 'Opening...' : 'Create shorts'}
+            {isOpeningShorts ? 'Opening...' : 'Open in studio'}
           </button>
 
           <button
@@ -550,7 +550,7 @@ export function DownloadedVideosView({
       await onSaveDownloadedVideo(record, rendered.blob);
       setYoutubeUrl('');
       setStatusMessage(
-        `"${title}" saved to Downloaded videos. Click "Create shorts" to edit, or attach the original file for real audio & footage.`
+        `"${title}" saved to Import & Downloaded video. Click "Open in studio" to create reels, or attach the original file for real audio & footage.`
       );
     } catch (err) {
       setStatusMessage('');
@@ -568,7 +568,7 @@ export function DownloadedVideosView({
     if (!file) return;
 
     setErrorMessage('');
-    setStatusMessage(`Saving "${file.name}" to Downloaded videos...`);
+    setStatusMessage(`Saving "${file.name}" to Import & Downloaded video...`);
     setIsUploadingFile(true);
 
     try {
@@ -598,7 +598,7 @@ export function DownloadedVideosView({
       };
 
       await onSaveDownloadedVideo(record, file);
-      setStatusMessage(`"${title}" saved to Downloaded videos. Click "Create shorts" to start editing.`);
+      setStatusMessage(`"${title}" saved to Import & Downloaded video. Click "Open in studio" to create reels.`);
     } catch (err) {
       setStatusMessage('');
       setErrorMessage(err instanceof Error ? err.message : 'Could not save uploaded video.');
@@ -771,10 +771,10 @@ export function DownloadedVideosView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
-            Downloaded videos
+            Import &amp; Downloaded video
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Paste a YouTube link or upload an offline video from your PC. Use any saved video to create shorts.
+            Paste a YouTube link or upload an offline video from your PC. Click &ldquo;Open in studio&rdquo; on any video to create reels.
           </p>
         </div>
         <button
@@ -872,7 +872,7 @@ export function DownloadedVideosView({
             {isUploadingFile ? 'Saving video...' : 'Upload Video'}
           </button>
           <p className="text-[11px] text-slate-500 leading-snug">
-            Stored directly in your browser so you can reuse it to create shorts anytime.
+            Stored directly in your browser so you can open it in Studio for reel creation anytime.
           </p>
         </div>
       </div>
@@ -951,7 +951,7 @@ export function DownloadedVideosView({
             </h3>
             <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
               {videos.length === 0
-                ? 'Paste a YouTube link and press "Get video", or upload an offline video from your PC. It will appear right here ready for creating shorts.'
+                ? 'Paste a YouTube link and press "Get video", or upload an offline video from your PC. It will appear right here ready to open in Studio.'
                 : 'Try clearing your search or switching filter tabs.'}
             </p>
           </div>

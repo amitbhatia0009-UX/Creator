@@ -90,7 +90,7 @@ const NAV_ITEMS: Array<{
   Icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'studio', label: 'Studio', Icon: Film },
-  { id: 'downloads', label: 'Downloaded videos', Icon: FolderDown },
+  { id: 'downloads', label: 'Import & Downloaded video', Icon: FolderDown },
   { id: 'saved', label: 'Saved videos', Icon: Bookmark },
   { id: 'calendar', label: 'Calendar', Icon: Calendar },
   { id: 'approvals', label: 'Approvals', Icon: CheckSquare },
@@ -101,7 +101,7 @@ const NAV_ITEMS: Array<{
 
 const VIEW_TITLES: Record<AppView, string> = {
   studio: 'Studio',
-  downloads: 'Downloaded videos',
+  downloads: 'Import & Downloaded video',
   saved: 'Saved videos',
   calendar: 'Calendar',
   approvals: 'Approvals',
@@ -691,10 +691,10 @@ function WorkspaceApp() {
 
   const handleUseDownloadedForShorts = async (video: DownloadedVideoRecord) => {
     const blob = await getDownloadedVideoBlob(video.id);
-    if (!blob) {
+    if (!blob && !(video.sourceType === 'youtube' && video.youtubeVideoId && !video.hasOriginalMedia)) {
       throw new Error('Could not read that saved video file from local storage.');
     }
-    const objectUrl = URL.createObjectURL(blob);
+    const objectUrl = blob ? URL.createObjectURL(blob) : '';
     setIncomingDownloadedSource({
       nonce: Date.now(),
       record: video,
@@ -893,9 +893,9 @@ function WorkspaceApp() {
                   : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-100'
               }`}
             >
-              <span className="flex items-center gap-3">
+              <span className="flex items-center gap-2.5 min-w-0">
                 <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-blue-400' : 'text-slate-500'}`} />
-                {!collapsed && label}
+                {!collapsed && <span className="truncate">{label}</span>}
               </span>
               {!collapsed && id === 'approvals' && pendingCount > 0 && (
                 <span
@@ -1047,7 +1047,7 @@ function WorkspaceApp() {
       {/* Desktop Collapsible Sidebar (LNB) */}
       <aside
         className={`hidden lg:block shrink-0 bg-[#0D111A] sticky top-0 h-screen border-r border-slate-900 transition-[width] duration-200 ease-out ${
-          sidebarCollapsed ? 'w-[68px]' : 'w-[248px]'
+          sidebarCollapsed ? 'w-[68px]' : 'w-[264px]'
         }`}
       >
         {renderSidebarContent(sidebarCollapsed)}

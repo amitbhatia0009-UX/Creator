@@ -119,6 +119,10 @@ interface ReelCanvasPreviewProps {
   brollClips?: BrollClip[];
   timelineVideoClips?: TimelineVideoClip[];
   timelineAudioClips?: TimelineAudioClip[];
+  mainReelOffsetSec?: number;
+  showV1?: boolean;
+  showV2?: boolean;
+  showA1?: boolean;
   canvasBackgroundColor?: string;
   customCssAspectRatio?: string | null;
   onPlayStateChange?: (playing: boolean) => void;
@@ -155,6 +159,10 @@ export function ReelCanvasPreview({
   brollClips = [],
   timelineVideoClips = [],
   timelineAudioClips = [],
+  mainReelOffsetSec = 0,
+  showV1 = true,
+  showV2 = true,
+  showA1 = true,
   canvasBackgroundColor,
   customCssAspectRatio = null,
   onPlayStateChange,
@@ -186,10 +194,12 @@ export function ReelCanvasPreview({
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const duration = useMemo(() => {
     const baseDur = Math.max(5, reel.durationSec || 30);
+    const mainEnd = Math.max(0, mainReelOffsetSec) + baseDur;
     const vEnd = timelineVideoClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
     const aEnd = timelineAudioClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
-    return Math.max(baseDur, vEnd, aEnd);
-  }, [reel.durationSec, timelineVideoClips, timelineAudioClips]);
+    const bEnd = brollClips.reduce((m, c) => Math.max(m, c.endSec || 0), 0);
+    return Math.max(mainEnd, vEnd, aEnd, bEnd);
+  }, [reel.durationSec, mainReelOffsetSec, timelineVideoClips, timelineAudioClips, brollClips]);
   const isAudioSource = Boolean(reel.sourceIsAudio && reel.localVideoUrl);
   const hasCustomVisual = Boolean(reel.visualMediaUrl && reel.visualMediaType);
   const timelineVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -614,8 +624,8 @@ export function ReelCanvasPreview({
     for (const clip of timelineAudioClips) {
       const el = timelineAudioRefs.current.get(clip.id);
       if (!el) continue;
-      const inRange = currentTime >= clip.startSec && currentTime < clip.startSec + clip.durationSec;
-      el.muted = Boolean(isMuted || clip.muted);
+      const inRange = showA1 && currentTime >= clip.startSec && currentTime < clip.startSec + clip.durationSec;
+      el.muted = Boolean(!showA1 || isMuted || clip.muted);
       el.volume = Math.max(0, Math.min(1, (clip.volume ?? 0.85) * volume));
       if (!inRange || !isPlaying) {
         if (!el.paused) el.pause();
@@ -633,7 +643,7 @@ export function ReelCanvasPreview({
         void el.play().catch(() => {});
       }
     }
-  }, [timelineAudioClips, currentTime, isPlaying, isMuted, volume]);
+  }, [timelineAudioClips, currentTime, isPlaying, isMuted, volume, showA1]);
 
   const ensureVoiceoverUrl = useCallback(async (): Promise<string> => {
     if (reel.dubbedAudioUrl) return reel.dubbedAudioUrl;
@@ -2325,7 +2335,13 @@ export function ReelCanvasPreview({
         )}
 
         {/* Active Premiere-style V1 Scene / Clip Override Layer */}
-        {activeTimelineClip && (
+        {!showV1 && (
+          <div
+            className="absolute inset-0 z-[7] pointer-events-none"
+            style={{ backgroundColor: canvasBackgroundColor || '#020617' }}
+          />
+        )}
+        {showV1 && activeTimelineClip && (
           <div
             style={{
               opacity: Math.max(0.1, Math.min(1, activeTimelineClip.opacity ?? 1)),
@@ -2359,7 +2375,7 @@ export function ReelCanvasPreview({
         )}
 
         {/* Automated B-roll Cutaway Layer (sits cleanly beneath captions & watermark) */}
-        {(() => {
+        {showV2 && (() => {
           const activeBroll = brollClips.find(
             (c) => c.enabled && currentTime >= c.startSec && currentTime <= c.endSec
           );

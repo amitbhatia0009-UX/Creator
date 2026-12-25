@@ -38,7 +38,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
     title: 'Reel Studio',
     summary: 'Turn long videos, audio files, or YouTube links into polished reels with a multi-track timeline.',
     steps: [
-      'Click "Import long video" to open the popup importer and upload a video/MP3, paste a YouTube link, or add a transcript.',
+      'Open "Import & Downloaded video" from the sidebar to upload a video/MP3 or fetch a YouTube link, then click "Open in studio".',
       'Use the left tool rail (Clips, Edit, Resize, Media) to switch clips, pick a custom background color, resize for any social platform, or upload media.',
       'Click and drag captions directly on the preview screen to position them, and edit video, audio, captions, and SFX on the multi-track timeline below.',
       'Press the keyboard shortcut icon (or ?) for play/pause, trimming, undo/redo, and timeline hotkeys.',
@@ -48,14 +48,14 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
   studio_importer: {
     id: 'studio_importer',
     category: 'Studio tabs',
-    title: 'Import Long Video & Audio (Popup)',
-    summary: 'Bring in source footage, MP3 podcasts, or YouTube links inside the popup importer.',
+    title: 'Import Video & Reel Settings (Popup)',
+    summary: 'Review your selected video from Import & Downloaded video and configure how reels are generated.',
     steps: [
-      'Click "Import long video" to open the video selection popup dialog.',
-      'Choose Upload file (MP4/MOV/WebM/MP3/WAV) or YouTube URL, and optionally attach a background image or video loop for audio-only files.',
-      'Set your starting time and target reel duration, then click "Generate reels".',
+      'Choose a video in "Import & Downloaded video" and click "Open in studio" to open this popup.',
+      'Adjust your reel count, target duration, and start time, and review or edit the source title and transcript.',
+      'Click "Generate reels" in the footer bar to create your reel clips in Studio.',
     ],
-    tip: 'Press Escape or click outside the popup to close it anytime.',
+    tip: 'Drag the header bar to move the popup anywhere on screen, or press Escape to close.',
   },
   studio_timeline: {
     id: 'studio_timeline',
@@ -214,11 +214,11 @@ export const FEATURE_GUIDES: Record<FeatureGuideId, FeatureGuide> = {
   view_downloads: {
     id: 'view_downloads',
     category: 'Workspace',
-    title: 'Downloaded Videos',
-    summary: 'Manage source videos you imported or downloaded and send them straight back into Studio.',
+    title: 'Import & Downloaded video',
+    summary: 'Import YouTube links or upload local videos, then send any video straight into Studio.',
     steps: [
-      'Browse previously saved source clips or YouTube references stored locally.',
-      'Click "Open in Studio" on any video to load it straight into the importer popup.',
+      'Paste a YouTube link or upload an MP4/MOV/WebM file from your PC to save it here.',
+      'Click "Open in studio" on any video to open it inside Studio\'s reel creation popup.',
       'Keep large files cleaned up here anytime to free browser storage.',
     ],
   },

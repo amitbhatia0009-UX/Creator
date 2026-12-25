@@ -123,7 +123,7 @@ input[type="range"].range-dark::-moz-range-thumb {
 }
 
 .view-enter {
-  animation: panelEnter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: panelEnter 220ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 @keyframes kenBurnsSlow {

@@ -53,9 +53,19 @@ export interface TimelineAudioClip {
   mimeType?: string;
 }
 
+export interface ReelHiddenTracks {
+  v1?: boolean;
+  v2?: boolean;
+  a1?: boolean;
+}
+
 export interface ReelTimelineSequence {
   videoClips: TimelineVideoClip[];
   audioClips: TimelineAudioClip[];
+  /** Horizontal timeline offset (seconds) for the main reel clip on V1. */
+  mainReelOffsetSec?: number;
+  /** Per-track visibility flags (C1 uses captions toggle, A2 uses SFX toggle). */
+  hiddenTracks?: ReelHiddenTracks;
   /** Canvas background color for blank areas / Edit drawer swatch. */
   backgroundColor: string;
 }
@@ -68,6 +78,8 @@ const IDB_VERSION = 1;
 export const DEFAULT_SEQUENCE: ReelTimelineSequence = {
   videoClips: [],
   audioClips: [],
+  mainReelOffsetSec: 0,
+  hiddenTracks: {},
   backgroundColor: '#0F172A',
 };
 
@@ -168,6 +180,18 @@ export function readReelTimelineSequence(reelId: string): ReelTimelineSequence {
             url: c.hasBlob && c.url?.startsWith('blob:') ? undefined : c.url,
           }))
         : [],
+      mainReelOffsetSec:
+        typeof parsed.mainReelOffsetSec === 'number' && Number.isFinite(parsed.mainReelOffsetSec)
+          ? Math.max(0, Number(parsed.mainReelOffsetSec.toFixed(2)))
+          : 0,
+      hiddenTracks:
+        parsed.hiddenTracks && typeof parsed.hiddenTracks === 'object'
+          ? {
+              v1: Boolean(parsed.hiddenTracks.v1),
+              v2: Boolean(parsed.hiddenTracks.v2),
+              a1: Boolean(parsed.hiddenTracks.a1),
+            }
+          : {},
       backgroundColor:
         typeof parsed.backgroundColor === 'string' && parsed.backgroundColor.trim()
           ? parsed.backgroundColor
@@ -184,6 +208,17 @@ export function writeReelTimelineSequence(reelId: string, seq: ReelTimelineSeque
     // Strip ephemeral blob: URLs when serializing persisted entries that have IndexedDB blobs
     const sanitized: ReelTimelineSequence = {
       backgroundColor: seq.backgroundColor || '#0F172A',
+      mainReelOffsetSec:
+        typeof seq.mainReelOffsetSec === 'number' && Number.isFinite(seq.mainReelOffsetSec)
+          ? Math.max(0, Number(seq.mainReelOffsetSec.toFixed(2)))
+          : 0,
+      hiddenTracks: seq.hiddenTracks
+        ? {
+            v1: Boolean(seq.hiddenTracks.v1),
+            v2: Boolean(seq.hiddenTracks.v2),
+            a1: Boolean(seq.hiddenTracks.a1),
+          }
+        : {},
       videoClips: seq.videoClips.map((c) => ({
         ...c,
         url: c.hasBlob && c.url?.startsWith('blob:') ? undefined : c.url,
