@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Film,
   Loader2,
+  Pencil,
   RefreshCw,
   Trash2,
   Upload,
@@ -52,6 +53,7 @@ interface SavedVideosViewProps {
   onOpenPlatforms?: () => void;
   onToggleKeep: (id: string, kept: boolean) => Promise<void> | void;
   onDelete: (id: string) => Promise<void> | void;
+  onEditInStudio: (video: SavedVideoRecord) => Promise<void> | void;
   onOpenStudio: () => void;
 }
 
@@ -92,6 +94,7 @@ interface SavedVideoCardProps {
   onCancelDelete: () => void;
   onConfirmDelete: () => void;
   onToggleKeep: () => void;
+  onEditInStudio: () => void;
   onDownload: () => void;
   onOpenUploadShort: () => void;
 }
@@ -129,6 +132,7 @@ function SavedVideoCard({
   onCancelDelete,
   onConfirmDelete,
   onToggleKeep,
+  onEditInStudio,
   onDownload,
   onOpenUploadShort,
 }: SavedVideoCardProps) {
@@ -278,16 +282,16 @@ function SavedVideoCard({
     };
   }, [activeVideo.id, useYouTubeStream]);
 
-  const extLabel = getVideoExtension(video.mimeType).toUpperCase();
-  const focalX = video.focalX ?? 50;
-  const focalY = video.focalY ?? 50;
-  const videoScaleFactor = Math.max(50, Math.min(300, video.videoScale ?? 100)) / 100;
-  const showAudio = video.hasAudio || useYouTubeStream;
+  const extLabel = getVideoExtension(activeVideo.mimeType).toUpperCase();
+  const focalX = activeVideo.focalX ?? 50;
+  const focalY = activeVideo.focalY ?? 50;
+  const videoScaleFactor = Math.max(50, Math.min(300, activeVideo.videoScale ?? 100)) / 100;
+  const showAudio = activeVideo.hasAudio || useYouTubeStream;
 
   return (
     <article
       className={`bg-white rounded-xl border overflow-hidden flex flex-col transition-all duration-150 ${
-        video.kept
+        activeVideo.kept
           ? 'border-blue-300 shadow-[0_8px_24px_-12px_rgba(37,99,235,0.22)]'
           : 'border-slate-200 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
       }`}
@@ -432,9 +436,9 @@ function SavedVideoCard({
         <div className="min-w-0">
           <div className="flex items-start justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900 leading-snug line-clamp-2">
-              {video.title}
+              {activeVideo.title}
             </h2>
-            {video.kept && (
+            {activeVideo.kept && (
               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 shrink-0">
                 <BookmarkCheck className="w-3.5 h-3.5" />
                 Kept
@@ -442,29 +446,29 @@ function SavedVideoCard({
             )}
           </div>
           <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-1.5">
-            {useYouTubeStream ? 'YOUTUBE' : extLabel} · {video.aspectRatio} · {video.width}×{video.height} ·{' '}
-            {formatTimecode(video.durationSec)} · {formatFileSize(video.fileSizeBytes)}
+            {useYouTubeStream ? 'YOUTUBE' : extLabel} · {activeVideo.aspectRatio} · {activeVideo.width}×{activeVideo.height} ·{' '}
+            {formatTimecode(activeVideo.durationSec)} · {formatFileSize(activeVideo.fileSizeBytes)}
           </p>
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 mt-1.5">
-            <span>{formatSavedDate(video.createdAt)}</span>
+            <span>{formatSavedDate(activeVideo.createdAt)}</span>
             <span aria-hidden="true" className="text-slate-300">·</span>
             <span
               className={
                 useYouTubeStream
                   ? 'text-blue-700 font-medium'
-                  : video.hasMovingVideo === false
+                  : activeVideo.hasMovingVideo === false
                     ? 'text-amber-700 font-medium'
                     : 'text-slate-600'
               }
             >
               {useYouTubeStream
                 ? 'Live YouTube video'
-                : video.hasMovingVideo === false
+                : activeVideo.hasMovingVideo === false
                   ? 'Still frame'
                   : 'Video clip'}
             </span>
             <span aria-hidden="true" className="text-slate-300">·</span>
-            <span>{video.captionsEnabled ? 'Captions on' : 'No captions'}</span>
+            <span>{activeVideo.captionsEnabled ? 'Captions on' : 'No captions'}</span>
             <span aria-hidden="true" className="text-slate-300">·</span>
             <span className="inline-flex items-center gap-1">
               {showAudio ? (
@@ -551,7 +555,7 @@ function SavedVideoCard({
                 <button
                   type="button"
                   disabled={isBusy}
-                  aria-label={`Delete ${video.title}`}
+                  aria-label={`Delete ${activeVideo.title}`}
                   title="Delete video"
                   onClick={onStartDelete}
                   className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg border border-transparent hover:border-red-100 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
@@ -559,6 +563,16 @@ function SavedVideoCard({
                   <Trash2 className="w-4 h-4" />
                 </button>
               </div>
+
+              <button
+                type="button"
+                disabled={isBusy || isDownloading}
+                onClick={onEditInStudio}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit in Studio
+              </button>
               {canSwitchToYouTube && (
                 <p className="text-[10px] text-slate-500 leading-snug">
                   YouTube plays original video &amp; music live above. Exported files contain the framed thumbnail, captions, and synth music (upload the video file for original footage &amp; audio).
@@ -700,9 +714,14 @@ async function prepareStagedDownload(
       : new Blob([rawBlob], { type: video.mimeType || 'video/mp4' });
 
   if (typedBlob.size <= 44 * 1024 * 1024) {
+    const isAlreadyPlayableUpload =
+      video.sourceType === 'uploaded' &&
+      video.hasAudio &&
+      video.durationSec >= 5 &&
+      (typedBlob.type || video.mimeType || '').toLowerCase().includes('mp4');
     const params = new URLSearchParams({
-      targetDuration: String(effectiveDuration),
-      addMusicIfSilent: '1',
+      targetDuration: isAlreadyPlayableUpload ? '0' : String(effectiveDuration),
+      addMusicIfSilent: isAlreadyPlayableUpload ? '0' : '1',
       stage: '1',
       filename,
       format: requestedFormat,
@@ -794,7 +813,8 @@ async function resolvePlayableMp4Blob(
       body: finalBlob,
     });
     if (!res.ok) {
-      throw new Error('Could not prepare full MP4 with audio.');
+      const errData = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errData.error || 'Could not prepare full MP4 with audio.');
     }
     const finalized = await res.blob();
     if (finalized.size > 0) {
@@ -815,6 +835,7 @@ export function SavedVideosView({
   onOpenPlatforms,
   onToggleKeep,
   onDelete,
+  onEditInStudio,
   onOpenStudio,
 }: SavedVideosViewProps) {
   const [filter, setFilter] = useState<'all' | 'kept' | 'unkept'>('all');
@@ -1062,6 +1083,7 @@ export function SavedVideosView({
               onCancelDelete={() => setConfirmDeleteId(null)}
               onConfirmDelete={() => void handleConfirmDelete(video)}
               onToggleKeep={() => void handleToggleKeep(video)}
+              onEditInStudio={() => void onEditInStudio(video)}
               onDownload={() => handleOpenDownloadModal(video)}
               onOpenUploadShort={() => handleOpenUploadShort(video)}
             />

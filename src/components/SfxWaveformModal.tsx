@@ -163,15 +163,19 @@ export function SfxWaveformModal({
     }
   }, []);
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
-    if (open) {
+    if (open && !prevOpenRef.current) {
       setSelectedId(initialSfxId ?? prefs.riserId);
       setFilterCategory('all');
       stopPlayback(true);
-    } else {
+    } else if (!open && prevOpenRef.current) {
       stopPlayback(true);
     }
-    return () => stopPlayback(false);
+    prevOpenRef.current = open;
+    return () => {
+      if (open) stopPlayback(false);
+    };
   }, [open, initialSfxId, prefs.riserId, stopPlayback]);
 
   useEffect(() => {

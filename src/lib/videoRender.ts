@@ -94,6 +94,7 @@ export interface ServerRenderOptions {
     'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
   >;
   captions?: CaptionSegment[];
+  onProgress?: (status: string) => void;
 }
 
 export interface ServerRenderResult {
@@ -105,7 +106,8 @@ export interface ServerRenderResult {
   hasAudio: boolean;
 }
 
-const MAX_SOURCE_BYTES = 75 * 1024 * 1024;
+export const MAX_SOURCE_VIDEO_BYTES = 500 * 1024 * 1024;
+const MAX_SOURCE_BYTES = MAX_SOURCE_VIDEO_BYTES;
 const MAX_VOICE_BYTES = 25 * 1024 * 1024;
 const MAX_BG_BYTES = 60 * 1024 * 1024;
 const DIRECT_UPLOAD_LIMIT_BYTES = 12 * 1024 * 1024;
@@ -178,7 +180,8 @@ function buildReelMetaObject(
 async function uploadBlobInChunks(
   uploadId: string,
   field: 'source' | 'voice' | 'background' | 'customSfx',
-  blob: Blob
+  blob: Blob,
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void
 ): Promise<void> {
   let offset = 0;
   while (offset < blob.size) {
@@ -203,6 +206,7 @@ async function uploadBlobInChunks(
       throw new Error(errMsg);
     }
     offset = end;
+    onProgress?.(offset, blob.size);
   }
 }
 
@@ -232,16 +236,26 @@ async function uploadReelSession(
         ? 'image'
         : 'video';
 
-  await uploadBlobInChunks(uploadId, 'source', options.sourceBlob);
+  const totalMb = (options.sourceBlob.size / (1024 * 1024)).toFixed(0);
+  options.onProgress?.(`Uploading source video (0/${totalMb} MB)...`);
+  await uploadBlobInChunks(uploadId, 'source', options.sourceBlob, (uploaded, total) => {
+    const pct = Math.min(100, Math.round((uploaded / Math.max(1, total)) * 100));
+    const doneMb = (uploaded / (1024 * 1024)).toFixed(0);
+    options.onProgress?.(`Uploading source video ${pct}% (${doneMb}/${totalMb} MB)...`);
+  });
   if (options.voiceBlob && options.voiceBlob.size > 0 && options.voiceBlob.size <= MAX_VOICE_BYTES) {
+    options.onProgress?.('Uploading voiceover track...');
     await uploadBlobInChunks(uploadId, 'voice', options.voiceBlob);
   }
   if (hasBg && options.backgroundBlob) {
+    options.onProgress?.('Uploading background media...');
     await uploadBlobInChunks(uploadId, 'background', options.backgroundBlob);
   }
   if (options.customSfxBlob && options.customSfxBlob.size > 0 && options.customSfxBlob.size <= MAX_VOICE_BYTES) {
+    options.onProgress?.('Uploading sound effects...');
     await uploadBlobInChunks(uploadId, 'customSfx', options.customSfxBlob);
   }
+  options.onProgress?.(`Rendering ${fmt.toUpperCase()} on server...`);
 
   return {
     uploadId,
@@ -324,7 +338,7 @@ export async function renderReelViaServer(options: ServerRenderOptions): Promise
     throw new Error('Source video file is empty.');
   }
   if (options.sourceBlob.size > MAX_SOURCE_BYTES) {
-    throw new Error('Source video exceeds the 75 MB server render limit.');
+    throw new Error('Source video exceeds the 500 MB server render limit.');
   }
 
   const fmt = normalizeExportFormat(options.format);
@@ -397,7 +411,7 @@ export async function stageReelViaServer(
     throw new Error('Source video file is empty.');
   }
   if (options.sourceBlob.size > MAX_SOURCE_BYTES) {
-    throw new Error('Source video exceeds the 75 MB server render limit.');
+    throw new Error('Source video exceeds the 500 MB server render limit.');
   }
 
   const fmt = normalizeExportFormat(options.format);

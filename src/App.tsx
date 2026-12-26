@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Bookmark,
@@ -53,6 +53,7 @@ import {
   deleteSavedVideo,
   deleteVisualMediaBlob,
   getDownloadedVideoBlob,
+  getSavedVideoBlob,
   isAudioFileOrMime,
   listDownloadedVideos,
   listSavedVideos,
@@ -163,6 +164,7 @@ function WorkspaceApp() {
   const [youtubeError, setYoutubeError] = useState('');
 
   const contentSaveTimers = useRef<Map<string, number>>(new Map());
+  const handleClearIncomingSource = useCallback(() => setIncomingDownloadedSource(null), []);
   const currentOwnerId = user?.uid || 'preview';
 
   const activeMonthKey = useMemo(() => {
@@ -665,6 +667,73 @@ function WorkspaceApp() {
   const handleSaveFinalVideo = async (record: SavedVideoRecord, blob: Blob) => {
     await saveVideoToLibrary(record, blob);
     setSavedVideos((prev) => [record, ...prev.filter((v) => v.id !== record.id)]);
+  };
+
+  const handleEditSavedVideoInStudio = async (video: SavedVideoRecord) => {
+    const existing = reels.find((r) => r.id === video.reelId);
+    if (existing) {
+      setActiveReelId(existing.id);
+      setActiveView('studio');
+      return;
+    }
+
+    const blob = await getSavedVideoBlob(video.id).catch(() => null);
+    const objectUrl = blob && video.sourceType === 'uploaded' ? URL.createObjectURL(blob) : undefined;
+    const baseStyle = {
+      fontFamily: '"Plus Jakarta Sans", sans-serif',
+      fontSize: video.captionStyle?.fontSize ?? 32,
+      textColor: video.captionStyle?.textColor ?? '#FFFFFF',
+      accentColor: video.captionStyle?.accentColor ?? '#FACC15',
+      preset: video.captionStyle?.preset ?? ('clean_box' as const),
+      alignment: video.captionStyle?.alignment ?? ('center' as const),
+      placement: 'bottom' as const,
+      verticalOffset: video.captionStyle?.verticalOffset ?? 76,
+      brandWatermark: video.captionStyle?.brandWatermark ?? '',
+      aspectRatio: video.aspectRatio,
+      fitMode: video.fitMode ?? 'contain_blur',
+      focalX: video.focalX ?? 50,
+      focalY: video.focalY ?? 45,
+      videoScale: video.videoScale ?? 100,
+      audioPreset: video.audioPreset ?? 'studio_voice',
+      animation: 'pop' as const,
+    };
+    const startSec = video.startSec ?? 0;
+    const durationSec = Math.max(5, Math.round(video.durationSec || 30));
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.slice(0, 10);
+    const rebuiltReel: ReelRecord = {
+      id: video.reelId || `reel_saved_${video.id}`,
+      ownerId: currentOwnerId,
+      projectId: projects[0]?.id || `proj_saved_${video.id}`,
+      title: video.title,
+      hook: video.captions?.[0]?.text || video.title,
+      description: '',
+      startSec,
+      endSec: startSec + durationSec,
+      durationSec,
+      thumbnailUrl: video.thumbnailUrl || '',
+      status: 'draft',
+      scheduledDate: todayDate,
+      scheduledTime: '10:00',
+      platforms: ['instagram', 'youtube'],
+      approvalGranted: false,
+      reviewNote: '',
+      captionStyle: baseStyle,
+      captions: Array.isArray(video.captions) ? video.captions : [],
+      views: 0,
+      likes: 0,
+      comments: 0,
+      shares: 0,
+      watchRate: 0,
+      localVideoUrl: objectUrl,
+      sourceIsAudio: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    setReels((prev) => [rebuiltReel, ...prev]);
+    setActiveReelId(rebuiltReel.id);
+    setActiveView('studio');
   };
 
   const handleToggleKeepSavedVideo = async (id: string, kept: boolean) => {
@@ -1189,7 +1258,7 @@ function WorkspaceApp() {
                   onSaveToDownloads={handleSaveDownloadedVideo}
                   onOpenDownloadedVideos={() => setActiveView('downloads')}
                   incomingDownloadedSource={incomingDownloadedSource}
-                  onClearIncomingSource={() => setIncomingDownloadedSource(null)}
+                  onClearIncomingSource={handleClearIncomingSource}
                 />
               ) : activeView === 'downloads' ? (
                 <DownloadedVideosView
@@ -1212,6 +1281,7 @@ function WorkspaceApp() {
                   onOpenPlatforms={() => setActiveView('platforms')}
                   onToggleKeep={handleToggleKeepSavedVideo}
                   onDelete={handleDeleteSavedVideo}
+                  onEditInStudio={handleEditSavedVideoInStudio}
                   onOpenStudio={() => setActiveView('studio')}
                 />
               ) : activeView === 'calendar' ? (

@@ -39,6 +39,35 @@ interface AnalyticsInsights {
   }>;
 }
 
+const VIEWS_CHART_MARGIN = { top: 8, right: 12, left: -10, bottom: 0 };
+const PLATFORM_CHART_MARGIN = { top: 8, right: 8, left: -10, bottom: 0 };
+const RETENTION_CHART_MARGIN = { top: 8, right: 12, left: -18, bottom: 0 };
+const AXIS_TICK_STYLE = { fontSize: 12, fill: '#64748B' };
+const DARK_TOOLTIP_STYLE = {
+  backgroundColor: '#0F172A',
+  border: 'none',
+  borderRadius: '10px',
+  color: '#F8FAFC',
+  fontSize: '12px',
+  boxShadow: '0 10px 25px -5px rgba(15,23,42,0.25)',
+};
+const RETENTION_TOOLTIP_STYLE = {
+  backgroundColor: '#0F172A',
+  border: 'none',
+  borderRadius: '10px',
+  color: '#F8FAFC',
+  fontSize: '12px',
+};
+const VIEWS_ITEM_STYLE = { color: '#93C5FD' };
+const VIEWS_LABEL_STYLE = { color: '#CBD5E1', marginBottom: '2px' };
+const PLATFORM_ITEM_STYLE = { color: '#E2E8F0' };
+const PLATFORM_CURSOR_STYLE = { fill: '#F1F5F9' };
+const PLATFORM_BAR_RADIUS: [number, number, number, number] = [8, 8, 0, 0];
+const RETENTION_DOMAIN: [number, number] = [0, 100];
+const RETENTION_ITEM_STYLE = { color: '#4ADE80' };
+const RETENTION_DOT_STYLE = { r: 3.5, fill: '#16A34A', strokeWidth: 0 };
+const formatAxisCompact = (v: unknown) => formatCompactNumber(Number(v));
+
 export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
   const [platformFilter, setPlatformFilter] = useState<'all' | SocialPlatform>('all');
   const [sortKey, setSortKey] = useState<SortKey>('views');
@@ -334,12 +363,12 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
 
           {/* Charts Row */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-            <section className="xl:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+            <section className="min-w-0 xl:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
               <h2 className="text-sm font-bold text-slate-900 mb-1">Views trend</h2>
               <p className="text-xs text-slate-500 mb-5">Views earned per published release date</p>
-              <div className="h-[260px] w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={timelineData} margin={{ top: 8, right: 12, left: -10, bottom: 0 }}>
+              <div className="h-[260px] w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                  <AreaChart data={timelineData} margin={VIEWS_CHART_MARGIN}>
                     <defs>
                       <linearGradient id="viewsFill" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="5%" stopColor="#2563EB" stopOpacity={0.22} />
@@ -347,24 +376,17 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                       </linearGradient>
                     </defs>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                    <XAxis dataKey="date" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <XAxis dataKey="date" tick={AXIS_TICK_STYLE} axisLine={false} tickLine={false} />
                     <YAxis
-                      tickFormatter={(v) => formatCompactNumber(Number(v))}
-                      tick={{ fontSize: 12, fill: '#64748B' }}
+                      tickFormatter={formatAxisCompact}
+                      tick={AXIS_TICK_STYLE}
                       axisLine={false}
                       tickLine={false}
                     />
                     <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0F172A',
-                        border: 'none',
-                        borderRadius: '10px',
-                        color: '#F8FAFC',
-                        fontSize: '12px',
-                        boxShadow: '0 10px 25px -5px rgba(15,23,42,0.25)',
-                      }}
-                      itemStyle={{ color: '#93C5FD' }}
-                      labelStyle={{ color: '#CBD5E1', marginBottom: '2px' }}
+                      contentStyle={DARK_TOOLTIP_STYLE}
+                      itemStyle={VIEWS_ITEM_STYLE}
+                      labelStyle={VIEWS_LABEL_STYLE}
                     />
                     <Area
                       type="monotone"
@@ -378,33 +400,26 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
               </div>
             </section>
 
-            <section className="xl:col-span-5 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+            <section className="min-w-0 xl:col-span-5 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
               <h2 className="text-sm font-bold text-slate-900 mb-1">Platform reach</h2>
               <p className="text-xs text-slate-500 mb-5">Estimated view distribution by destination</p>
-              <div className="h-[260px] w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={platformBreakdown} margin={{ top: 8, right: 8, left: -10, bottom: 0 }}>
+              <div className="h-[260px] w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                  <BarChart data={platformBreakdown} margin={PLATFORM_CHART_MARGIN}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                    <XAxis dataKey="platform" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <XAxis dataKey="platform" tick={AXIS_TICK_STYLE} axisLine={false} tickLine={false} />
                     <YAxis
-                      tickFormatter={(v) => formatCompactNumber(Number(v))}
-                      tick={{ fontSize: 12, fill: '#64748B' }}
+                      tickFormatter={formatAxisCompact}
+                      tick={AXIS_TICK_STYLE}
                       axisLine={false}
                       tickLine={false}
                     />
                     <Tooltip
-                      cursor={{ fill: '#F1F5F9' }}
-                      contentStyle={{
-                        backgroundColor: '#0F172A',
-                        border: 'none',
-                        borderRadius: '10px',
-                        color: '#F8FAFC',
-                        fontSize: '12px',
-                        boxShadow: '0 10px 25px -5px rgba(15,23,42,0.25)',
-                      }}
-                      itemStyle={{ color: '#E2E8F0' }}
+                      cursor={PLATFORM_CURSOR_STYLE}
+                      contentStyle={DARK_TOOLTIP_STYLE}
+                      itemStyle={PLATFORM_ITEM_STYLE}
                     />
-                    <Bar dataKey="views" fill="#0F172A" radius={[8, 8, 0, 0]} />
+                    <Bar dataKey="views" fill="#0F172A" radius={PLATFORM_BAR_RADIUS} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
@@ -413,31 +428,25 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
 
           {/* Retention Curve & Top Reels Table */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-            <section className="xl:col-span-4 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+            <section className="min-w-0 xl:col-span-4 bg-white border border-slate-200/90 rounded-2xl p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
               <h2 className="text-sm font-bold text-slate-900 mb-1">Retention curve</h2>
               <p className="text-xs text-slate-500 mb-5">Share of viewers still watching</p>
-              <div className="h-[220px] w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={retentionCurve} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}>
+              <div className="h-[220px] w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                  <LineChart data={retentionCurve} margin={RETENTION_CHART_MARGIN}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                    <XAxis dataKey="sec" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
-                    <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 12, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                    <XAxis dataKey="sec" tick={AXIS_TICK_STYLE} axisLine={false} tickLine={false} />
+                    <YAxis domain={RETENTION_DOMAIN} unit="%" tick={AXIS_TICK_STYLE} axisLine={false} tickLine={false} />
                     <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0F172A',
-                        border: 'none',
-                        borderRadius: '10px',
-                        color: '#F8FAFC',
-                        fontSize: '12px',
-                      }}
-                      itemStyle={{ color: '#4ADE80' }}
+                      contentStyle={RETENTION_TOOLTIP_STYLE}
+                      itemStyle={RETENTION_ITEM_STYLE}
                     />
                     <Line
                       type="monotone"
                       dataKey="retained"
                       stroke="#16A34A"
                       strokeWidth={2.5}
-                      dot={{ r: 3.5, fill: '#16A34A', strokeWidth: 0 }}
+                      dot={RETENTION_DOT_STYLE}
                     />
                   </LineChart>
                 </ResponsiveContainer>

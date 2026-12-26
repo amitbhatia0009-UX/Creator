@@ -657,21 +657,19 @@ export function StudioView({
   const timelineContainerRef = useRef<HTMLDivElement | null>(null);
 
   const toggleTimelineFloating = () => {
-    setTimelineFloating((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem('reel_creator_timeline_floating_v1', String(next));
-      } catch {
-        // ignore storage errors
-      }
-      if (next && !timelineFloatPos && typeof window !== 'undefined') {
-        const panelWidth = Math.min(1240, window.innerWidth - 32);
-        const left = Math.max(16, Math.round((window.innerWidth - panelWidth) / 2));
-        const top = Math.max(80, window.innerHeight - 290);
-        setTimelineFloatPos({ left, top });
-      }
-      return next;
-    });
+    const next = !timelineFloating;
+    setTimelineFloating(next);
+    try {
+      window.localStorage.setItem('reel_creator_timeline_floating_v1', String(next));
+    } catch {
+      // ignore storage errors
+    }
+    if (next && !timelineFloatPos && typeof window !== 'undefined') {
+      const panelWidth = Math.min(1240, window.innerWidth - 32);
+      const left = Math.max(16, Math.round((window.innerWidth - panelWidth) / 2));
+      const top = Math.max(80, window.innerHeight - 290);
+      setTimelineFloatPos({ left, top });
+    }
   };
 
   const handleTimelineFloatPointerDown = (e: React.PointerEvent<HTMLElement>) => {
@@ -1299,14 +1297,17 @@ export function StudioView({
     setSocialCopyError('');
     setReelReview(null);
     setReviewError('');
-    setActiveDurationDraft(activeReel ? String(Math.round(activeReel.durationSec || 30)) : '');
-    setActiveStartDraft(activeReel ? formatTimecode(activeReel.startSec || 0) : '00:00');
     setActiveSfxPrefs(activeReel ? readReelSfxPrefs(activeReel.id) : { ...DEFAULT_SFX_PREFS });
     setActiveMixerPrefs(activeReel ? readReelMixerPrefs(activeReel.id) : { ...DEFAULT_MIXER_PREFS });
     setActiveBrollClips(activeReel ? readReelBroll(activeReel.id) : []);
     setSelectedTimelineCueId(null);
     setBrollError('');
     setBrollNotice('');
+  }, [activeReel?.id]);
+
+  useEffect(() => {
+    setActiveDurationDraft(activeReel ? String(Math.round(activeReel.durationSec || 30)) : '');
+    setActiveStartDraft(activeReel ? formatTimecode(activeReel.startSec || 0) : '00:00');
   }, [activeReel?.id, activeReel?.startSec, activeReel?.durationSec]);
 
   const handleUploadCustomSfx = async (file: File, category: SfxCategory) => {
@@ -1948,9 +1949,15 @@ export function StudioView({
     window.setTimeout(() => setBatchExportStatus(''), 6000);
   };
 
+  const handledIncomingSourceRef = useRef<IncomingDownloadedSource | null>(null);
   // Load a video selected from the "Import & Downloaded video" page straight into Studio's importer
   useEffect(() => {
-    if (!incomingDownloadedSource) return;
+    if (!incomingDownloadedSource) {
+      handledIncomingSourceRef.current = null;
+      return;
+    }
+    if (handledIncomingSourceRef.current === incomingDownloadedSource) return;
+    handledIncomingSourceRef.current = incomingDownloadedSource;
     const { record, blob, objectUrl } = incomingDownloadedSource;
     setStudioError('');
     setSavedToDownloadsNotice('');

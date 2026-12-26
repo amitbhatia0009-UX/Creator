@@ -3476,12 +3476,23 @@ app.post('/api/youtube/import', async (req, res) => {
   }
 });
 
-async function detectMeanVolumeDb(filePath: string): Promise<number | null> {
+async function detectMeanVolumeDb(
+  filePath: string,
+  startSec = 0,
+  durationSec = 15
+): Promise<number | null> {
+  const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+  const safeDur = Math.max(1, Math.min(30, Number.isFinite(durationSec) ? durationSec : 15));
+  const args = ['-hide_banner'];
+  if (safeStart > 0) {
+    args.push('-ss', safeStart.toFixed(3));
+  }
+  args.push('-i', filePath, '-vn', '-t', safeDur.toFixed(2), '-af', 'volumedetect', '-f', 'null', '-');
   return new Promise((resolve) => {
     execFile(
       'ffmpeg',
-      ['-i', filePath, '-af', 'volumedetect', '-f', 'null', '-'],
-      { timeout: 20000, maxBuffer: 4 * 1024 * 1024 },
+      args,
+      { timeout: 12000, maxBuffer: 4 * 1024 * 1024 },
       (_err, _stdout, stderr) => {
         const m = String(stderr || '').match(/mean_volume:\s*(-?\d+(?:\.\d+)?|-inf)\s*dB/i);
         if (!m) return resolve(null);
@@ -3497,8 +3508,8 @@ async function measureDecodedDurationSec(filePath: string): Promise<number> {
   return new Promise((resolve) => {
     execFile(
       'ffmpeg',
-      ['-i', filePath, '-f', 'null', '-'],
-      { timeout: 25000, maxBuffer: 4 * 1024 * 1024 },
+      ['-hide_banner', '-i', filePath, '-c', 'copy', '-f', 'null', '-'],
+      { timeout: 10000, maxBuffer: 4 * 1024 * 1024 },
       (_err, _stdout, stderr) => {
         const matches = [...String(stderr || '').matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)];
         if (matches.length === 0) return resolve(0);
@@ -3577,7 +3588,7 @@ function getFormatEncodingConfig(
   mode: 'fast' | 'quality' = 'quality'
 ): FormatEncodingConfig {
   const h264Preset = mode === 'fast' ? 'ultrafast' : 'veryfast';
-  const h264Crf = mode === 'fast' ? '23' : '22';
+  const h264Crf = mode === 'fast' ? '24' : '22';
   const h264Gop = mode === 'fast' ? ['-g', '50'] : [];
 
   switch (fmt) {
@@ -3587,9 +3598,10 @@ function getFormatEncodingConfig(
         ext: 'webm',
         mime: 'video/webm',
         videoArgs: [
+          '-threads', '0',
           '-c:v', 'libvpx',
           '-deadline', 'realtime',
-          '-cpu-used', '4',
+          '-cpu-used', mode === 'fast' ? '5' : '4',
           '-b:v', mode === 'fast' ? '1800k' : '2000k',
           '-pix_fmt', 'yuv420p',
         ],
@@ -3603,15 +3615,17 @@ function getFormatEncodingConfig(
         mime: 'video/quicktime',
         // Never hardcode -level 3.1 so libx264 auto-selects spec-compliant levels (3.1 for 720p, 4.0+ for 1080p)
         videoArgs: [
+          '-threads', '0',
           '-c:v', 'libx264',
           '-profile:v', 'main',
           '-preset', h264Preset,
           '-crf', h264Crf,
           ...h264Gop,
           '-pix_fmt', 'yuv420p',
+          '-tag:v', 'avc1',
         ],
-        audioArgs: ['-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2'],
-        extraArgs: ['-avoid_negative_ts', 'make_zero', '-movflags', '+faststart'],
+        audioArgs: ['-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2'],
+        extraArgs: ['-movflags', '+faststart'],
       };
     case 'mkv':
       return {
@@ -3619,6 +3633,7 @@ function getFormatEncodingConfig(
         ext: 'mkv',
         mime: 'video/x-matroska',
         videoArgs: [
+          '-threads', '0',
           '-c:v', 'libx264',
           '-profile:v', 'main',
           '-preset', h264Preset,
@@ -3626,7 +3641,7 @@ function getFormatEncodingConfig(
           ...h264Gop,
           '-pix_fmt', 'yuv420p',
         ],
-        audioArgs: ['-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2'],
+        audioArgs: ['-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2'],
         extraArgs: ['-avoid_negative_ts', 'make_zero'],
       };
     case 'avi':
@@ -3634,8 +3649,8 @@ function getFormatEncodingConfig(
         format: 'avi',
         ext: 'avi',
         mime: 'video/x-msvideo',
-        videoArgs: ['-c:v', 'mpeg4', '-q:v', '4', '-pix_fmt', 'yuv420p'],
-        audioArgs: ['-c:a', 'libmp3lame', '-b:a', '160k', '-ar', '48000', '-ac', '2'],
+        videoArgs: ['-threads', '0', '-c:v', 'mpeg4', '-q:v', '4', '-pix_fmt', 'yuv420p'],
+        audioArgs: ['-c:a', 'libmp3lame', '-b:a', '128k', '-ar', '48000', '-ac', '2'],
         extraArgs: ['-avoid_negative_ts', 'make_zero'],
       };
     case 'mp4':
@@ -3645,15 +3660,17 @@ function getFormatEncodingConfig(
         ext: 'mp4',
         mime: 'video/mp4',
         videoArgs: [
+          '-threads', '0',
           '-c:v', 'libx264',
           '-profile:v', 'main',
           '-preset', h264Preset,
           '-crf', h264Crf,
           ...h264Gop,
           '-pix_fmt', 'yuv420p',
+          '-tag:v', 'avc1',
         ],
-        audioArgs: ['-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2'],
-        extraArgs: ['-avoid_negative_ts', 'make_zero', '-movflags', '+faststart'],
+        audioArgs: ['-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2'],
+        extraArgs: ['-movflags', '+faststart'],
       };
   }
 }
@@ -3812,7 +3829,7 @@ app.post(
     }
 
     const outFormat = normalizeExportFormat(req.query.format);
-    const fmtCfg = getFormatEncodingConfig(outFormat, 'quality');
+    const fmtCfg = getFormatEncodingConfig(outFormat, 'fast');
     const outExt = fmtCfg.ext;
     const outMime = fmtCfg.mime;
     const workDir = path.join(os.tmpdir(), `reel-remux-${crypto.randomUUID()}`);
@@ -3830,8 +3847,8 @@ app.post(
       const inInfo = await probeMedia(inputPath);
       const srcDur =
         inInfo.durationSec > 0 ? inInfo.durationSec : await measureDecodedDurationSec(inputPath);
-      // Chrome MediaRecorder WebMs often lack EBML Duration metadata; always loop when shorter or unknown
-      const shouldExtend = requestedDur > 0 && (srcDur === 0 || srcDur + 0.8 < requestedDur);
+      // Only loop when we have a known short source duration so valid videos never loop unexpectedly
+      const shouldExtend = requestedDur > 0 && srcDur > 0 && srcDur + 0.8 < requestedDur;
       const finalDur =
         requestedDur > 0
           ? shouldExtend
@@ -3848,51 +3865,127 @@ app.post(
       }
 
       const needsSyntheticMusic = addMusicIfSilent && !hasAudibleAudio;
-      const musicDur = Math.max(1, Math.min(120, finalDur > 0 ? finalDur : 30));
-      const musicSpec = buildAmbientMusicSpec(musicDur);
+      const targetDur = Math.max(1, Math.min(120, finalDur > 0 ? finalDur : 30));
 
-      const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
-      if (shouldExtend) {
-        args.push('-stream_loop', '-1');
+      // Fast stream-copy path (<0.5s) when input is already H.264 yuv420p with even dimensions
+      let converted = false;
+      const canCopyVideo =
+        (outFormat === 'mp4' || outFormat === 'mov' || outFormat === 'mkv') &&
+        !shouldExtend &&
+        !needsSyntheticMusic &&
+        inInfo.hasVideo &&
+        inInfo.videoCodec === 'h264' &&
+        inInfo.pixFmt === 'yuv420p' &&
+        inInfo.width > 0 &&
+        inInfo.width % 2 === 0 &&
+        inInfo.height > 0 &&
+        inInfo.height % 2 === 0;
+
+      if (canCopyVideo) {
+        const copyArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts', '-i', inputPath];
+        if (requestedDur > 0 && srcDur > requestedDur + 0.8) {
+          copyArgs.push('-t', targetDur.toFixed(2));
+        }
+        copyArgs.push('-map', '0:v:0', '-c:v', 'copy');
+        if (outFormat === 'mp4' || outFormat === 'mov') {
+          copyArgs.push('-tag:v', 'avc1');
+        }
+        if (inInfo.hasAudio) {
+          copyArgs.push('-map', '0:a:0');
+          if (inInfo.audioCodec === 'aac') {
+            copyArgs.push('-c:a', 'copy');
+          } else {
+            copyArgs.push(...fmtCfg.audioArgs);
+          }
+        }
+        if (outFormat === 'mp4' || outFormat === 'mov') {
+          copyArgs.push('-movflags', '+faststart');
+        }
+        copyArgs.push(outputPath);
+
+        try {
+          await runFfmpeg(copyArgs, 30000);
+          const stat = await fs.stat(outputPath);
+          if (stat.size > 0) {
+            const checkOut = await probeMedia(outputPath);
+            if (checkOut.hasVideo && (!inInfo.hasAudio || checkOut.hasAudio)) {
+              converted = true;
+            }
+          }
+        } catch {
+          converted = false;
+        }
       }
-      args.push('-i', inputPath);
 
-      if (needsSyntheticMusic) {
-        args.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+      if (!converted) {
+        const targetFps = inInfo.fps >= 15 && inInfo.fps <= 30 ? Math.round(inInfo.fps) : 30;
+        const musicSpec = buildAmbientMusicSpec(targetDur);
+        const buildTranscodeArgs = (audioMode: 'source' | 'music' | 'none'): string[] => {
+          const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
+          if (shouldExtend) {
+            args.push('-stream_loop', '-1');
+          }
+          args.push('-i', inputPath);
+
+          if (audioMode === 'music') {
+            args.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+          }
+
+          if (shouldExtend || audioMode === 'music' || (requestedDur > 0 && srcDur > requestedDur + 0.8)) {
+            args.push('-t', targetDur.toFixed(2));
+          }
+
+          // Cap FPS and max dimension so headerless WebMs (1000/1 tbr) and 4K uploads never time out on CPU
+          args.push(
+            '-vf',
+            `setpts=PTS-STARTPTS,fps=${targetFps},scale='min(1920,trunc(iw/2)*2)':'min(1920,trunc(ih/2)*2)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p`,
+            '-vsync',
+            'cfr'
+          );
+
+          if (audioMode === 'music') {
+            args.push('-map', '0:v:0', '-map', '1:a:0', '-af', `${musicSpec.audioFilter},asetpts=N/SR/TB`);
+          } else if (audioMode === 'source') {
+            args.push(
+              '-map',
+              '0:v:0',
+              '-map',
+              '0:a:0',
+              '-af',
+              'aresample=async=1000:first_pts=0,asetpts=N/SR/TB'
+            );
+          } else {
+            args.push('-map', '0:v:0');
+          }
+
+          args.push(...fmtCfg.videoArgs);
+          if (audioMode !== 'none') {
+            args.push(...fmtCfg.audioArgs);
+          }
+          args.push(...fmtCfg.extraArgs, outputPath);
+          return args;
+        };
+
+        const primaryAudioMode: 'source' | 'music' | 'none' = needsSyntheticMusic
+          ? 'music'
+          : inInfo.hasAudio
+            ? 'source'
+            : 'none';
+
+        try {
+          await runFfmpeg(buildTranscodeArgs(primaryAudioMode), 150000);
+        } catch (primaryErr) {
+          const msg = getErrorMessage(primaryErr);
+          // Retry without the source audio stream if a malformed WebM/MP4 audio track breaks decoding
+          if (primaryAudioMode === 'source' && !msg.includes('timed out')) {
+            await runFfmpeg(buildTranscodeArgs(addMusicIfSilent ? 'music' : 'none'), 120000);
+          } else {
+            throw primaryErr;
+          }
+        }
       }
-
-      if (shouldExtend || needsSyntheticMusic || requestedDur > 0) {
-        args.push('-t', musicDur.toFixed(2));
-      }
-
-      // Regenerate monotonic timestamps so looped/headerless WebM streams never jump backwards in DTS
-      args.push('-vf', 'setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2', '-vsync', 'cfr');
-
-      if (needsSyntheticMusic) {
-        args.push('-map', '0:v:0', '-map', '1:a:0', '-af', `${musicSpec.audioFilter},asetpts=N/SR/TB`);
-      } else if (inInfo.hasAudio) {
-        args.push(
-          '-map',
-          '0:v:0',
-          '-map',
-          '0:a:0',
-          '-af',
-          'aresample=async=1000:first_pts=0,asetpts=N/SR/TB'
-        );
-      } else {
-        args.push('-map', '0:v:0');
-      }
-
-      args.push(...fmtCfg.videoArgs);
-      if (needsSyntheticMusic || inInfo.hasAudio) {
-        args.push(...fmtCfg.audioArgs);
-      }
-      args.push(...fmtCfg.extraArgs, outputPath);
-
-      await runFfmpeg(args, 90000);
 
       const outInfo = await probeMedia(outputPath);
-      const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
       const outStat = await fs.stat(outputPath);
       if (outStat.size === 0) {
         res.status(500).json({ error: `${outExt.toUpperCase()} conversion produced an empty file.` });
@@ -3912,7 +4005,6 @@ app.post(
           expiresAt: staged.expiresAt,
           durationSec: outInfo.durationSec > 0 ? outInfo.durationSec : finalDur,
           hasAudio: outInfo.hasAudio,
-          audioMeanDb: outMeanDb,
         });
         return;
       }
@@ -3924,13 +4016,14 @@ app.post(
         res.setHeader('X-Render-Duration', outInfo.durationSec.toFixed(2));
       }
       res.setHeader('X-Render-Has-Audio', outInfo.hasAudio ? 'true' : 'false');
-      if (outMeanDb !== null) {
-        res.setHeader('X-Render-Audio-Mean-Db', outMeanDb.toFixed(1));
-      }
       res.status(200).send(outBuffer);
     } catch (error) {
-      console.error('MP4 remux error:', getErrorMessage(error));
-      res.status(500).json({ error: 'Could not convert video to MP4.' });
+      const detail = getErrorMessage(error);
+      console.error('MP4 remux error:', detail);
+      const userMsg = detail.toLowerCase().includes('timed out')
+        ? `Converting this video to ${outExt.toUpperCase()} timed out. Try a shorter duration or lower resolution.`
+        : `Could not convert video to ${outExt.toUpperCase()}.`;
+      res.status(500).json({ error: userMsg });
     } finally {
       await fs.rm(workDir, { recursive: true, force: true }).catch(() => {
         // Ignore cleanup errors
@@ -4198,10 +4291,34 @@ function buildAssContent(
   return `${lines.join('\n')}\n`;
 }
 
+function parseFrameRate(raw: unknown): number {
+  const s = String(raw || '').trim();
+  const parts = s.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      const fps = num / den;
+      // Ignore bogus WebM 1000/1 timebase rates
+      if (fps >= 1 && fps <= 120) return fps;
+    }
+  } else {
+    const fps = Number(s);
+    if (Number.isFinite(fps) && fps >= 1 && fps <= 120) return fps;
+  }
+  return 0;
+}
+
 async function probeMedia(filePath: string): Promise<{
   durationSec: number;
   hasVideo: boolean;
   hasAudio: boolean;
+  videoCodec: string;
+  audioCodec: string;
+  pixFmt: string;
+  width: number;
+  height: number;
+  fps: number;
 }> {
   return new Promise((resolve) => {
     execFile(
@@ -4210,28 +4327,71 @@ async function probeMedia(filePath: string): Promise<{
       { timeout: 15000, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
         if (err || !stdout) {
-          resolve({ durationSec: 0, hasVideo: true, hasAudio: false });
+          resolve({
+            durationSec: 0,
+            hasVideo: true,
+            hasAudio: false,
+            videoCodec: '',
+            audioCodec: '',
+            pixFmt: '',
+            width: 0,
+            height: 0,
+            fps: 0,
+          });
           return;
         }
         try {
           const parsed = JSON.parse(stdout) as {
             format?: { duration?: string };
-            streams?: Array<{ codec_type?: string; duration?: string }>;
+            streams?: Array<{
+              codec_type?: string;
+              codec_name?: string;
+              pix_fmt?: string;
+              width?: number;
+              height?: number;
+              avg_frame_rate?: string;
+              r_frame_rate?: string;
+              duration?: string;
+            }>;
           };
           const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
-          const hasVideo = streams.some((s) => s.codec_type === 'video');
-          const hasAudio = streams.some((s) => s.codec_type === 'audio');
+          const videoStream = streams.find((s) => s.codec_type === 'video');
+          const audioStream = streams.find((s) => s.codec_type === 'audio');
+          const hasVideo = Boolean(videoStream);
+          const hasAudio = Boolean(audioStream);
           const fmtDur = Number(parsed.format?.duration);
-          const vidDur = Number(streams.find((s) => s.codec_type === 'video')?.duration);
+          const vidDur = Number(videoStream?.duration);
           const durationSec =
             Number.isFinite(fmtDur) && fmtDur > 0
               ? fmtDur
               : Number.isFinite(vidDur) && vidDur > 0
                 ? vidDur
                 : 0;
-          resolve({ durationSec, hasVideo, hasAudio });
+          const avgFps = parseFrameRate(videoStream?.avg_frame_rate);
+          const rFps = parseFrameRate(videoStream?.r_frame_rate);
+          resolve({
+            durationSec,
+            hasVideo,
+            hasAudio,
+            videoCodec: String(videoStream?.codec_name || '').toLowerCase(),
+            audioCodec: String(audioStream?.codec_name || '').toLowerCase(),
+            pixFmt: String(videoStream?.pix_fmt || '').toLowerCase(),
+            width: Number.isFinite(Number(videoStream?.width)) ? Number(videoStream?.width) : 0,
+            height: Number.isFinite(Number(videoStream?.height)) ? Number(videoStream?.height) : 0,
+            fps: avgFps > 0 ? avgFps : rFps,
+          });
         } catch {
-          resolve({ durationSec: 0, hasVideo: true, hasAudio: false });
+          resolve({
+            durationSec: 0,
+            hasVideo: true,
+            hasAudio: false,
+            videoCodec: '',
+            audioCodec: '',
+            pixFmt: '',
+            width: 0,
+            height: 0,
+            fps: 0,
+          });
         }
       }
     );
@@ -4254,7 +4414,7 @@ interface RenderUploadSession {
 
 const RENDER_UPLOAD_SESSIONS = new Map<string, RenderUploadSession>();
 const RENDER_UPLOAD_TTL_MS = 15 * 60 * 1000;
-const MAX_UPLOAD_SOURCE_BYTES = 75 * 1024 * 1024;
+const MAX_UPLOAD_SOURCE_BYTES = 500 * 1024 * 1024;
 const MAX_UPLOAD_VOICE_BYTES = 26 * 1024 * 1024;
 const MAX_UPLOAD_BG_BYTES = 65 * 1024 * 1024;
 const MAX_UPLOAD_CUSTOM_SFX_BYTES = 26 * 1024 * 1024;
@@ -4284,7 +4444,7 @@ async function executeReelRender(params: {
   res: express.Response;
 }): Promise<void> {
   const { meta, sourcePath, voicePath, bgPath, customSfxPath, workDir, outFormat, shouldStage, filenameParam, res } = params;
-  const fmtCfg = getFormatEncodingConfig(outFormat, 'quality');
+  const fmtCfg = getFormatEncodingConfig(outFormat, 'fast');
   const outExt = fmtCfg.ext;
   const outMime = fmtCfg.mime;
   const assPath = path.join(workDir, 'captions.ass');
@@ -4357,9 +4517,12 @@ async function executeReelRender(params: {
   if (useSolidColorCanvas) {
     filterParts.push(`[0:v]scale=${outW}:${outH},format=yuv420p[vbase]`);
   } else if (fitMode === 'contain_blur') {
+    const blurScale = Math.min(1, 240 / Math.max(outW, outH));
+    const blurW = Math.max(64, Math.round((outW * blurScale) / 2) * 2);
+    const blurH = Math.max(64, Math.round((outH * blurScale) / 2) * 2);
     filterParts.push(
       `[0:v]split=2[bg][fg]`,
-      `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=20:2,eq=brightness=-0.16[bgout]`,
+      `[bg]scale=${blurW}:${blurH}:force_original_aspect_ratio=increase,crop=${blurW}:${blurH},boxblur=5:2,eq=brightness=-0.16,scale=${outW}:${outH}:flags=bilinear[bgout]`,
       `[fg]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=decrease[fgout]`,
       `[bgout][fgout]overlay=(W-w)*${focalX.toFixed(4)}:(H-h)*${focalY.toFixed(4)}[vbase]`
     );
@@ -4384,14 +4547,15 @@ async function executeReelRender(params: {
     const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
     await fs.writeFile(assPath, assContent, 'utf8');
     const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
-    filterParts.push(`[vbase]setsar=1,ass=${escapedAssPath},format=yuv420p[vout]`);
+    filterParts.push(`[vbase]setpts=PTS-STARTPTS,fps=30,setsar=1,ass=${escapedAssPath},format=yuv420p[vout]`);
   } else {
-    filterParts.push(`[vbase]setsar=1,format=yuv420p[vout]`);
+    filterParts.push(`[vbase]setpts=PTS-STARTPTS,fps=30,setsar=1,format=yuv420p[vout]`);
   }
 
   let sourceHasAudibleAudio = sourceInfo.hasAudio;
   if (sourceInfo.hasAudio) {
-    const srcMeanDb = await detectMeanVolumeDb(sourcePath);
+    // Check volume right where the clip actually starts, not always at 0s (quiet intros must not drop real audio)
+    const srcMeanDb = await detectMeanVolumeDb(sourcePath, safeStartSec, Math.min(20, safeDurationSec));
     if (srcMeanDb !== null && srcMeanDb < -48) {
       sourceHasAudibleAudio = false;
     }
@@ -4401,122 +4565,138 @@ async function executeReelRender(params: {
     AUDIO_FILTER_PRESETS[meta.audioPreset || 'off'] !== undefined
       ? AUDIO_FILTER_PRESETS[meta.audioPreset || 'off']
       : '';
-  const needsAmbientMusic = !sourceHasAudibleAudio;
   const musicSpec = buildAmbientMusicSpec(safeDurationSec);
 
-  const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
-  let nextInputIdx = 0;
-  let audioSourceInputIdx = 0;
+  const runRenderWithAudioMode = async (useSourceAudio: boolean): Promise<void> => {
+    const renderFilters = [...filterParts];
+    const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
+    let nextInputIdx = 0;
+    let audioSourceInputIdx = 0;
 
-  if (useCustomBg || useSolidColorCanvas) {
-    if (useSolidColorCanvas) {
-      ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=30`);
-    } else if (meta.backgroundMediaType === 'image' && bgPath) {
-      ffmpegArgs.push('-loop', '1', '-framerate', '30', '-i', bgPath);
-    } else if (bgPath) {
-      ffmpegArgs.push('-stream_loop', '-1', '-i', bgPath);
-    }
-    nextInputIdx = 1;
+    if (useCustomBg || useSolidColorCanvas) {
+      if (useSolidColorCanvas) {
+        ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=30`);
+      } else if (meta.backgroundMediaType === 'image' && bgPath) {
+        ffmpegArgs.push('-loop', '1', '-framerate', '30', '-i', bgPath);
+      } else if (bgPath) {
+        ffmpegArgs.push('-stream_loop', '-1', '-i', bgPath);
+      }
+      nextInputIdx = 1;
 
-    if (shouldLoopSource) {
-      ffmpegArgs.push('-stream_loop', '-1');
+      if (shouldLoopSource) {
+        ffmpegArgs.push('-stream_loop', '-1');
+      }
+      if (safeStartSec > 0) {
+        ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
+      }
+      ffmpegArgs.push('-i', sourcePath);
+      audioSourceInputIdx = 1;
+      nextInputIdx = 2;
+    } else {
+      if (shouldLoopSource) {
+        ffmpegArgs.push('-stream_loop', '-1');
+      }
+      if (safeStartSec > 0) {
+        ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
+      }
+      ffmpegArgs.push('-i', sourcePath);
+      audioSourceInputIdx = 0;
+      nextInputIdx = 1;
     }
-    if (safeStartSec > 0) {
-      ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
-    }
-    ffmpegArgs.push('-i', sourcePath);
-    audioSourceInputIdx = 1;
-    nextInputIdx = 2;
-  } else {
-    if (shouldLoopSource) {
-      ffmpegArgs.push('-stream_loop', '-1');
-    }
-    if (safeStartSec > 0) {
-      ffmpegArgs.push('-ss', safeStartSec.toFixed(3));
-    }
-    ffmpegArgs.push('-i', sourcePath);
-    audioSourceInputIdx = 0;
-    nextInputIdx = 1;
-  }
 
-  let voiceInputIdx = -1;
-  if (hasVoice && voicePath) {
-    voiceInputIdx = nextInputIdx++;
-    ffmpegArgs.push('-i', voicePath);
-  }
-  let sfxInputIdx = -1;
-  if (hasSfx) {
-    sfxInputIdx = nextInputIdx++;
-    ffmpegArgs.push('-i', sfxPath);
-  }
-  let customSfxInputIdx = -1;
-  if (customSfxPath) {
-    customSfxInputIdx = nextInputIdx++;
-    ffmpegArgs.push('-i', customSfxPath);
-  }
-  let musicInputIdx = -1;
-  if (needsAmbientMusic) {
-    musicInputIdx = nextInputIdx++;
-    ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
-  }
+    let voiceInputIdx = -1;
+    if (hasVoice && voicePath) {
+      voiceInputIdx = nextInputIdx++;
+      ffmpegArgs.push('-i', voicePath);
+    }
+    let sfxInputIdx = -1;
+    if (hasSfx) {
+      sfxInputIdx = nextInputIdx++;
+      ffmpegArgs.push('-i', sfxPath);
+    }
+    let customSfxInputIdx = -1;
+    if (customSfxPath) {
+      customSfxInputIdx = nextInputIdx++;
+      ffmpegArgs.push('-i', customSfxPath);
+    }
+    let musicInputIdx = -1;
+    if (!useSourceAudio) {
+      musicInputIdx = nextInputIdx++;
+      ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+    }
 
-  const mixNum = (val: unknown, fallback: number) =>
-    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1.5, val)) : fallback;
+    const mixNum = (val: unknown, fallback: number) =>
+      typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1.5, val)) : fallback;
 
-  const mixInputs: string[] = [];
-  if (sourceHasAudibleAudio) {
-    const defaultSrcVol = hasVoice && !meta.overlayNoDuck ? 0.28 : 1.0;
-    const bgVol = mixNum(meta.sourceVolume, defaultSrcVol).toFixed(2);
-    filterParts.push(
-      `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=${bgVol}[srca]`
+    const mixInputs: string[] = [];
+    if (useSourceAudio) {
+      const defaultSrcVol = hasVoice && !meta.overlayNoDuck ? 0.28 : 1.0;
+      const bgVol = mixNum(meta.sourceVolume, defaultSrcVol).toFixed(2);
+      renderFilters.push(
+        `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=${bgVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[srca]`
+      );
+      mixInputs.push('[srca]');
+    } else if (musicInputIdx >= 0) {
+      const defaultMusicVol = hasVoice && !meta.overlayNoDuck ? 0.32 : 1.0;
+      const musicVol = mixNum(meta.musicVolume, defaultMusicVol).toFixed(2);
+      renderFilters.push(
+        `[${musicInputIdx}:a]${musicSpec.audioFilter},volume=${musicVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[bgmusic]`
+      );
+      mixInputs.push('[bgmusic]');
+    }
+    if (voiceInputIdx >= 0) {
+      const voVol = mixNum(meta.voiceVolume, 1.0).toFixed(2);
+      renderFilters.push(`[${voiceInputIdx}:a]volume=${voVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[voa]`);
+      mixInputs.push('[voa]');
+    }
+    if (sfxInputIdx >= 0) {
+      renderFilters.push(`[${sfxInputIdx}:a]volume=1.0,apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[sfxa]`);
+      mixInputs.push('[sfxa]');
+    }
+    if (customSfxInputIdx >= 0) {
+      renderFilters.push(`[${customSfxInputIdx}:a]volume=1.0,apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[csfxa]`);
+      mixInputs.push('[csfxa]');
+    }
+
+    if (mixInputs.length === 1) {
+      renderFilters.push(`${mixInputs[0]}asetpts=N/SR/TB[aout]`);
+    } else {
+      renderFilters.push(
+        `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=2:normalize=0,asetpts=N/SR/TB[aout]`
+      );
+    }
+
+    ffmpegArgs.push(
+      '-t',
+      safeDurationSec.toFixed(3),
+      '-filter_complex',
+      renderFilters.join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      '[aout]',
+      '-vsync',
+      'cfr',
+      ...fmtCfg.videoArgs,
+      ...fmtCfg.audioArgs,
+      ...fmtCfg.extraArgs,
+      outputPath
     );
-    mixInputs.push('[srca]');
-  } else if (musicInputIdx >= 0) {
-    const defaultMusicVol = hasVoice && !meta.overlayNoDuck ? 0.32 : 1.0;
-    const musicVol = mixNum(meta.musicVolume, defaultMusicVol).toFixed(2);
-    filterParts.push(`[${musicInputIdx}:a]${musicSpec.audioFilter},volume=${musicVol}[bgmusic]`);
-    mixInputs.push('[bgmusic]');
-  }
-  if (voiceInputIdx >= 0) {
-    const voVol = mixNum(meta.voiceVolume, 1.0).toFixed(2);
-    filterParts.push(`[${voiceInputIdx}:a]volume=${voVol},apad[voa]`);
-    mixInputs.push('[voa]');
-  }
-  if (sfxInputIdx >= 0) {
-    filterParts.push(`[${sfxInputIdx}:a]volume=1.0,apad[sfxa]`);
-    mixInputs.push('[sfxa]');
-  }
-  if (customSfxInputIdx >= 0) {
-    filterParts.push(`[${customSfxInputIdx}:a]volume=1.0,apad[csfxa]`);
-    mixInputs.push('[csfxa]');
-  }
 
-  if (mixInputs.length === 1) {
-    filterParts.push(`${mixInputs[0]}anull[aout]`);
-  } else {
-    filterParts.push(
-      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=2:normalize=0[aout]`
-    );
+    await runFfmpeg(ffmpegArgs, 150000);
+  };
+
+  try {
+    await runRenderWithAudioMode(sourceHasAudibleAudio);
+  } catch (renderErr) {
+    const msg = getErrorMessage(renderErr);
+    if (sourceHasAudibleAudio && !msg.includes('timed out')) {
+      console.warn('Primary render failed with source audio; retrying with ambient music:', msg);
+      await runRenderWithAudioMode(false);
+    } else {
+      throw renderErr;
+    }
   }
-
-  ffmpegArgs.push(
-    '-t',
-    safeDurationSec.toFixed(3),
-    '-filter_complex',
-    filterParts.join(';'),
-    '-map',
-    '[vout]',
-    '-map',
-    '[aout]',
-    '-vsync',
-    'cfr',
-    ...fmtCfg.videoArgs,
-    ...fmtCfg.audioArgs,
-    ...fmtCfg.extraArgs,
-    outputPath
-  );
-
-  await runFfmpeg(ffmpegArgs, 120000);
 
   const outInfo = await probeMedia(outputPath);
   const outStat = await fs.stat(outputPath);
@@ -4527,7 +4707,6 @@ async function executeReelRender(params: {
 
   const finalDur = outInfo.durationSec > 0 ? outInfo.durationSec : safeDurationSec;
   if (shouldStage) {
-    const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
     const rawFn = filenameParam || `reel-creator.${outExt}`;
     const safeFn = rawFn.replace(/\.(mp4|webm|mov|mkv|avi)$/i, '') + `.${outExt}`;
     const staged = await stageExistingFileForDownload(outputPath, safeFn, outMime);
@@ -4540,7 +4719,6 @@ async function executeReelRender(params: {
       expiresAt: staged.expiresAt,
       durationSec: finalDur,
       hasAudio: outInfo.hasAudio,
-      audioMeanDb: outMeanDb,
     });
     return;
   }
@@ -4619,7 +4797,8 @@ app.post(
             : MAX_UPLOAD_BG_BYTES;
     const nextSize = session.bytes[fieldRaw] + chunk.length;
     if (nextSize > limit) {
-      res.status(413).json({ error: `Uploaded ${fieldRaw} file exceeds the server limit.` });
+      const limitMb = Math.round(limit / (1024 * 1024));
+      res.status(413).json({ error: `Uploaded ${fieldRaw} file exceeds the ${limitMb} MB server limit.` });
       return;
     }
 
@@ -5084,7 +5263,7 @@ app.post(
         outputPath
       );
 
-      await runFfmpeg(ffmpegArgs, 90000);
+      await runFfmpeg(ffmpegArgs, 120000);
 
       const outInfo = await probeMedia(outputPath);
       const outStat = await fs.stat(outputPath);
@@ -5095,7 +5274,6 @@ app.post(
 
       const finalDur = outInfo.durationSec > 0 ? outInfo.durationSec : safeDurationSec;
       if (shouldStage) {
-        const outMeanDb = outInfo.hasAudio ? await detectMeanVolumeDb(outputPath) : null;
         const rawFn = typeof req.query.filename === 'string' && req.query.filename ? req.query.filename : `reel-creator.${outExt}`;
         const safeFn = rawFn.replace(/\.(mp4|webm|mov|mkv|avi)$/i, '') + `.${outExt}`;
         const staged = await stageExistingFileForDownload(outputPath, safeFn, outMime);
@@ -5108,7 +5286,6 @@ app.post(
           expiresAt: staged.expiresAt,
           durationSec: finalDur,
           hasAudio: outInfo.hasAudio,
-          audioMeanDb: outMeanDb,
         });
         return;
       }
@@ -5186,6 +5363,7 @@ app.post(
 function setDownloadResponseHeaders(res: express.Response, entry: StagedDownloadEntry): void {
   const encodedName = encodeURIComponent(entry.filename).replace(/'/g, '%27');
   res.setHeader('Content-Type', entry.contentType);
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Length', String(entry.size));
   res.setHeader(
     'Content-Disposition',
@@ -5233,6 +5411,41 @@ app.get('/api/downloads/:token', async (req, res) => {
   }
 
   setDownloadResponseHeaders(res, entry);
+
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (match) {
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(entry.size - 1, Number(match[2])) : entry.size - 1;
+      if (
+        Number.isFinite(start) &&
+        Number.isFinite(end) &&
+        start >= 0 &&
+        end >= start &&
+        start < entry.size
+      ) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${entry.size}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        const stream = createReadStream(entry.filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Could not stream download file.' });
+          } else {
+            res.end();
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+      res.status(416);
+      res.setHeader('Content-Range', `bytes */${entry.size}`);
+      res.end();
+      return;
+    }
+  }
+
   const stream = createReadStream(entry.filePath);
   stream.on('error', () => {
     if (!res.headersSent) {

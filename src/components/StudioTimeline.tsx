@@ -120,6 +120,10 @@ const PIN_COLOR: Record<SfxCue['category'], string> = {
 };
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+const EMPTY_BROLL_CLIPS: BrollClip[] = [];
+const EMPTY_VIDEO_CLIPS: TimelineVideoClip[] = [];
+const EMPTY_AUDIO_CLIPS: TimelineAudioClip[] = [];
+const EMPTY_SFX_OPTIONS: TimelineSfxOption[] = [];
 
 export function StudioTimeline({
   startSec,
@@ -132,9 +136,9 @@ export function StudioTimeline({
   captions,
   sfxCues,
   sfxEnabled,
-  brollClips = [],
-  videoClips = [],
-  audioClips = [],
+  brollClips = EMPTY_BROLL_CLIPS,
+  videoClips = EMPTY_VIDEO_CLIPS,
+  audioClips = EMPTY_AUDIO_CLIPS,
   mainReelOffsetSec = 0,
   mainReelTitle = 'Main reel',
   showV1 = true,
@@ -145,7 +149,7 @@ export function StudioTimeline({
   selectedVideoClipId = null,
   selectedAudioClipId = null,
   selectedCaptionIdx = null,
-  sfxOptions = [],
+  sfxOptions = EMPTY_SFX_OPTIONS,
   onSeek,
   onSelectCue,
   onSelectVideoClip,

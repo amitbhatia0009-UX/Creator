@@ -24,6 +24,9 @@ export function getOrCreateAudioChain(mediaEl: HTMLMediaElement): LiveAudioChain
 
   try {
     const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
     const source = ctx.createMediaElementSource(mediaEl);
 
     const highpass = ctx.createBiquadFilter();
@@ -83,6 +86,10 @@ export function getOrCreateAudioChain(mediaEl: HTMLMediaElement): LiveAudioChain
       applyPreset,
       resume: async () => {
         try {
+          if (ctx.state === 'closed') {
+            elementChains.delete(mediaEl);
+            return false;
+          }
           if (ctx.state === 'suspended') {
             await ctx.resume();
           }
@@ -94,7 +101,9 @@ export function getOrCreateAudioChain(mediaEl: HTMLMediaElement): LiveAudioChain
       },
       isRunning: () => ctx.state === 'running',
       dispose: () => {
-        void ctx.close();
+        if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => {});
+        }
         elementChains.delete(mediaEl);
       },
     };
@@ -105,6 +114,47 @@ export function getOrCreateAudioChain(mediaEl: HTMLMediaElement): LiveAudioChain
     console.warn('Web Audio mastering chain unavailable:', error);
     return null;
   }
+}
+
+/**
+ * Only attaches a Web Audio mastering chain to the media element if an AudioContext
+ * can actually run inside the current user gesture. This prevents silencing native
+ * <video> playback when browser autoplay policies keep AudioContext suspended.
+ */
+export async function ensureRunningAudioChain(
+  mediaEl: HTMLMediaElement
+): Promise<LiveAudioChain | null> {
+  const existing = elementChains.get(mediaEl);
+  if (existing) {
+    await existing.resume();
+    return existing;
+  }
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+
+  const probeCtx = new AudioCtx();
+  try {
+    if (probeCtx.state === 'suspended') {
+      await probeCtx.resume();
+    }
+    const canRun = probeCtx.state === 'running';
+    await probeCtx.close().catch(() => {});
+    if (!canRun) {
+      return null;
+    }
+  } catch {
+    await probeCtx.close().catch(() => {});
+    return null;
+  }
+
+  const chain = getOrCreateAudioChain(mediaEl);
+  if (chain) {
+    await chain.resume();
+  }
+  return chain;
 }
 
 function encodeWav(buffer: AudioBuffer): Blob {
