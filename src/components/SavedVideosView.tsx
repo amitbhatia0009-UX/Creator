@@ -33,15 +33,22 @@ import {
 import {
   getExportFormatMeta,
   renderCardViaServer,
+  stageCardRenderViaServer,
   type ExportVideoFormat,
 } from '../lib/videoRender';
+import {
+  readReelMusicPrefs,
+  resolveMusicBlobForExport,
+} from '../lib/backgroundMusic';
+import { getCustomMusicBlob } from '../lib/customMusicStore';
+import { readReelMixerPrefs } from '../lib/customSfxStore';
 import { registerStagedDownload, stageAndDownloadBlob, type ReadyDownloadItem } from '../lib/download';
 import {
   DownloadFormatModal,
   resolveExportDimensions,
   type ExportQuality,
 } from './DownloadFormatModal';
-import type { ReelRecord } from '../types';
+import type { CaptionStyle, ReelRecord } from '../types';
 
 interface SavedVideosViewProps {
   videos: SavedVideoRecord[];
@@ -157,7 +164,9 @@ function SavedVideoCard({
     youtubeId && (activeVideo.sourceType === 'youtube' || activeVideo.hasMovingVideo === false)
   );
   const [previewMode, setPreviewMode] = useState<'youtube' | 'mp4'>(
-    canSwitchToYouTube ? 'youtube' : 'mp4'
+    canSwitchToYouTube && (activeVideo.hasMovingVideo === false || !activeVideo.hasAudio)
+      ? 'youtube'
+      : 'mp4'
   );
   const useYouTubeStream = canSwitchToYouTube && previewMode === 'youtube';
 
@@ -172,8 +181,16 @@ function SavedVideoCard({
           5,
           Math.min(30, Math.round(activeVideo.durationSec || matchingReel?.durationSec || 30))
         );
+        const resolved = await resolveSavedRenderOptions(activeVideo, matchingReel);
         const rendered = await renderCardViaServer({
           thumbnailUrl: activeVideo.thumbnailUrl || matchingReel?.thumbnailUrl || '',
+          voiceVolume: resolved.voiceVolume,
+          musicVolume: resolved.musicVolume,
+          musicTrackId: resolved.musicTrackId,
+          duckingEnabled: resolved.duckingEnabled,
+          duckLevel: resolved.duckLevel,
+          customMusicBlob: resolved.customMusicBlob,
+          sfxVolume: resolved.sfxVolume,
           width: activeVideo.width || 720,
           height: activeVideo.height || 1280,
           durationSec: targetDur,
@@ -183,7 +200,7 @@ function SavedVideoCard({
           fitMode: activeVideo.fitMode || 'contain_blur',
           burnCaptions: Boolean(activeVideo.captionsEnabled),
           format: 'mp4',
-          captionStyle: activeVideo.captionStyle || matchingReel?.captionStyle,
+          captionStyle: resolved.captionStyle,
           captions:
             activeVideo.captions && activeVideo.captions.length > 0
               ? activeVideo.captions
@@ -631,6 +648,70 @@ function getEffectiveTargetDuration(video: SavedVideoRecord, matchingReel?: Reel
   return Math.max(5, Math.min(120, Math.round(preferred || rawDur || reelDur || 30)));
 }
 
+async function resolveSavedRenderOptions(
+  video: SavedVideoRecord,
+  matchingReel?: ReelRecord
+): Promise<{
+  captionStyle?: Partial<CaptionStyle> &
+    Pick<
+      CaptionStyle,
+      'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
+    >;
+  musicTrackId: string;
+  musicVolume: number;
+  duckingEnabled: boolean;
+  duckLevel: number;
+  voiceVolume: number;
+  sfxVolume: number;
+  customMusicBlob: Blob | null;
+}> {
+  const localMusic = readReelMusicPrefs(video.reelId);
+  const localMixer = readReelMixerPrefs(video.reelId);
+  const musicTrackId = video.musicTrackId ?? localMusic.trackId;
+  const musicVolume =
+    typeof video.musicVolume === 'number' && Number.isFinite(video.musicVolume)
+      ? video.musicVolume
+      : localMixer.musicVolume;
+  const duckingEnabled =
+    typeof video.duckingEnabled === 'boolean' ? video.duckingEnabled : localMusic.duckingEnabled;
+  const duckLevel =
+    typeof video.duckLevel === 'number' && Number.isFinite(video.duckLevel)
+      ? video.duckLevel
+      : localMusic.duckLevel;
+  const voiceVolume =
+    typeof video.voiceVolume === 'number' && Number.isFinite(video.voiceVolume)
+      ? video.voiceVolume
+      : localMixer.voiceVolume;
+  const sfxVolume =
+    typeof video.sfxVolume === 'number' && Number.isFinite(video.sfxVolume)
+      ? video.sfxVolume
+      : localMixer.sfxVolume;
+
+  const customMusicBlob = await resolveMusicBlobForExport(
+    musicTrackId,
+    async (rawId) => getCustomMusicBlob(rawId).catch(() => null)
+  );
+
+  const baseStyle = matchingReel?.captionStyle;
+  const savedStyle = video.captionStyle;
+  const mergedCaptionStyle = savedStyle
+    ? { ...(baseStyle || {}), ...savedStyle }
+    : baseStyle
+      ? { ...baseStyle }
+      : undefined;
+
+  return {
+    captionStyle: mergedCaptionStyle,
+    musicTrackId,
+    musicVolume,
+    duckingEnabled,
+    duckLevel,
+    voiceVolume,
+    sfxVolume,
+    customMusicBlob,
+  };
+}
+
 async function prepareStagedDownload(
   video: SavedVideoRecord,
   matchingReel?: ReelRecord,
@@ -643,61 +724,47 @@ async function prepareStagedDownload(
   const filename = buildDownloadFilename(video, requestedFormat);
   const rawBlob = await getSavedVideoBlob(video.id);
 
-  // For YouTube/card videos, always render fresh on the server so downloads include smooth moving video,
-  // spec-compliant codecs, selected format, chosen resolution, captions, and clearly audible stereo music.
+  // For YouTube/card videos, render fresh on the server with the saved gradient, caption box style, and music.
   if (video.sourceType !== 'uploaded') {
-    const metaPayload = {
-      thumbnailUrl: video.thumbnailUrl || matchingReel?.thumbnailUrl || '',
-      width: targetDims.width,
-      height: targetDims.height,
-      durationSec: effectiveDuration,
-      focalX: video.focalX ?? matchingReel?.captionStyle.focalX ?? 50,
-      focalY: video.focalY ?? matchingReel?.captionStyle.focalY ?? 45,
-      videoScale: video.videoScale ?? matchingReel?.captionStyle.videoScale ?? 100,
-      fitMode: video.fitMode || 'contain_blur',
-      burnCaptions: Boolean(video.captionsEnabled),
-      format: requestedFormat,
-      captionStyle: video.captionStyle || matchingReel?.captionStyle,
-      captions:
-        video.captions && video.captions.length > 0
-          ? video.captions
-          : matchingReel?.captions || [],
-    };
-    const metaBytes = new TextEncoder().encode(JSON.stringify(metaPayload));
-    const payload = new Uint8Array(4 + metaBytes.byteLength + 4);
-    const view = new DataView(payload.buffer);
-    view.setUint32(0, metaBytes.byteLength, false);
-    payload.set(metaBytes, 4);
-    view.setUint32(4 + metaBytes.byteLength, 0, false);
-
     try {
-      const params = new URLSearchParams({
-        stage: '1',
-        filename,
-        format: requestedFormat,
+      const resolved = await resolveSavedRenderOptions(video, matchingReel);
+      const data = await stageCardRenderViaServer(
+        {
+          thumbnailUrl: video.thumbnailUrl || matchingReel?.thumbnailUrl || '',
+          voiceVolume: resolved.voiceVolume,
+          musicVolume: resolved.musicVolume,
+          musicTrackId: resolved.musicTrackId,
+          duckingEnabled: resolved.duckingEnabled,
+          duckLevel: resolved.duckLevel,
+          customMusicBlob: resolved.customMusicBlob,
+          sfxVolume: resolved.sfxVolume,
+          width: targetDims.width,
+          height: targetDims.height,
+          durationSec: effectiveDuration,
+          focalX: video.focalX ?? matchingReel?.captionStyle.focalX ?? 50,
+          focalY: video.focalY ?? matchingReel?.captionStyle.focalY ?? 45,
+          videoScale: video.videoScale ?? matchingReel?.captionStyle.videoScale ?? 100,
+          fitMode: video.fitMode || 'contain_blur',
+          burnCaptions: Boolean(video.captionsEnabled),
+          format: requestedFormat,
+          captionStyle: resolved.captionStyle,
+          captions:
+            video.captions && video.captions.length > 0
+              ? video.captions
+              : matchingReel?.captions || [],
+        },
+        filename
+      );
+      return registerStagedDownload({
+        id: data.token,
+        filename: data.filename || filename,
+        url: data.downloadUrl,
+        sizeBytes: data.size,
+        contentType: data.contentType || fmtMeta.mimeType,
+        durationSec: data.durationSec ? Math.round(data.durationSec) : effectiveDuration,
+        hasAudio: Boolean(data.hasAudio),
+        expiresAt: data.expiresAt,
       });
-      const res = await fetch(`/api/video/render-card?${params.toString()}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: payload,
-      });
-      if (res.ok) {
-        const data = (await res.json()) as StagedServerDownloadResponse;
-        return registerStagedDownload({
-          id: data.token,
-          filename: data.filename || filename,
-          url: data.downloadUrl,
-          sizeBytes: data.size,
-          contentType: data.contentType || fmtMeta.mimeType,
-          durationSec: data.durationSec ? Math.round(data.durationSec) : effectiveDuration,
-          hasAudio: Boolean(data.hasAudio),
-          expiresAt: data.expiresAt,
-        });
-      }
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!rawBlob || rawBlob.size === 0) {
-        throw new Error(errData.error || `Could not prepare ${fmtMeta.label} download.`);
-      }
     } catch (err) {
       if (!rawBlob || rawBlob.size === 0) {
         throw err instanceof Error ? err : new Error(`Could not prepare ${fmtMeta.label} download.`);
@@ -773,8 +840,16 @@ async function resolvePlayableMp4Blob(
 
   if (isLegacyBroken && video.sourceType !== 'uploaded') {
     try {
+      const resolved = await resolveSavedRenderOptions(video, matchingReel);
       const card = await renderCardViaServer({
         thumbnailUrl: video.thumbnailUrl || matchingReel?.thumbnailUrl || '',
+        voiceVolume: resolved.voiceVolume,
+        musicVolume: resolved.musicVolume,
+        musicTrackId: resolved.musicTrackId,
+        duckingEnabled: resolved.duckingEnabled,
+        duckLevel: resolved.duckLevel,
+        customMusicBlob: resolved.customMusicBlob,
+        sfxVolume: resolved.sfxVolume,
         width: video.width || 720,
         height: video.height || 1280,
         durationSec: effectiveDuration,
@@ -783,7 +858,7 @@ async function resolvePlayableMp4Blob(
         videoScale: video.videoScale ?? matchingReel?.captionStyle.videoScale ?? 100,
         fitMode: video.fitMode || 'contain_blur',
         burnCaptions: Boolean(video.captionsEnabled),
-        captionStyle: video.captionStyle || matchingReel?.captionStyle,
+        captionStyle: resolved.captionStyle,
         captions:
           video.captions && video.captions.length > 0
             ? video.captions

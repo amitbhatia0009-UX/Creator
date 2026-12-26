@@ -15,8 +15,8 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
     return { hasError: true, message: error.message || 'An unexpected error occurred.' };
   }
 
-  componentDidCatch(error: Error) {
-    console.error('ErrorBoundary caught error:', error);
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+    console.error('ErrorBoundary caught error:', error, errorInfo.componentStack);
   }
 
   render() {

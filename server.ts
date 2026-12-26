@@ -28,6 +28,13 @@ import {
   type SocialProfile,
 } from './server/oauthHelpers.ts';
 import { renderSfxTrackWav, type ServerSfxCueInput } from './server/sfxSynth.ts';
+import {
+  buildBottomBarAssPath,
+  buildRoundedRectAssPath,
+  estimateBoldSansWidthPx,
+  renderGradientOverlayPng,
+  wrapTextByEstimatedWidth,
+} from './server/overlayHelpers.ts';
 
 dotenv.config();
 
@@ -1303,7 +1310,7 @@ Constraints:
 - 5 to 7 sequential timed captions spanning 0 to clip duration, concise (4-8 words each) with one emphasisWord.
 - recommendedPlatforms from ["facebook", "mojo", "instagram", "youtube", "tiktok", "linkedin", "snapchat"].
 - recommendedAnimation from ["pop", "slide_up", "bounce", "karaoke", "typewriter", "fade"].
-- recommendedPreset from ["clean_box", "bold_outline", "highlight_active", "minimal_shadow"].
+- recommendedPreset from ["clean_box", "box_highlight", "bold_outline", "outline_highlight", "highlight_active", "minimal_shadow", "neon_glow", "frosted_glass", "accent_box", "cinema_strip"].
 - recommendedPlacement from ["top", "center", "bottom"].
 - recommendedAspectRatio from ["9:16", "4:5", "1:1", "16:9"].
 - suggestedDay (1 to 28) spread across ${activeMonth}, suggestedTime (HH:MM 24h).
@@ -1496,7 +1503,7 @@ Constraints:
 - Preserve chronological startSec/endSec within the reel duration (${Math.max(10, Number(reel.durationSec || 35))}s).
 - Keep caption lines short and punchy (4-9 words each, max 40 lines).
 - Valid animation values: ["none", "pop", "slide_up", "bounce", "typewriter", "karaoke", "fade"].
-- Valid preset values: ["clean_box", "bold_outline", "highlight_active", "minimal_shadow"].
+- Valid preset values: ["clean_box", "box_highlight", "bold_outline", "outline_highlight", "highlight_active", "minimal_shadow", "neon_glow", "frosted_glass", "accent_box", "cinema_strip"].
 - Valid placement values: ["top", "center", "bottom"].
 - Valid audioPreset values: ["off", "studio_voice", "podcast_warm", "crisp_broadcast", "noisy_room"].
 - No emojis or clickbait hype.`,
@@ -2390,7 +2397,7 @@ app.post('/api/ai/thumbnail-copy', async (req, res) => {
     };
 
     const interaction = await createTextInteraction({
-      system_instruction: `You are a YouTube packaging strategist. Create 3 distinct high-CTR thumbnail text concepts for a video. Each headline must be 2 to 4 punchy words (no clickbait spam, no emojis), paired with a short 2-3 word kicker badge, a recommended template id from ["split_impact", "editorial_dark", "bold_center", "spotlight_left"], and a high-contrast hex accent color.`,
+      system_instruction: `You are a YouTube packaging strategist. Create 3 distinct high-CTR thumbnail text concepts for a video. Each headline must be 2 to 4 punchy words (no clickbait spam, no emojis), paired with a short 2-3 word kicker badge, a short 4-8 word subtext line, a recommended template id from ["split_impact", "split_right", "editorial_dark", "bold_center", "spotlight_left", "spotlight_right", "top_banner", "bottom_banner", "framed_card", "split_vertical", "magazine_cover", "side_stripe", "corner_badge", "cinema_bars"], and a high-contrast hex accent color.`,
       input: `Title: ${(title || '').slice(0, 140)}\nHook: ${(hook || '').slice(0, 240)}\nSummary: ${(description || '').slice(0, 600)}`,
       response_format: {
         type: 'text',
@@ -2405,10 +2412,11 @@ app.post('/api/ai/thumbnail-copy', async (req, res) => {
                 properties: {
                   headline: { type: 'string' },
                   kicker: { type: 'string' },
+                  subtext: { type: 'string' },
                   template: { type: 'string' },
                   accentColor: { type: 'string' },
                 },
-                required: ['headline', 'kicker', 'template', 'accentColor'],
+                required: ['headline', 'kicker', 'subtext', 'template', 'accentColor'],
               },
             },
           },
@@ -2545,7 +2553,7 @@ app.post('/api/ai/select-best-frame', async (req, res) => {
     > = [
       {
         type: 'text',
-        text: `Analyze these ${validFrames.length} candidate frames extracted from the video "${String(title || '').slice(0, 120)}". Hook: "${String(hook || '').slice(0, 180)}". Summary: "${String(description || '').slice(0, 320)}". Score every single frame from 0 to 100 on thumbnail engagement potential (subject clarity, facial expression or focal point strength, lighting/contrast, motion sharpness, curiosity, and clean space for headline text). Pick the bestFrameId, return ranked scores for all frames, and craft a punchy 2-4 word headline, 2-3 word kicker badge, recommended template from ["split_impact", "editorial_dark", "bold_center", "spotlight_left"], and a high-contrast hex accentColor.`,
+        text: `Analyze these ${validFrames.length} candidate frames extracted from the video "${String(title || '').slice(0, 120)}". Hook: "${String(hook || '').slice(0, 180)}". Summary: "${String(description || '').slice(0, 320)}". Score every single frame from 0 to 100 on thumbnail engagement potential (subject clarity, facial expression or focal point strength, lighting/contrast, motion sharpness, curiosity, and clean space for headline text). Pick the bestFrameId, return ranked scores for all frames, and craft a punchy 2-4 word headline, 2-3 word kicker badge, short 4-8 word subtext, recommended template from ["split_impact", "split_right", "editorial_dark", "bold_center", "spotlight_left", "spotlight_right", "top_banner", "bottom_banner", "framed_card", "split_vertical", "magazine_cover", "side_stripe", "corner_badge", "cinema_bars"], and a high-contrast hex accentColor.`,
       },
     ];
 
@@ -2586,10 +2594,29 @@ app.post('/api/ai/select-best-frame', async (req, res) => {
             },
             headline: { type: 'string' },
             kicker: { type: 'string' },
-            template: { type: 'string', enum: ['split_impact', 'editorial_dark', 'bold_center', 'spotlight_left'] },
+            subtext: { type: 'string' },
+            template: {
+              type: 'string',
+              enum: [
+                'split_impact',
+                'split_right',
+                'editorial_dark',
+                'bold_center',
+                'spotlight_left',
+                'spotlight_right',
+                'top_banner',
+                'bottom_banner',
+                'framed_card',
+                'split_vertical',
+                'magazine_cover',
+                'side_stripe',
+                'corner_badge',
+                'cinema_bars',
+              ],
+            },
             accentColor: { type: 'string' },
           },
-          required: ['bestFrameId', 'ranked', 'headline', 'kicker', 'template', 'accentColor'],
+          required: ['bestFrameId', 'ranked', 'headline', 'kicker', 'subtext', 'template', 'accentColor'],
         },
       },
     });
@@ -2599,6 +2626,7 @@ app.post('/api/ai/select-best-frame', async (req, res) => {
       ranked?: Array<{ id: string; score: number; reason: string }>;
       headline?: string;
       kicker?: string;
+      subtext?: string;
       template?: string;
       accentColor?: string;
     };
@@ -2618,16 +2646,32 @@ app.post('/api/ai/select-best-frame', async (req, res) => {
         ? parsed.bestFrameId
         : rankedClean[0]?.id || validFrames[0].id;
 
+    const allowedTemplates = new Set([
+      'split_impact',
+      'split_right',
+      'editorial_dark',
+      'bold_center',
+      'spotlight_left',
+      'spotlight_right',
+      'top_banner',
+      'bottom_banner',
+      'framed_card',
+      'split_vertical',
+      'magazine_cover',
+      'side_stripe',
+      'corner_badge',
+      'cinema_bars',
+    ]);
+
     res.json({
       bestFrameId,
       ranked: rankedClean,
       creative: {
         headline: String(parsed.headline || title || 'WATCH THIS').trim().slice(0, 48).toUpperCase(),
         kicker: String(parsed.kicker || 'BEST MOMENT').trim().slice(0, 26).toUpperCase(),
+        subtext: String(parsed.subtext || '').trim().slice(0, 90),
         template:
-          parsed.template === 'editorial_dark' ||
-          parsed.template === 'bold_center' ||
-          parsed.template === 'spotlight_left'
+          parsed.template && allowedTemplates.has(parsed.template)
             ? parsed.template
             : 'split_impact',
         accentColor: /^#[0-9a-fA-F]{6}$/.test(String(parsed.accentColor || ''))
@@ -3521,24 +3565,101 @@ async function measureDecodedDurationSec(filePath: string): Promise<number> {
   });
 }
 
-// Warm, bright stereo electric-piano / lo-fi synth groove (Amaj7 -> F#m7 feel) with soft rhythmic pulse
-// and upper harmonics so it sounds unmistakably like music on both phone and laptop speakers.
-function buildAmbientMusicSpec(durationSec: number): { lavfiInput: string; audioFilter: string } {
+// Distinct royalty-free stereo grooves matched to the Studio background music library track IDs.
+function buildAmbientMusicSpec(
+  durationSec: number,
+  trackId = 'lofi_chill'
+): { lavfiInput: string; audioFilter: string } {
   const musicDur = Math.max(1, Math.min(120, durationSec > 0 ? durationSec : 30));
   const fadeOutStart = Math.max(0, musicDur - 1.4).toFixed(2);
-  const pulse = '(0.72+0.28*sin(2*PI*2*t)*sin(2*PI*2*t))';
-  const chimeL = '(0.045*sin(2*PI*554.37*t)*sin(PI*t)*sin(PI*t)+0.03*sin(2*PI*830.61*t)*sin(2*PI*0.5*t)*sin(2*PI*0.5*t))';
-  const chimeR = '(0.045*sin(2*PI*493.88*t)*cos(PI*t)*cos(PI*t)+0.03*sin(2*PI*880*t)*cos(2*PI*0.5*t)*cos(2*PI*0.5*t))';
-  const leftExpr =
-    `${pulse}*(0.11*sin(2*PI*220*t)+0.09*sin(2*PI*277.18*t)+0.08*sin(2*PI*329.63*t)+0.07*sin(2*PI*415.30*t)+0.05*sin(2*PI*659.25*t))+0.06*sin(2*PI*110*t)*(0.75+0.25*sin(2*PI*0.5*t))+${chimeL}`;
-  const rightExpr =
-    `${pulse}*(0.11*sin(2*PI*220.4*t)+0.09*sin(2*PI*277.18*t)+0.08*sin(2*PI*330.0*t)+0.07*sin(2*PI*415.80*t)+0.05*sin(2*PI*659.25*t))+0.06*sin(2*PI*110*t)*(0.75+0.25*cos(2*PI*0.5*t))+${chimeR}`;
+  let leftExpr: string;
+  let rightExpr: string;
+  let lowpassHz = 3200;
+  let baseGain = 1.35;
+
+  switch (trackId) {
+    case 'upbeat_pop': {
+      const pulse = '(0.6+0.4*abs(sin(2*PI*0.983*t)))';
+      leftExpr = `${pulse}*(0.11*sin(2*PI*261.63*t)+0.09*sin(2*PI*329.63*t)+0.08*sin(2*PI*392*t)+0.055*sin(2*PI*523.25*t)*abs(sin(2*PI*1.966*t)))+0.08*sin(2*PI*130.81*t)*abs(sin(2*PI*1.966*t))`;
+      rightExpr = `${pulse}*(0.11*sin(2*PI*262.1*t)+0.09*sin(2*PI*329.63*t)+0.08*sin(2*PI*392.4*t)+0.055*sin(2*PI*659.25*t)*abs(cos(2*PI*1.966*t)))+0.08*sin(2*PI*130.81*t)*abs(sin(2*PI*1.966*t))`;
+      lowpassHz = 4200;
+      baseGain = 1.28;
+      break;
+    }
+    case 'trap_pulse': {
+      const subWave = 'abs(sin(2*PI*0.55*t))';
+      const subPulse = `(0.35+0.65*${subWave}*${subWave}*${subWave})`;
+      const hatWave = 'abs(sin(2*PI*4.4*t))';
+      const hatWave2 = `(${hatWave}*${hatWave})`;
+      const hatWave4 = `(${hatWave2}*${hatWave2})`;
+      const hat = `0.03*sin(2*PI*3520*t)*${hatWave4}*${hatWave4}`;
+      leftExpr = `0.16*sin(2*PI*55*t)*${subPulse}+0.07*sin(2*PI*220*t)+0.055*sin(2*PI*440*t)*abs(sin(2*PI*1.1*t))+${hat}`;
+      rightExpr = `0.16*sin(2*PI*55*t)*${subPulse}+0.07*sin(2*PI*261.63*t)+0.055*sin(2*PI*523.25*t)*abs(cos(2*PI*1.1*t))+${hat}`;
+      lowpassHz = 3600;
+      baseGain = 1.3;
+      break;
+    }
+    case 'ambient_focus': {
+      const swell = '(0.68+0.32*sin(2*PI*0.18*t))';
+      const shimmerL = 'sin(2*PI*0.25*t)';
+      const shimmerR = 'cos(2*PI*0.25*t)';
+      leftExpr = `${swell}*(0.1*sin(2*PI*174.61*t)+0.085*sin(2*PI*220*t)+0.07*sin(2*PI*261.63*t)+0.055*sin(2*PI*329.63*t))+0.04*sin(2*PI*523.25*t)*${shimmerL}*${shimmerL}`;
+      rightExpr = `${swell}*(0.1*sin(2*PI*175.0*t)+0.085*sin(2*PI*220.4*t)+0.07*sin(2*PI*262.0*t)+0.055*sin(2*PI*392*t))+0.04*sin(2*PI*659.25*t)*${shimmerR}*${shimmerR}`;
+      lowpassHz = 2600;
+      baseGain = 1.4;
+      break;
+    }
+    case 'corporate_tech': {
+      const arp = '(0.55+0.45*abs(sin(2*PI*1.833*t)))';
+      leftExpr = `${arp}*(0.095*sin(2*PI*293.66*t)+0.075*sin(2*PI*440*t)+0.06*sin(2*PI*587.33*t))+0.08*sin(2*PI*146.83*t)*(0.7+0.3*sin(2*PI*0.916*t))`;
+      rightExpr = `${arp}*(0.095*sin(2*PI*329.63*t)+0.075*sin(2*PI*493.88*t)+0.06*sin(2*PI*659.25*t))+0.08*sin(2*PI*146.83*t)*(0.7+0.3*cos(2*PI*0.916*t))`;
+      lowpassHz = 3800;
+      baseGain = 1.3;
+      break;
+    }
+    case 'acoustic_glow': {
+      const strumWave = 'sin(2*PI*0.8*t)';
+      const strum = `(0.58+0.42*${strumWave}*${strumWave})`;
+      leftExpr = `${strum}*(0.11*sin(2*PI*196*t)+0.085*sin(2*PI*246.94*t)+0.075*sin(2*PI*293.66*t)+0.05*sin(2*PI*392*t))+0.055*sin(2*PI*98*t)`;
+      rightExpr = `${strum}*(0.11*sin(2*PI*196.4*t)+0.085*sin(2*PI*247.3*t)+0.075*sin(2*PI*294.0*t)+0.05*sin(2*PI*392.4*t))+0.055*sin(2*PI*98*t)`;
+      lowpassHz = 3000;
+      baseGain = 1.38;
+      break;
+    }
+    case 'synthwave_night': {
+      const drive = '(0.48+0.52*abs(sin(2*PI*1.8*t)))';
+      leftExpr = `${drive}*(0.13*sin(2*PI*110*t)+0.07*sin(2*PI*220*t))+0.075*sin(2*PI*261.63*t)+0.065*sin(2*PI*329.63*t)+0.045*sin(2*PI*440*t)`;
+      rightExpr = `${drive}*(0.13*sin(2*PI*110.3*t)+0.07*sin(2*PI*220.4*t))+0.075*sin(2*PI*262.1*t)+0.065*sin(2*PI*330.0*t)+0.045*sin(2*PI*440.5*t)`;
+      lowpassHz = 3400;
+      baseGain = 1.25;
+      break;
+    }
+    case 'cinematic_rise': {
+      const tension = '(0.55+0.45*sin(2*PI*0.75*t)*sin(2*PI*0.75*t))';
+      leftExpr = `${tension}*(0.14*sin(2*PI*73.42*t)+0.095*sin(2*PI*146.83*t)+0.07*sin(2*PI*220*t)+0.05*sin(2*PI*293.66*t))`;
+      rightExpr = `${tension}*(0.14*sin(2*PI*73.6*t)+0.095*sin(2*PI*147.2*t)+0.07*sin(2*PI*220.4*t)+0.05*sin(2*PI*329.63*t))`;
+      lowpassHz = 2800;
+      baseGain = 1.42;
+      break;
+    }
+    case 'lofi_chill':
+    default: {
+      const pulse = '(0.72+0.28*sin(2*PI*2*t)*sin(2*PI*2*t))';
+      const chimeL = '(0.045*sin(2*PI*554.37*t)*sin(PI*t)*sin(PI*t)+0.03*sin(2*PI*830.61*t)*sin(2*PI*0.5*t)*sin(2*PI*0.5*t))';
+      const chimeR = '(0.045*sin(2*PI*493.88*t)*cos(PI*t)*cos(PI*t)+0.03*sin(2*PI*880*t)*cos(2*PI*0.5*t)*cos(2*PI*0.5*t))';
+      leftExpr = `${pulse}*(0.11*sin(2*PI*220*t)+0.09*sin(2*PI*277.18*t)+0.08*sin(2*PI*329.63*t)+0.07*sin(2*PI*415.30*t)+0.05*sin(2*PI*659.25*t))+0.06*sin(2*PI*110*t)*(0.75+0.25*sin(2*PI*0.5*t))+${chimeL}`;
+      rightExpr = `${pulse}*(0.11*sin(2*PI*220.4*t)+0.09*sin(2*PI*277.18*t)+0.08*sin(2*PI*330.0*t)+0.07*sin(2*PI*415.80*t)+0.05*sin(2*PI*659.25*t))+0.06*sin(2*PI*110*t)*(0.75+0.25*cos(2*PI*0.5*t))+${chimeR}`;
+      break;
+    }
+  }
+
   const loopDur = Math.min(4, musicDur);
   const loopSamples = Math.round(loopDur * 48000);
   const useLoop = musicDur > loopDur + 0.05;
+  const audibleGain = (baseGain * 1.95).toFixed(2);
   return {
     lavfiInput: `aevalsrc=${leftExpr}|${rightExpr}:s=48000:d=${loopDur.toFixed(2)}`,
-    audioFilter: `${useLoop ? `aloop=loop=-1:size=${loopSamples},atrim=0:${musicDur.toFixed(2)},asetpts=N/SR/TB,` : ''}lowpass=f=3200,acompressor=threshold=-16dB:ratio=3:attack=15:release=220,volume=1.35,afade=t=in:st=0:d=0.45,afade=t=out:st=${fadeOutStart}:d=1.4`,
+    audioFilter: `${useLoop ? `aloop=loop=-1:size=${loopSamples},atrim=0:${musicDur.toFixed(2)},asetpts=N/SR/TB,` : ''}lowpass=f=${lowpassHz},acompressor=threshold=-16dB:ratio=3:attack=15:release=220,volume=${audibleGain},alimiter=limit=0.92:level=false,afade=t=in:st=0:d=0.45,afade=t=out:st=${fadeOutStart}:d=1.4`,
   };
 }
 
@@ -4048,18 +4169,32 @@ interface RenderMetaPayload {
   sourceVolume?: number;
   voiceVolume?: number;
   musicVolume?: number;
+  musicTrackId?: string;
+  duckingEnabled?: boolean;
+  duckLevel?: number;
   sfxCues?: ServerSfxCueInput[];
   sfxVolume?: number;
   hasBackgroundMedia?: boolean;
   backgroundMediaType?: 'image' | 'video';
   captionStyle?: {
+    fontFamily?: string;
     fontSize?: number;
+    placement?: 'top' | 'center' | 'bottom';
     textColor?: string;
     accentColor?: string;
     preset?: string;
     alignment?: 'left' | 'center' | 'right';
     verticalOffset?: number;
+    horizontalOffset?: number;
+    maxWidthPct?: number;
     brandWatermark?: string;
+    gradientEnabled?: boolean;
+    gradientColor?: string;
+    gradientPosition?: 'top' | 'bottom' | 'left' | 'right';
+    gradientStyle?: 'linear' | 'soft' | 'intense' | 'radial' | 'bar';
+    gradientHeight?: number;
+    gradientWidth?: number;
+    gradientOpacity?: number;
   };
   captions?: Array<{
     startSec: number;
@@ -4187,44 +4322,119 @@ function buildAssContent(
 ): string {
   const style = meta.captionStyle || {};
   const previewBaseW = width > height ? 560 : width === height ? 360 : 330;
+  const pxScale = width / previewBaseW;
   const baseSizeScale = width > height ? 0.64 : width === height ? 0.78 : height / width < 1.5 ? 0.88 : 1;
   const rawFontSize = clampVal(style.fontSize, 14, 72, 28);
-  const fontPx = Math.max(24, Math.min(110, Math.round(rawFontSize * baseSizeScale * (width / previewBaseW))));
+  // Match Studio CSS pixel cap height (libass sizes by full ascent+descent box, ~18% larger visually)
+  const fontPx = Math.max(22, Math.min(96, Math.round(rawFontSize * baseSizeScale * pxScale * 0.86)));
+  const lineHeightPx = Math.round(fontPx * 1.18);
 
   const alignment = style.alignment === 'left' || style.alignment === 'right' ? style.alignment : 'center';
   const anCode = alignment === 'left' ? 4 : alignment === 'right' ? 6 : 5;
-  const padX = Math.round(width * 0.08);
-  const posX = alignment === 'left' ? padX : alignment === 'right' ? width - padX : Math.round(width / 2);
-  const posY = Math.round((clampVal(style.verticalOffset, 10, 90, 72) / 100) * height);
+  const maxWidthPct = clampVal(style.maxWidthPct, 28, 94, width > height ? 80 : 88);
+  const boxMaxW = Math.round((maxWidthPct / 100) * width);
+  const centerX = Math.round((clampVal(style.horizontalOffset, 5, 95, 50) / 100) * width);
+  const posY = Math.round((clampVal(style.verticalOffset, 5, 95, 76) / 100) * height);
 
   const preset = typeof style.preset === 'string' ? style.preset : 'highlight_active';
-  const primaryColor = hexToAssColor(style.textColor, '00', 'FFFFFF');
-  const accentColor = hexToAssColor(style.accentColor, '00', '2563EB');
+  const isBoxPreset =
+    preset === 'clean_box' ||
+    preset === 'box_highlight' ||
+    preset === 'frosted_glass' ||
+    preset === 'accent_box' ||
+    preset === 'cinema_strip';
+  const isAccentBoxPreset = preset === 'accent_box';
 
-  let borderStyle = 1;
-  let outlineW = 4;
-  let shadowW = 2;
-  let outlineColor = '&H00020617';
+  const rawTextHex =
+    typeof style.textColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(style.textColor.trim())
+      ? style.textColor.trim()
+      : '#FFFFFF';
+  const rawAccentHex =
+    typeof style.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(style.accentColor.trim())
+      ? style.accentColor.trim()
+      : '#2563EB';
+  const safeTextHex =
+    isAccentBoxPreset && rawTextHex.toLowerCase() === rawAccentHex.toLowerCase()
+      ? '#FFFFFF'
+      : rawTextHex;
+
+  const primaryColor = hexToAssColor(safeTextHex, '00', 'FFFFFF');
+  const accentColor = hexToAssColor(rawAccentHex, '00', '2563EB');
+
+  // Text layer always uses BorderStyle=1 so libass never draws sharp 90° rectangular per-line boxes.
+  // Box presets draw a single crisp rounded-corner vector rectangle via {\p1} on Layer 1 behind text.
+  let outlineW = 0;
+  let shadowW = Math.max(1, Math.round(2 * pxScale * 0.5));
+  let outlineColor = '&H80000000';
   let backColor = '&H80000000';
 
-  if (preset === 'clean_box') {
-    borderStyle = 3;
-    outlineW = Math.round(fontPx * 0.28);
-    shadowW = 0;
-    outlineColor = '&H2E0F172A';
-    backColor = '&H2E0F172A';
-  } else if (preset === 'bold_outline') {
-    borderStyle = 1;
-    outlineW = Math.max(4, Math.round(fontPx * 0.12));
-    shadowW = 3;
-    outlineColor = '&H00020617';
-    backColor = '&H90000000';
+  if (preset === 'clean_box' || preset === 'box_highlight' || preset === 'cinema_strip') {
+    outlineW = 0;
+    shadowW = Math.max(1, Math.round(pxScale * 0.45));
+    outlineColor = '&HFF000000';
+    backColor = '&H80000000';
+  } else if (preset === 'frosted_glass') {
+    outlineW = 0;
+    shadowW = Math.max(1, Math.round(pxScale * 0.45));
+    outlineColor = '&HFF000000';
+    backColor = '&H80000000';
+  } else if (preset === 'accent_box') {
+    outlineW = 0;
+    shadowW = Math.max(1, Math.round(pxScale * 0.35));
+    outlineColor = '&HFF000000';
+    backColor = '&HB8000000';
+  } else if (preset === 'bold_outline' || preset === 'outline_highlight') {
+    outlineW = Math.max(3, Math.round(fontPx * 0.1));
+    shadowW = Math.max(2, Math.round(fontPx * 0.06));
+    outlineColor = hexToAssColor('#020617', '00', '020617');
+    backColor = '&H59000000';
   } else if (preset === 'minimal_shadow') {
-    borderStyle = 1;
-    outlineW = 1;
-    shadowW = 4;
-    outlineColor = '&H60000000';
-    backColor = '&H99000000';
+    outlineW = 0;
+    shadowW = Math.max(2, Math.round(fontPx * 0.08));
+    outlineColor = '&HFF000000';
+    backColor = '&H2E000000';
+  } else if (preset === 'neon_glow') {
+    outlineW = Math.max(2, Math.round(fontPx * 0.07));
+    shadowW = Math.max(2, Math.round(fontPx * 0.08));
+    outlineColor = hexToAssColor(rawAccentHex, '55', '2563EB');
+    backColor = hexToAssColor(rawAccentHex, '70', '2563EB');
+  } else {
+    // highlight_active / default
+    outlineW = Math.max(1, Math.round(fontPx * 0.04));
+    shadowW = Math.max(1, Math.round(fontPx * 0.05));
+    outlineColor = '&H66000000';
+    backColor = '&H80000000';
+  }
+
+  // Exact Studio RGBA box fills converted to ASS &HAABBGGRR (alpha 00=opaque, FF=transparent)
+  let boxFillAss = '&H38170602'; // clean_box & box_highlight: rgba(2, 6, 17, 0.78) == bg-slate-950/78
+  let boxAlphaAss = '38';
+  let boxBorderAss = '&HFF000000';
+  let boxBorderPx = 0;
+  let boxRadiusPx = Math.max(6, Math.round(8 * pxScale)); // rounded-lg
+  let padX = Math.max(10, Math.round(12 * pxScale)); // px-3
+  let padY = Math.max(8, Math.round(8 * pxScale)); // py-2
+
+  if (preset === 'frosted_glass') {
+    boxFillAss = hexToAssColor('#0F172A', '00');
+    boxAlphaAss = '8C'; // 45% opaque (bg-slate-900/45)
+    boxBorderAss = '&HC0FFFFFF'; // border-white/25
+    boxBorderPx = Math.max(1, Math.round(pxScale * 0.7));
+    boxRadiusPx = Math.max(8, Math.round(12 * pxScale)); // rounded-xl
+    padX = Math.max(12, Math.round(14 * pxScale)); // px-3.5
+  } else if (preset === 'accent_box') {
+    boxFillAss = hexToAssColor(rawAccentHex, '00', '2563EB');
+    boxAlphaAss = '00'; // 100% opaque accentColor
+    boxRadiusPx = Math.max(6, Math.round(8 * pxScale)); // rounded-lg
+  } else if (preset === 'cinema_strip') {
+    boxFillAss = hexToAssColor('#000000', '00');
+    boxAlphaAss = '1F'; // 88% opaque (bg-black/88)
+    boxRadiusPx = Math.max(5, Math.round(6 * pxScale)); // rounded-md
+  } else {
+    // clean_box & box_highlight
+    boxFillAss = hexToAssColor('#020617', '00');
+    boxAlphaAss = '38'; // 78% opaque (rgba(2, 6, 17, 0.78))
+    boxRadiusPx = Math.max(6, Math.round(8 * pxScale)); // rounded-lg
   }
 
   const wmFontPx = Math.max(18, Math.round(width * 0.028));
@@ -4241,7 +4451,8 @@ function buildAssContent(
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Caption,Noto Sans,${fontPx},${primaryColor},${accentColor},${outlineColor},${backColor},-1,0,0,0,100,100,0,0,${borderStyle},${outlineW},${shadowW},${anCode},${padX},${padX},0,1`,
+    `Style: Caption,Noto Sans,${fontPx},${primaryColor},${accentColor},${outlineColor},${backColor},-1,0,0,0,100,100,0,0,1,${outlineW},${shadowW},${anCode},0,0,0,1`,
+    `Style: BoxDraw,Noto Sans,10,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1`,
     `Style: Watermark,Noto Sans,${wmFontPx},&H20FFFFFF,&H00FFFFFF,&H90000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,7,${wmMarginX},${wmMarginX},${wmMarginY},1`,
     '',
     '[Events]',
@@ -4256,7 +4467,16 @@ function buildAssContent(
   }
 
   if (meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) {
-    const maxCharsPerLine = Math.max(14, Math.floor((width * 0.84) / (fontPx * 0.56)));
+    const innerMaxW = Math.max(fontPx * 4, boxMaxW - (isBoxPreset ? padX * 2 : 0));
+    const highlightPresets = new Set([
+      'highlight_active',
+      'box_highlight',
+      'outline_highlight',
+      'frosted_glass',
+      'cinema_strip',
+      'neon_glow',
+    ]);
+
     for (const seg of meta.captions.slice(0, 80)) {
       const text = escapeAssText(typeof seg.text === 'string' ? seg.text : '');
       if (!text) continue;
@@ -4264,11 +4484,52 @@ function buildAssContent(
       const segEnd = clampVal(seg.endSec, segStart + 0.1, clipDurationSec, Math.min(clipDurationSec, segStart + 3));
       if (segEnd <= segStart) continue;
 
+      const startTs = formatAssTimestamp(segStart);
+      const endTs = formatAssTimestamp(segEnd);
       const emphasis = escapeAssText(typeof seg.emphasisWord === 'string' ? seg.emphasisWord : '').toLowerCase();
-      const wrapped = wrapCaptionLines(text, maxCharsPerLine);
+      const wrapped = wrapTextByEstimatedWidth(text, fontPx, innerMaxW * 0.94);
+
+      // Compute unified box dimensions matching Studio preview's single rounded div
+      const measuredMaxLineW = wrapped.reduce(
+        (maxW, row) => Math.max(maxW, estimateBoldSansWidthPx(row, fontPx)),
+        fontPx * 2
+      );
+      const drawW = isBoxPreset
+        ? Math.min(boxMaxW, Math.max(Math.round(measuredMaxLineW + padX * 2.4), Math.round(boxMaxW * 0.35)))
+        : boxMaxW;
+      const drawH = Math.round(wrapped.length * lineHeightPx + (isBoxPreset ? padY * 2.2 : 0));
+      const boxLeft = Math.round(Math.max(8, Math.min(width - drawW - 8, centerX - drawW / 2)));
+      const boxTop = Math.round(Math.max(8, Math.min(height - drawH - 8, posY - drawH / 2)));
+
+      if (isBoxPreset) {
+        const rrPath = buildRoundedRectAssPath(drawW, drawH, boxRadiusPx);
+        const bordTag =
+          boxBorderPx > 0
+            ? `\\bord${boxBorderPx}\\3c${boxBorderAss.slice(4) ? `&H${boxBorderAss.slice(4)}&` : '&HFFFFFF&'}\\3a&H${boxBorderAss.slice(2, 4)}&`
+            : '\\bord0';
+        lines.push(
+          `Dialogue: 1,${startTs},${endTs},BoxDraw,,0,0,0,,{\\an7\\pos(${boxLeft},${boxTop})\\shad0${bordTag}\\1c${boxFillAss}\\1a&H${boxAlphaAss}&\\p1}${rrPath}{\\p0}`
+        );
+        if (preset === 'cinema_strip') {
+          const barH = Math.max(3, Math.round(2.5 * pxScale));
+          const barPath = buildBottomBarAssPath(drawW, drawH, barH, boxRadiusPx);
+          lines.push(
+            `Dialogue: 1,${startTs},${endTs},BoxDraw,,0,0,0,,{\\an7\\pos(${boxLeft},${boxTop})\\shad0\\bord0\\1c${accentColor}\\1a&H00&\\p1}${barPath}{\\p0}`
+          );
+        }
+      }
+
+      const textPosX =
+        alignment === 'left'
+          ? boxLeft + (isBoxPreset ? padX : 0)
+          : alignment === 'right'
+            ? boxLeft + drawW - (isBoxPreset ? padX : 0)
+            : Math.round(boxLeft + drawW / 2);
+      const textPosY = Math.round(boxTop + drawH / 2);
+
       const renderedText = wrapped
         .map((row) => {
-          if (preset !== 'highlight_active' || !emphasis) return row;
+          if (!highlightPresets.has(preset) || !emphasis) return row;
           return row
             .split(' ')
             .map((word) => {
@@ -4283,7 +4544,7 @@ function buildAssContent(
         .join('\\N');
 
       lines.push(
-        `Dialogue: 2,${formatAssTimestamp(segStart)},${formatAssTimestamp(segEnd)},Caption,,0,0,0,,{\\an${anCode}\\pos(${posX},${posY})}${renderedText}`
+        `Dialogue: 2,${startTs},${endTs},Caption,,0,0,0,,{\\an${anCode}\\pos(${textPosX},${textPosY})}${renderedText}`
       );
     }
   }
@@ -4409,6 +4670,7 @@ interface RenderUploadSession {
     voice: number;
     background: number;
     customSfx: number;
+    customMusic: number;
   };
 }
 
@@ -4418,6 +4680,7 @@ const MAX_UPLOAD_SOURCE_BYTES = 500 * 1024 * 1024;
 const MAX_UPLOAD_VOICE_BYTES = 26 * 1024 * 1024;
 const MAX_UPLOAD_BG_BYTES = 65 * 1024 * 1024;
 const MAX_UPLOAD_CUSTOM_SFX_BYTES = 26 * 1024 * 1024;
+const MAX_UPLOAD_CUSTOM_MUSIC_BYTES = 26 * 1024 * 1024;
 
 function cleanupExpiredRenderSessions(): void {
   const now = Date.now();
@@ -4437,13 +4700,14 @@ async function executeReelRender(params: {
   voicePath: string | null;
   bgPath: string | null;
   customSfxPath?: string | null;
+  customMusicPath?: string | null;
   workDir: string;
   outFormat: ExportVideoFormat;
   shouldStage: boolean;
   filenameParam: string;
   res: express.Response;
 }): Promise<void> {
-  const { meta, sourcePath, voicePath, bgPath, customSfxPath, workDir, outFormat, shouldStage, filenameParam, res } = params;
+  const { meta, sourcePath, voicePath, bgPath, customSfxPath, customMusicPath, workDir, outFormat, shouldStage, filenameParam, res } = params;
   const fmtCfg = getFormatEncodingConfig(outFormat, 'fast');
   const outExt = fmtCfg.ext;
   const outMime = fmtCfg.mime;
@@ -4539,17 +4803,21 @@ async function executeReelRender(params: {
     );
   }
 
+  const gradientPath = path.join(workDir, 'gradient.png');
+  const gradientPng = renderGradientOverlayPng(outW, outH, meta.captionStyle);
+  const hasGradient = Boolean(gradientPng && gradientPng.length > 0);
+  if (hasGradient && gradientPng) {
+    await fs.writeFile(gradientPath, gradientPng);
+  }
+
   const shouldWriteAss =
     Boolean(meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) ||
     Boolean(meta.captionStyle?.brandWatermark?.trim());
 
+  let assContentForRun: string | null = null;
   if (shouldWriteAss) {
-    const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
-    await fs.writeFile(assPath, assContent, 'utf8');
-    const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
-    filterParts.push(`[vbase]setpts=PTS-STARTPTS,fps=30,setsar=1,ass=${escapedAssPath},format=yuv420p[vout]`);
-  } else {
-    filterParts.push(`[vbase]setpts=PTS-STARTPTS,fps=30,setsar=1,format=yuv420p[vout]`);
+    assContentForRun = buildAssContent(meta, outW, outH, safeDurationSec);
+    await fs.writeFile(assPath, assContentForRun, 'utf8');
   }
 
   let sourceHasAudibleAudio = sourceInfo.hasAudio;
@@ -4565,7 +4833,25 @@ async function executeReelRender(params: {
     AUDIO_FILTER_PRESETS[meta.audioPreset || 'off'] !== undefined
       ? AUDIO_FILTER_PRESETS[meta.audioPreset || 'off']
       : '';
-  const musicSpec = buildAmbientMusicSpec(safeDurationSec);
+  let hasCustomMusic = Boolean(customMusicPath);
+  if (hasCustomMusic && customMusicPath) {
+    try {
+      const cmInfo = await probeMedia(customMusicPath);
+      if (!cmInfo.hasAudio) {
+        hasCustomMusic = false;
+      }
+    } catch {
+      hasCustomMusic = false;
+    }
+  }
+  const requestedBeatId =
+    typeof meta.musicTrackId === 'string' &&
+    meta.musicTrackId !== 'none' &&
+    !meta.musicTrackId.startsWith('custom:')
+      ? meta.musicTrackId
+      : '';
+  const hasExplicitBeat = hasCustomMusic || requestedBeatId.length > 0;
+  const musicSpec = buildAmbientMusicSpec(safeDurationSec, requestedBeatId || 'lofi_chill');
 
   const runRenderWithAudioMode = async (useSourceAudio: boolean): Promise<void> => {
     const renderFilters = [...filterParts];
@@ -4604,6 +4890,12 @@ async function executeReelRender(params: {
       nextInputIdx = 1;
     }
 
+    let gradInputIdx = -1;
+    if (hasGradient) {
+      gradInputIdx = nextInputIdx++;
+      ffmpegArgs.push('-i', gradientPath);
+    }
+
     let voiceInputIdx = -1;
     if (hasVoice && voicePath) {
       voiceInputIdx = nextInputIdx++;
@@ -4620,28 +4912,62 @@ async function executeReelRender(params: {
       ffmpegArgs.push('-i', customSfxPath);
     }
     let musicInputIdx = -1;
-    if (!useSourceAudio) {
+    let usingCustomMusicInput = false;
+    if (hasCustomMusic && customMusicPath) {
+      musicInputIdx = nextInputIdx++;
+      usingCustomMusicInput = true;
+      ffmpegArgs.push('-stream_loop', '-1', '-i', customMusicPath);
+    } else if (!useSourceAudio || hasExplicitBeat) {
       musicInputIdx = nextInputIdx++;
       ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
     }
 
+    // Apply optional custom gradient overlay BEFORE captions/watermark so text stays crisp
+    const videoPrepLabel = gradInputIdx >= 0 ? '[vgrad]' : '[vbase]';
+    if (gradInputIdx >= 0) {
+      renderFilters.push(
+        `[${gradInputIdx}:v]scale=${outW}:${outH}:flags=bilinear,format=rgba[gradovl]`,
+        `[vbase][gradovl]overlay=0:0:format=auto[vgrad]`
+      );
+    }
+    if (shouldWriteAss && assContentForRun) {
+      const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+      renderFilters.push(`${videoPrepLabel}setpts=PTS-STARTPTS,fps=30,setsar=1,ass=${escapedAssPath},format=yuv420p[vout]`);
+    } else {
+      renderFilters.push(`${videoPrepLabel}setpts=PTS-STARTPTS,fps=30,setsar=1,format=yuv420p[vout]`);
+    }
+
     const mixNum = (val: unknown, fallback: number) =>
       typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1.5, val)) : fallback;
+    const duckEnabled = meta.duckingEnabled !== false;
+    const safeDuckLevel =
+      typeof meta.duckLevel === 'number' && Number.isFinite(meta.duckLevel)
+        ? Math.max(0.05, Math.min(0.9, meta.duckLevel))
+        : 0.28;
+    const duckFactor = hasVoice && duckEnabled && !meta.overlayNoDuck ? safeDuckLevel : 1.0;
 
     const mixInputs: string[] = [];
     if (useSourceAudio) {
-      const defaultSrcVol = hasVoice && !meta.overlayNoDuck ? 0.28 : 1.0;
-      const bgVol = mixNum(meta.sourceVolume, defaultSrcVol).toFixed(2);
+      const bgVol = (mixNum(meta.sourceVolume, 1.0) * duckFactor).toFixed(2);
       renderFilters.push(
         `[${audioSourceInputIdx}:a]aresample=async=1000:first_pts=0,asetpts=N/SR/TB,${presetFilter}volume=${bgVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[srca]`
       );
       mixInputs.push('[srca]');
-    } else if (musicInputIdx >= 0) {
-      const defaultMusicVol = hasVoice && !meta.overlayNoDuck ? 0.32 : 1.0;
-      const musicVol = mixNum(meta.musicVolume, defaultMusicVol).toFixed(2);
-      renderFilters.push(
-        `[${musicInputIdx}:a]${musicSpec.audioFilter},volume=${musicVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[bgmusic]`
-      );
+    }
+    if (musicInputIdx >= 0) {
+      const baseMusicVol = hasExplicitBeat ? mixNum(meta.musicVolume, 0.35) : mixNum(meta.musicVolume, 0.55);
+      const musicVol = (baseMusicVol * duckFactor).toFixed(2);
+      const fadeOutDur = Math.min(1.2, Math.max(0.25, safeDurationSec * 0.15));
+      const fadeOutStart = Math.max(0, safeDurationSec - fadeOutDur).toFixed(2);
+      if (usingCustomMusicInput) {
+        renderFilters.push(
+          `[${musicInputIdx}:a]aresample=async=1000:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB,apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)},afade=t=in:st=0:d=0.2,afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(2)},volume=${musicVol}[bgmusic]`
+        );
+      } else {
+        renderFilters.push(
+          `[${musicInputIdx}:a]${musicSpec.audioFilter},aformat=sample_rates=48000:channel_layouts=stereo,volume=${musicVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)}[bgmusic]`
+        );
+      }
       mixInputs.push('[bgmusic]');
     }
     if (voiceInputIdx >= 0) {
@@ -4659,10 +4985,10 @@ async function executeReelRender(params: {
     }
 
     if (mixInputs.length === 1) {
-      renderFilters.push(`${mixInputs[0]}asetpts=N/SR/TB[aout]`);
+      renderFilters.push(`${mixInputs[0]}asetpts=N/SR/TB,alimiter=limit=0.95:level=false[aout]`);
     } else {
       renderFilters.push(
-        `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=2:normalize=0,asetpts=N/SR/TB[aout]`
+        `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95:level=false,asetpts=N/SR/TB[aout]`
       );
     }
 
@@ -4749,7 +5075,7 @@ app.post('/api/video/upload-init', async (_req, res) => {
       id,
       dir,
       createdAt: Date.now(),
-      bytes: { source: 0, voice: 0, background: 0, customSfx: 0 },
+      bytes: { source: 0, voice: 0, background: 0, customSfx: 0, customMusic: 0 },
     });
     res.status(200).json({ uploadId: id });
   } catch (error) {
@@ -4771,7 +5097,8 @@ app.post(
       (fieldRaw !== 'source' &&
         fieldRaw !== 'voice' &&
         fieldRaw !== 'background' &&
-        fieldRaw !== 'customSfx')
+        fieldRaw !== 'customSfx' &&
+        fieldRaw !== 'customMusic')
     ) {
       res.status(400).json({ error: 'Invalid upload session or field.' });
       return;
@@ -4794,7 +5121,9 @@ app.post(
           ? MAX_UPLOAD_VOICE_BYTES
           : fieldRaw === 'customSfx'
             ? MAX_UPLOAD_CUSTOM_SFX_BYTES
-            : MAX_UPLOAD_BG_BYTES;
+            : fieldRaw === 'customMusic'
+              ? MAX_UPLOAD_CUSTOM_MUSIC_BYTES
+              : MAX_UPLOAD_BG_BYTES;
     const nextSize = session.bytes[fieldRaw] + chunk.length;
     if (nextSize > limit) {
       const limitMb = Math.round(limit / (1024 * 1024));
@@ -4809,7 +5138,9 @@ app.post(
           ? 'voice.audio'
           : fieldRaw === 'customSfx'
             ? 'custom_sfx.wav'
-            : 'bg.media';
+            : fieldRaw === 'customMusic'
+              ? 'custom_music.audio'
+              : 'bg.media';
     const filePath = path.join(session.dir, filename);
     try {
       await fs.appendFile(filePath, chunk);
@@ -4842,6 +5173,7 @@ app.post('/api/video/render-session', express.json({ limit: '1mb' }), async (req
   const voicePath = session.bytes.voice > 0 ? path.join(session.dir, 'voice.audio') : null;
   const bgPath = session.bytes.background > 0 ? path.join(session.dir, 'bg.media') : null;
   const customSfxPath = session.bytes.customSfx > 0 ? path.join(session.dir, 'custom_sfx.wav') : null;
+  const customMusicPath = session.bytes.customMusic > 0 ? path.join(session.dir, 'custom_music.audio') : null;
   const outFormat = normalizeExportFormat(req.query.format || meta.format);
   const shouldStage = req.query.stage === '1' || req.query.stage === 'true';
   const filenameParam = typeof req.query.filename === 'string' ? req.query.filename : '';
@@ -4857,6 +5189,7 @@ app.post('/api/video/render-session', express.json({ limit: '1mb' }), async (req
       voicePath,
       bgPath,
       customSfxPath,
+      customMusicPath,
       workDir: session.dir,
       outFormat,
       shouldStage,
@@ -5047,6 +5380,16 @@ app.post(
 
     const voiceBuffer = voiceLen > 0 ? rawBody.subarray(voiceStart, voiceEnd) : null;
     const hasVoice = Boolean(voiceBuffer && voiceBuffer.length > 0);
+    let customMusicBuffer: Buffer | null = null;
+    if (voiceEnd + 4 <= rawBody.length) {
+      const cmLen = rawBody.readUInt32BE(voiceEnd);
+      const cmStart = voiceEnd + 4;
+      const cmEnd = cmStart + cmLen;
+      if (cmLen > 0 && cmLen <= MAX_UPLOAD_CUSTOM_MUSIC_BYTES && cmEnd <= rawBody.length) {
+        customMusicBuffer = rawBody.subarray(cmStart, cmEnd);
+      }
+    }
+    const hasCustomCardMusic = Boolean(customMusicBuffer && customMusicBuffer.length > 0);
 
     const outFormat = normalizeExportFormat(req.query.format || meta.format);
     const fmtCfg = getFormatEncodingConfig(outFormat, 'fast');
@@ -5055,6 +5398,7 @@ app.post(
     const workDir = path.join(os.tmpdir(), `reel-card-${crypto.randomUUID()}`);
     const imagePath = path.join(workDir, 'thumb.img');
     const voicePath = path.join(workDir, 'voice.audio');
+    const customMusicPath = path.join(workDir, 'custom_music.audio');
     const assPath = path.join(workDir, 'captions.ass');
     const outputPath = path.join(workDir, `output.${outExt}`);
 
@@ -5062,6 +5406,9 @@ app.post(
       await fs.mkdir(workDir, { recursive: true });
       if (hasVoice && voiceBuffer) {
         await fs.writeFile(voicePath, voiceBuffer);
+      }
+      if (hasCustomCardMusic && customMusicBuffer) {
+        await fs.writeFile(customMusicPath, customMusicBuffer);
       }
 
       const requestedW = clampVal(meta.width, 256, 1920, 720);
@@ -5165,6 +5512,13 @@ app.post(
         }
       }
 
+      const cardGradientPath = path.join(workDir, 'gradient.png');
+      const cardGradientPng = renderGradientOverlayPng(outW, outH, meta.captionStyle);
+      const hasCardGradient = Boolean(cardGradientPng && cardGradientPng.length > 0);
+      if (hasCardGradient && cardGradientPng) {
+        await fs.writeFile(cardGradientPath, cardGradientPng);
+      }
+
       const shouldWriteAss =
         Boolean(meta.burnCaptions && Array.isArray(meta.captions) && meta.captions.length > 0) ||
         Boolean(meta.captionStyle?.brandWatermark?.trim());
@@ -5181,22 +5535,56 @@ app.post(
         filterParts.push(`[0:v]setsar=1,setpts=PTS-STARTPTS,format=yuv420p[vbase]`);
       }
 
-      if (shouldWriteAss) {
-        const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
-        await fs.writeFile(assPath, assContent, 'utf8');
-        const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
-        filterParts.push(`[vbase]ass=${escapedAssPath},format=yuv420p[vout]`);
-      } else {
-        filterParts.push(`[vbase]format=yuv420p[vout]`);
+      let validCustomCardMusic = hasCustomCardMusic;
+      if (validCustomCardMusic) {
+        try {
+          const cmInfo = await probeMedia(customMusicPath);
+          if (!cmInfo.hasAudio) {
+            validCustomCardMusic = false;
+          }
+        } catch {
+          validCustomCardMusic = false;
+        }
       }
-
       const shouldStage = req.query.stage === '1' || req.query.stage === 'true';
-      const musicSpec = buildAmbientMusicSpec(safeDurationSec);
+      const userChoseNoMusic = meta.musicTrackId === 'none' && !validCustomCardMusic;
+      const includeCardMusic = validCustomCardMusic || !userChoseNoMusic || !validVoice;
+      const cardTrackId =
+        typeof meta.musicTrackId === 'string' &&
+        meta.musicTrackId !== 'none' &&
+        !meta.musicTrackId.startsWith('custom:')
+          ? meta.musicTrackId
+          : 'lofi_chill';
+      const musicSpec = buildAmbientMusicSpec(safeDurationSec, cardTrackId);
       const ffmpegArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
       if (hasBaseFrame) {
         ffmpegArgs.push('-i', baseFramePath);
       } else {
         ffmpegArgs.push('-f', 'lavfi', '-i', `color=c=0x0F172A:s=${outW}x${outH}:r=25:d=${safeDurationSec.toFixed(2)}`);
+      }
+
+      let nextCardInputIdx = 1;
+      let cardGradIdx = -1;
+      if (hasCardGradient) {
+        cardGradIdx = nextCardInputIdx++;
+        ffmpegArgs.push('-i', cardGradientPath);
+      }
+
+      const cardVideoPrepLabel = cardGradIdx >= 0 ? '[vgrad]' : '[vbase]';
+      if (cardGradIdx >= 0) {
+        filterParts.push(
+          `[${cardGradIdx}:v]scale=${outW}:${outH}:flags=bilinear,format=rgba[gradovl]`,
+          `[vbase][gradovl]overlay=0:0:format=auto[vgrad]`
+        );
+      }
+
+      if (shouldWriteAss) {
+        const assContent = buildAssContent(meta, outW, outH, safeDurationSec);
+        await fs.writeFile(assPath, assContent, 'utf8');
+        const escapedAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+        filterParts.push(`${cardVideoPrepLabel}ass=${escapedAssPath},format=yuv420p[vout]`);
+      } else {
+        filterParts.push(`${cardVideoPrepLabel}format=yuv420p[vout]`);
       }
 
       const sfxPath = path.join(workDir, 'sfx.wav');
@@ -5206,42 +5594,65 @@ app.post(
         await fs.writeFile(sfxPath, sfxWav);
       }
 
-      let nextAudioIdx = 1;
       let voiceIdx = -1;
       if (validVoice) {
-        voiceIdx = nextAudioIdx++;
+        voiceIdx = nextCardInputIdx++;
         ffmpegArgs.push('-i', voicePath);
       }
       let sfxIdx = -1;
       if (hasSfx) {
-        sfxIdx = nextAudioIdx++;
+        sfxIdx = nextCardInputIdx++;
         ffmpegArgs.push('-i', sfxPath);
       }
-      const musicIdx = nextAudioIdx++;
-      ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+      let musicIdx = -1;
+      if (includeCardMusic) {
+        musicIdx = nextCardInputIdx++;
+        if (validCustomCardMusic) {
+          ffmpegArgs.push('-stream_loop', '-1', '-i', customMusicPath);
+        } else {
+          ffmpegArgs.push('-f', 'lavfi', '-i', musicSpec.lavfiInput);
+        }
+      }
 
       const mixCardVol = (val: unknown, fallback: number) =>
         typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1.5, val)) : fallback;
-      const defaultMusicVol = validVoice && !meta.overlayNoDuck ? 0.34 : 1.0;
-      const musicVol = mixCardVol(meta.musicVolume, defaultMusicVol).toFixed(2);
+      const cardDuckEnabled = meta.duckingEnabled !== false;
+      const cardDuckLevel =
+        typeof meta.duckLevel === 'number' && Number.isFinite(meta.duckLevel)
+          ? Math.max(0.05, Math.min(0.9, meta.duckLevel))
+          : 0.32;
+      const cardDuckFactor =
+        validVoice && cardDuckEnabled && !meta.overlayNoDuck ? cardDuckLevel : 1.0;
+      const musicVol = (mixCardVol(meta.musicVolume, 0.35) * cardDuckFactor).toFixed(2);
       const voiceVol = mixCardVol(meta.voiceVolume, 1.0).toFixed(2);
-      const cardMixInputs: string[] = ['[bgmusic]'];
-      filterParts.push(
-        `[${musicIdx}:a]${musicSpec.audioFilter},volume=${musicVol},asetpts=N/SR/TB[bgmusic]`
-      );
+      const cardMixInputs: string[] = [];
+      if (musicIdx >= 0) {
+        const cardFadeOutDur = Math.min(1.2, Math.max(0.25, safeDurationSec * 0.15));
+        const cardFadeOutStart = Math.max(0, safeDurationSec - cardFadeOutDur).toFixed(2);
+        if (validCustomCardMusic) {
+          filterParts.push(
+            `[${musicIdx}:a]aresample=async=1000:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB,apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)},afade=t=in:st=0:d=0.2,afade=t=out:st=${cardFadeOutStart}:d=${cardFadeOutDur.toFixed(2)},volume=${musicVol}[bgmusic]`
+          );
+        } else {
+          filterParts.push(
+            `[${musicIdx}:a]${musicSpec.audioFilter},aformat=sample_rates=48000:channel_layouts=stereo,volume=${musicVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)},asetpts=N/SR/TB[bgmusic]`
+          );
+        }
+        cardMixInputs.push('[bgmusic]');
+      }
       if (voiceIdx >= 0) {
-        filterParts.push(`[${voiceIdx}:a]aresample=async=1000:first_pts=0,volume=${voiceVol},apad,asetpts=N/SR/TB[voa]`);
+        filterParts.push(`[${voiceIdx}:a]aresample=async=1000:first_pts=0,volume=${voiceVol},apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)},asetpts=N/SR/TB[voa]`);
         cardMixInputs.push('[voa]');
       }
       if (sfxIdx >= 0) {
-        filterParts.push(`[${sfxIdx}:a]volume=1.0,apad,asetpts=N/SR/TB[sfxa]`);
+        filterParts.push(`[${sfxIdx}:a]volume=1.0,apad=whole_dur=${safeDurationSec.toFixed(3)},atrim=0:${safeDurationSec.toFixed(3)},asetpts=N/SR/TB[sfxa]`);
         cardMixInputs.push('[sfxa]');
       }
       if (cardMixInputs.length === 1) {
-        filterParts.push(`[bgmusic]anull[aout]`);
+        filterParts.push(`${cardMixInputs[0]}alimiter=limit=0.95:level=false[aout]`);
       } else {
         filterParts.push(
-          `${cardMixInputs.join('')}amix=inputs=${cardMixInputs.length}:duration=first:dropout_transition=2:normalize=0[aout]`
+          `${cardMixInputs.join('')}amix=inputs=${cardMixInputs.length}:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95:level=false[aout]`
         );
       }
 

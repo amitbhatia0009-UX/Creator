@@ -174,7 +174,9 @@ export function SfxWaveformModal({
     }
     prevOpenRef.current = open;
     return () => {
-      if (open) stopPlayback(false);
+      if (open && (auditionRef.current || rafRef.current !== null)) {
+        stopPlayback(false);
+      }
     };
   }, [open, initialSfxId, prefs.riserId, stopPlayback]);
 

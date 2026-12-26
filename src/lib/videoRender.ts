@@ -73,6 +73,10 @@ export interface ServerRenderOptions {
   sourceVolume?: number;
   voiceVolume?: number;
   musicVolume?: number;
+  musicTrackId?: string;
+  duckingEnabled?: boolean;
+  duckLevel?: number;
+  customMusicBlob?: Blob | null;
   customSfxBlob?: Blob | null;
   sfxCues?: Array<{ sfxId: string; triggerSec: number }>;
   sfxVolume?: number;
@@ -89,10 +93,11 @@ export interface ServerRenderOptions {
   audioPreset: AudioPreset;
   burnCaptions: boolean;
   format?: ExportVideoFormat;
-  captionStyle?: Pick<
-    CaptionStyle,
-    'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
-  >;
+  captionStyle?: Partial<CaptionStyle> &
+    Pick<
+      CaptionStyle,
+      'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
+    >;
   captions?: CaptionSegment[];
   onProgress?: (status: string) => void;
 }
@@ -144,6 +149,16 @@ function buildReelMetaObject(
       typeof options.musicVolume === 'number' && Number.isFinite(options.musicVolume)
         ? Math.max(0, Math.min(1.5, options.musicVolume))
         : undefined,
+    musicTrackId:
+      typeof options.musicTrackId === 'string' && options.musicTrackId.length > 0
+        ? options.musicTrackId
+        : undefined,
+    duckingEnabled:
+      typeof options.duckingEnabled === 'boolean' ? options.duckingEnabled : undefined,
+    duckLevel:
+      typeof options.duckLevel === 'number' && Number.isFinite(options.duckLevel)
+        ? Math.max(0.05, Math.min(0.9, options.duckLevel))
+        : undefined,
     sfxCues:
       Array.isArray(options.sfxCues) && options.sfxCues.length > 0
         ? options.sfxCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }))
@@ -156,13 +171,24 @@ function buildReelMetaObject(
     backgroundMediaType: hasBackgroundMedia ? bgMediaType : undefined,
     captionStyle: options.captionStyle
       ? {
+          fontFamily: options.captionStyle.fontFamily,
           fontSize: options.captionStyle.fontSize,
+          placement: options.captionStyle.placement,
           textColor: options.captionStyle.textColor,
           accentColor: options.captionStyle.accentColor,
           preset: options.captionStyle.preset,
           alignment: options.captionStyle.alignment,
           verticalOffset: options.captionStyle.verticalOffset,
+          horizontalOffset: options.captionStyle.horizontalOffset,
+          maxWidthPct: options.captionStyle.maxWidthPct,
           brandWatermark: options.captionStyle.brandWatermark || '',
+          gradientEnabled: options.captionStyle.gradientEnabled,
+          gradientColor: options.captionStyle.gradientColor,
+          gradientPosition: options.captionStyle.gradientPosition,
+          gradientStyle: options.captionStyle.gradientStyle,
+          gradientHeight: options.captionStyle.gradientHeight,
+          gradientWidth: options.captionStyle.gradientWidth,
+          gradientOpacity: options.captionStyle.gradientOpacity,
         }
       : undefined,
     captions:
@@ -179,7 +205,7 @@ function buildReelMetaObject(
 
 async function uploadBlobInChunks(
   uploadId: string,
-  field: 'source' | 'voice' | 'background' | 'customSfx',
+  field: 'source' | 'voice' | 'background' | 'customSfx' | 'customMusic',
   blob: Blob,
   onProgress?: (uploadedBytes: number, totalBytes: number) => void
 ): Promise<void> {
@@ -254,6 +280,10 @@ async function uploadReelSession(
   if (options.customSfxBlob && options.customSfxBlob.size > 0 && options.customSfxBlob.size <= MAX_VOICE_BYTES) {
     options.onProgress?.('Uploading sound effects...');
     await uploadBlobInChunks(uploadId, 'customSfx', options.customSfxBlob);
+  }
+  if (options.customMusicBlob && options.customMusicBlob.size > 0 && options.customMusicBlob.size <= MAX_VOICE_BYTES) {
+    options.onProgress?.('Uploading background music...');
+    await uploadBlobInChunks(uploadId, 'customMusic', options.customMusicBlob);
   }
   options.onProgress?.(`Rendering ${fmt.toUpperCase()} on server...`);
 
@@ -347,10 +377,15 @@ export async function renderReelViaServer(options: ServerRenderOptions): Promise
     options.sourceBlob.size +
     (options.voiceBlob?.size || 0) +
     (options.backgroundBlob?.size || 0) +
-    (options.customSfxBlob?.size || 0);
+    (options.customSfxBlob?.size || 0) +
+    (options.customMusicBlob?.size || 0);
 
   let res: Response;
-  if (estimatedBytes > DIRECT_UPLOAD_LIMIT_BYTES || Boolean(options.customSfxBlob?.size)) {
+  if (
+    estimatedBytes > DIRECT_UPLOAD_LIMIT_BYTES ||
+    Boolean(options.customSfxBlob?.size) ||
+    Boolean(options.customMusicBlob?.size)
+  ) {
     const { uploadId, meta } = await uploadReelSession(options, fmt);
     res = await fetch(`/api/video/render-session?format=${fmt}`, {
       method: 'POST',
@@ -421,10 +456,15 @@ export async function stageReelViaServer(
     options.sourceBlob.size +
     (options.voiceBlob?.size || 0) +
     (options.backgroundBlob?.size || 0) +
-    (options.customSfxBlob?.size || 0);
+    (options.customSfxBlob?.size || 0) +
+    (options.customMusicBlob?.size || 0);
 
   let res: Response;
-  if (estimatedBytes > DIRECT_UPLOAD_LIMIT_BYTES || Boolean(options.customSfxBlob?.size)) {
+  if (
+    estimatedBytes > DIRECT_UPLOAD_LIMIT_BYTES ||
+    Boolean(options.customSfxBlob?.size) ||
+    Boolean(options.customMusicBlob?.size)
+  ) {
     const { uploadId, meta } = await uploadReelSession(options, fmt);
     res = await fetch(`/api/video/render-session?${params.toString()}`, {
       method: 'POST',
@@ -464,6 +504,10 @@ export interface ServerCardRenderOptions {
   overlayNoDuck?: boolean;
   voiceVolume?: number;
   musicVolume?: number;
+  musicTrackId?: string;
+  duckingEnabled?: boolean;
+  duckLevel?: number;
+  customMusicBlob?: Blob | null;
   sfxCues?: Array<{ sfxId: string; triggerSec: number }>;
   sfxVolume?: number;
   width: number;
@@ -475,10 +519,11 @@ export interface ServerCardRenderOptions {
   fitMode: VideoFitMode;
   burnCaptions: boolean;
   format?: ExportVideoFormat;
-  captionStyle?: Pick<
-    CaptionStyle,
-    'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
-  >;
+  captionStyle?: Partial<CaptionStyle> &
+    Pick<
+      CaptionStyle,
+      'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
+    >;
   captions?: CaptionSegment[];
 }
 
@@ -505,6 +550,16 @@ async function buildCardPayload(
       typeof options.musicVolume === 'number' && Number.isFinite(options.musicVolume)
         ? Math.max(0, Math.min(1.5, options.musicVolume))
         : undefined,
+    musicTrackId:
+      typeof options.musicTrackId === 'string' && options.musicTrackId.length > 0
+        ? options.musicTrackId
+        : undefined,
+    duckingEnabled:
+      typeof options.duckingEnabled === 'boolean' ? options.duckingEnabled : undefined,
+    duckLevel:
+      typeof options.duckLevel === 'number' && Number.isFinite(options.duckLevel)
+        ? Math.max(0.05, Math.min(0.9, options.duckLevel))
+        : undefined,
     sfxCues:
       Array.isArray(options.sfxCues) && options.sfxCues.length > 0
         ? options.sfxCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }))
@@ -516,13 +571,24 @@ async function buildCardPayload(
     format: fmt,
     captionStyle: options.captionStyle
       ? {
+          fontFamily: options.captionStyle.fontFamily,
           fontSize: options.captionStyle.fontSize,
+          placement: options.captionStyle.placement,
           textColor: options.captionStyle.textColor,
           accentColor: options.captionStyle.accentColor,
           preset: options.captionStyle.preset,
           alignment: options.captionStyle.alignment,
           verticalOffset: options.captionStyle.verticalOffset,
+          horizontalOffset: options.captionStyle.horizontalOffset,
+          maxWidthPct: options.captionStyle.maxWidthPct,
           brandWatermark: options.captionStyle.brandWatermark || '',
+          gradientEnabled: options.captionStyle.gradientEnabled,
+          gradientColor: options.captionStyle.gradientColor,
+          gradientPosition: options.captionStyle.gradientPosition,
+          gradientStyle: options.captionStyle.gradientStyle,
+          gradientHeight: options.captionStyle.gradientHeight,
+          gradientWidth: options.captionStyle.gradientWidth,
+          gradientOpacity: options.captionStyle.gradientOpacity,
         }
       : undefined,
     captions:
@@ -541,8 +607,15 @@ async function buildCardPayload(
     options.voiceBlob && options.voiceBlob.size > 0 && options.voiceBlob.size <= MAX_VOICE_BYTES
       ? new Uint8Array(await options.voiceBlob.arrayBuffer())
       : new Uint8Array(0);
+  const customMusicBytes =
+    options.customMusicBlob &&
+    options.customMusicBlob.size > 0 &&
+    options.customMusicBlob.size <= MAX_VOICE_BYTES
+      ? new Uint8Array(await options.customMusicBlob.arrayBuffer())
+      : new Uint8Array(0);
 
-  const totalSize = 4 + metaBytes.byteLength + 4 + voiceBytes.byteLength;
+  const customMusicSectionSize = customMusicBytes.byteLength > 0 ? 4 + customMusicBytes.byteLength : 0;
+  const totalSize = 4 + metaBytes.byteLength + 4 + voiceBytes.byteLength + customMusicSectionSize;
   const payload = new Uint8Array(totalSize);
   const view = new DataView(payload.buffer);
   view.setUint32(0, metaBytes.byteLength, false);
@@ -552,6 +625,11 @@ async function buildCardPayload(
   view.setUint32(voiceLenOffset, voiceBytes.byteLength, false);
   if (voiceBytes.byteLength > 0) {
     payload.set(voiceBytes, voiceLenOffset + 4);
+  }
+  if (customMusicBytes.byteLength > 0) {
+    const musicLenOffset = voiceLenOffset + 4 + voiceBytes.byteLength;
+    view.setUint32(musicLenOffset, customMusicBytes.byteLength, false);
+    payload.set(customMusicBytes, musicLenOffset + 4);
   }
   return payload;
 }

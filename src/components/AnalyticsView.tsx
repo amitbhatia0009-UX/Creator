@@ -367,7 +367,7 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
               <h2 className="text-sm font-bold text-slate-900 mb-1">Views trend</h2>
               <p className="text-xs text-slate-500 mb-5">Views earned per published release date</p>
               <div className="h-[260px] w-full min-w-0">
-                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                <ResponsiveContainer width="100%" height={260} minWidth={0} debounce={60}>
                   <AreaChart data={timelineData} margin={VIEWS_CHART_MARGIN}>
                     <defs>
                       <linearGradient id="viewsFill" x1="0" y1="0" x2="0" y2="1">
@@ -394,6 +394,7 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                       stroke="#2563EB"
                       strokeWidth={2.5}
                       fill="url(#viewsFill)"
+                      isAnimationActive={false}
                     />
                   </AreaChart>
                 </ResponsiveContainer>
@@ -404,7 +405,7 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
               <h2 className="text-sm font-bold text-slate-900 mb-1">Platform reach</h2>
               <p className="text-xs text-slate-500 mb-5">Estimated view distribution by destination</p>
               <div className="h-[260px] w-full min-w-0">
-                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                <ResponsiveContainer width="100%" height={260} minWidth={0} debounce={60}>
                   <BarChart data={platformBreakdown} margin={PLATFORM_CHART_MARGIN}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
                     <XAxis dataKey="platform" tick={AXIS_TICK_STYLE} axisLine={false} tickLine={false} />
@@ -419,7 +420,12 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                       contentStyle={DARK_TOOLTIP_STYLE}
                       itemStyle={PLATFORM_ITEM_STYLE}
                     />
-                    <Bar dataKey="views" fill="#0F172A" radius={PLATFORM_BAR_RADIUS} />
+                    <Bar
+                      dataKey="views"
+                      fill="#0F172A"
+                      radius={PLATFORM_BAR_RADIUS}
+                      isAnimationActive={false}
+                    />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
@@ -432,7 +438,7 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
               <h2 className="text-sm font-bold text-slate-900 mb-1">Retention curve</h2>
               <p className="text-xs text-slate-500 mb-5">Share of viewers still watching</p>
               <div className="h-[220px] w-full min-w-0">
-                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                <ResponsiveContainer width="100%" height={220} minWidth={0} debounce={60}>
                   <LineChart data={retentionCurve} margin={RETENTION_CHART_MARGIN}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
                     <XAxis dataKey="sec" tick={AXIS_TICK_STYLE} axisLine={false} tickLine={false} />
@@ -447,6 +453,7 @@ export function AnalyticsView({ reels, onOpenStudio }: AnalyticsViewProps) {
                       stroke="#16A34A"
                       strokeWidth={2.5}
                       dot={RETENTION_DOT_STYLE}
+                      isAnimationActive={false}
                     />
                   </LineChart>
                 </ResponsiveContainer>

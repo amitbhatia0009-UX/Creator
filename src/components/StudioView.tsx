@@ -26,6 +26,7 @@ import {
   Maximize2,
   Mic,
   Music2,
+  Pause,
   Play,
   Plus,
   RotateCcw,
@@ -80,6 +81,12 @@ import { extractAudioBase64 } from '../lib/audioExtract';
 import { renderEnhancedWav } from '../lib/audioMaster';
 import { ReelCanvasPreview } from './ReelCanvasPreview';
 import { ColorPanel } from './ColorPanel';
+import {
+  extractGradientConfig,
+  GRADIENT_POSITION_OPTIONS,
+  GRADIENT_STYLE_OPTIONS,
+  GRADIENT_SWATCHES,
+} from '../lib/gradient';
 import { STUDIO_MEDIA } from '../data/seedData';
 import { readHiddenCaptionIds, setReelCaptionsVisible } from '../lib/captionPrefs';
 import {
@@ -110,6 +117,31 @@ import {
   type CustomSfxRecord,
   type ReelMixerPrefs,
 } from '../lib/customSfxStore';
+import {
+  DEFAULT_MUSIC_PREFS,
+  getDuckAttackMs,
+  getMusicTrackMeta,
+  isCustomMusicId,
+  MUSIC_LIBRARY,
+  readReelMusicPrefs,
+  resolveMusicBlobForExport,
+  startCustomMusicPlayback,
+  startMusicPlayback,
+  stripCustomMusicPrefix,
+  writeReelMusicPrefs,
+  type DuckSmoothness,
+  type MusicPlaybackHandle,
+  type MusicTrackId,
+  type ReelMusicPrefs,
+} from '../lib/backgroundMusic';
+import {
+  deleteCustomMusic,
+  getCustomMusicBlob,
+  listCustomMusic,
+  MAX_CUSTOM_MUSIC_BYTES,
+  saveCustomMusicFile,
+  type CustomMusicRecord,
+} from '../lib/customMusicStore';
 import {
   deleteBrandKit,
   readBrandKits,
@@ -203,11 +235,17 @@ interface StudioViewProps {
   onClearIncomingSource?: () => void;
 }
 
-const PRESET_OPTIONS: Array<{ id: CaptionPreset; label: string }> = [
-  { id: 'highlight_active', label: 'Highlight word' },
-  { id: 'clean_box', label: 'Clean box' },
-  { id: 'bold_outline', label: 'Bold outline' },
-  { id: 'minimal_shadow', label: 'Minimal shadow' },
+const PRESET_OPTIONS: Array<{ id: CaptionPreset; label: string; description: string }> = [
+  { id: 'highlight_active', label: 'Highlight word', description: 'Accent badge behind the emphasized word' },
+  { id: 'clean_box', label: 'Clean box', description: 'Dark rounded background behind captions' },
+  { id: 'box_highlight', label: 'Clean box + Highlight word', description: 'Dark rounded box with accent-highlighted active word' },
+  { id: 'bold_outline', label: 'Bold outline', description: 'Heavy crisp dark stroke for bright footage' },
+  { id: 'outline_highlight', label: 'Bold outline + Highlight word', description: 'Thick dark stroke with accent-highlighted word' },
+  { id: 'minimal_shadow', label: 'Minimal shadow', description: 'Clean subtitle text with soft drop shadow' },
+  { id: 'neon_glow', label: 'Neon glow', description: 'Glowing accent aura around text and key words' },
+  { id: 'frosted_glass', label: 'Frosted glass', description: 'Translucent blurred glass card with key word badge' },
+  { id: 'accent_box', label: 'Accent box', description: 'Solid accent-colored block behind captions' },
+  { id: 'cinema_strip', label: 'Cinema strip', description: 'High-contrast dark bar with accent bottom rule' },
 ];
 
 const TEXT_SWATCHES = ['#FFFFFF', '#F8FAFC', '#FEF08A', '#E2E8F0', '#93C5FD', '#FCA5A5', '#0F172A'];
@@ -560,6 +598,132 @@ export function StudioView({
       return next;
     });
   };
+
+  // Per-reel background music track & ducking prefs
+  const [activeMusicPrefs, setActiveMusicPrefs] = useState<ReelMusicPrefs>(() =>
+    activeReel ? readReelMusicPrefs(activeReel.id) : { ...DEFAULT_MUSIC_PREFS }
+  );
+  const updateActiveMusicPrefs = (patch: Partial<ReelMusicPrefs>) => {
+    if (!activeReel) return;
+    setActiveMusicPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      writeReelMusicPrefs(activeReel.id, next);
+      return next;
+    });
+  };
+  const [customMusicList, setCustomMusicList] = useState<CustomMusicRecord[]>(() =>
+    listCustomMusic(ownerId || 'local')
+  );
+  const [customMusicBlobs, setCustomMusicBlobs] = useState<Record<string, Blob>>({});
+  const [isUploadingCustomMusic, setIsUploadingCustomMusic] = useState(false);
+  const [customMusicError, setCustomMusicError] = useState('');
+  const customMusicInputRef = useRef<HTMLInputElement | null>(null);
+  const [auditionTrackId, setAuditionTrackId] = useState<MusicTrackId | null>(null);
+  const auditionHandleRef = useRef<MusicPlaybackHandle | null>(null);
+  const stopMusicAudition = () => {
+    if (auditionHandleRef.current) {
+      auditionHandleRef.current.stop();
+      auditionHandleRef.current = null;
+    }
+    setAuditionTrackId(null);
+  };
+  const handleToggleMusicAudition = async (trackId: MusicTrackId) => {
+    if (trackId === 'none') {
+      stopMusicAudition();
+      return;
+    }
+    if (auditionTrackId === trackId) {
+      stopMusicAudition();
+      return;
+    }
+    stopMusicAudition();
+    setAuditionTrackId(trackId);
+    setCustomMusicError('');
+    const previewVol = Math.max(0.15, Math.min(1.2, activeMixerPrefs.musicVolume));
+    try {
+      let handle: MusicPlaybackHandle | null = null;
+      if (isCustomMusicId(trackId)) {
+        const rawId = stripCustomMusicPrefix(trackId);
+        const blob =
+          customMusicBlobs[rawId] ?? (await getCustomMusicBlob(rawId).catch(() => null));
+        if (!blob) {
+          setAuditionTrackId(null);
+          setCustomMusicError('Could not read uploaded music file. Please upload it again.');
+          return;
+        }
+        handle = await startCustomMusicPlayback(blob, { volume: previewVol, loop: true });
+      } else {
+        handle = await startMusicPlayback(trackId, { volume: previewVol, loop: true });
+      }
+      if (!handle) {
+        setAuditionTrackId(null);
+        return;
+      }
+      // If user clicked stop or switched track while loading, abort cleanly
+      setAuditionTrackId((curr) => {
+        if (curr !== trackId) {
+          handle.stop();
+          return curr;
+        }
+        auditionHandleRef.current = handle;
+        return curr;
+      });
+    } catch {
+      setAuditionTrackId(null);
+    }
+  };
+  const handleUploadCustomMusic = async (file: File) => {
+    setIsUploadingCustomMusic(true);
+    setCustomMusicError('');
+    stopMusicAudition();
+    try {
+      const rec = await saveCustomMusicFile(ownerId || 'local', file);
+      const trackId: MusicTrackId = `custom:${rec.id}`;
+      setCustomMusicList((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)]);
+      setCustomMusicBlobs((prev) => ({ ...prev, [rec.id]: file }));
+      updateActiveMusicPrefs({ trackId });
+      if (activeMixerPrefs.musicVolume <= 0.01) {
+        updateActiveMixerPrefs({ musicVolume: 0.45 });
+      }
+      notify(`Uploaded music: ${rec.name}`);
+    } catch (err) {
+      setCustomMusicError(
+        err instanceof Error ? err.message : 'Could not upload music file.'
+      );
+    } finally {
+      setIsUploadingCustomMusic(false);
+    }
+  };
+  const handleDeleteCustomMusic = async (rec: CustomMusicRecord) => {
+    const trackId: MusicTrackId = `custom:${rec.id}`;
+    if (auditionTrackId === trackId) {
+      stopMusicAudition();
+    }
+    try {
+      await deleteCustomMusic(ownerId || 'local', rec.id);
+    } catch {
+      // still clear from UI state
+    }
+    setCustomMusicList((prev) => prev.filter((item) => item.id !== rec.id));
+    setCustomMusicBlobs((prev) => {
+      const next = { ...prev };
+      delete next[rec.id];
+      return next;
+    });
+    if (activeMusicPrefs.trackId === trackId) {
+      updateActiveMusicPrefs({ trackId: 'none' });
+    }
+    notify(`Removed music: ${rec.name}`);
+  };
+  const activeMusicMeta = useMemo(
+    () => getMusicTrackMeta(activeMusicPrefs.trackId),
+    [activeMusicPrefs.trackId]
+  );
+  const activeCustomMusicRecord = useMemo(() => {
+    if (!isCustomMusicId(activeMusicPrefs.trackId)) return null;
+    const rawId = stripCustomMusicPrefix(activeMusicPrefs.trackId);
+    return customMusicList.find((r) => r.id === rawId) ?? null;
+  }, [activeMusicPrefs.trackId, customMusicList]);
 
   // Custom Brand Kits (persisted locally in localStorage)
   const [brandKits, setBrandKits] = useState<BrandKit[]>(() => readBrandKits());
@@ -1290,6 +1454,29 @@ export function StudioView({
     };
   }, [ownerId]);
 
+  // Hydrate custom uploaded background music records and blobs from IndexedDB
+  useEffect(() => {
+    const safeOwner = ownerId || 'local';
+    const records = listCustomMusic(safeOwner);
+    setCustomMusicList(records);
+    let cancelled = false;
+    void (async () => {
+      const loaded: Record<string, Blob> = {};
+      for (const rec of records) {
+        try {
+          const blob = await getCustomMusicBlob(rec.id);
+          if (blob && !cancelled) loaded[rec.id] = blob;
+        } catch {
+          // ignore unreadable blob
+        }
+      }
+      if (!cancelled) setCustomMusicBlobs(loaded);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ownerId]);
+
   useEffect(() => {
     setHookOptions([]);
     setHookError('');
@@ -1299,11 +1486,38 @@ export function StudioView({
     setReviewError('');
     setActiveSfxPrefs(activeReel ? readReelSfxPrefs(activeReel.id) : { ...DEFAULT_SFX_PREFS });
     setActiveMixerPrefs(activeReel ? readReelMixerPrefs(activeReel.id) : { ...DEFAULT_MIXER_PREFS });
+    setActiveMusicPrefs(activeReel ? readReelMusicPrefs(activeReel.id) : { ...DEFAULT_MUSIC_PREFS });
+    stopMusicAudition();
     setActiveBrollClips(activeReel ? readReelBroll(activeReel.id) : []);
     setSelectedTimelineCueId(null);
     setBrollError('');
     setBrollNotice('');
   }, [activeReel?.id]);
+
+  // Keep live audition volume synced and stop audition when preview starts or tab changes or unmounts
+  useEffect(() => {
+    if (auditionHandleRef.current) {
+      auditionHandleRef.current.setVolume(
+        Math.max(0.05, Math.min(1.5, activeMixerPrefs.musicVolume)),
+        120
+      );
+    }
+  }, [activeMixerPrefs.musicVolume]);
+
+  useEffect(() => {
+    if (previewPlaying || rightTab !== 'audio') {
+      stopMusicAudition();
+    }
+  }, [previewPlaying, rightTab]);
+
+  useEffect(() => {
+    return () => {
+      if (auditionHandleRef.current) {
+        auditionHandleRef.current.stop();
+        auditionHandleRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setActiveDurationDraft(activeReel ? String(Math.round(activeReel.durationSec || 30)) : '');
@@ -1814,6 +2028,7 @@ export function StudioView({
       try {
         const sfxPrefs = readReelSfxPrefs(reel.id);
         const mixer = readReelMixerPrefs(reel.id);
+        const music = readReelMusicPrefs(reel.id);
         const cues = sfxPrefs.enabled
           ? buildAutoSfxCues(reel.captions, reel.durationSec || 30, sfxPrefs).filter((c) => !c.muted)
           : [];
@@ -1858,6 +2073,11 @@ export function StudioView({
           }
         }
 
+        const customMusicBlob = await resolveMusicBlobForExport(
+          music.trackId,
+          async (rawId) => customMusicBlobs[rawId] ?? (await getCustomMusicBlob(rawId).catch(() => null))
+        );
+
         const staged = sourceBlob
           ? await stageReelViaServer(
               {
@@ -1865,6 +2085,10 @@ export function StudioView({
                 sourceVolume: mixer.sourceVolume,
                 voiceVolume: mixer.voiceVolume,
                 musicVolume: mixer.musicVolume,
+                musicTrackId: music.trackId,
+                duckingEnabled: music.duckingEnabled,
+                duckLevel: music.duckLevel,
+                customMusicBlob,
                 customSfxBlob,
                 sfxCues: builtInCues,
                 sfxVolume: mixer.sfxVolume,
@@ -1879,15 +2103,7 @@ export function StudioView({
                 audioPreset: reel.captionStyle.audioPreset || 'studio_voice',
                 burnCaptions: !hiddenCaptionIds.has(reel.id),
                 format: 'mp4',
-                captionStyle: {
-                  fontSize: reel.captionStyle.fontSize,
-                  textColor: reel.captionStyle.textColor,
-                  accentColor: reel.captionStyle.accentColor,
-                  preset: reel.captionStyle.preset,
-                  alignment: reel.captionStyle.alignment,
-                  verticalOffset: reel.captionStyle.verticalOffset,
-                  brandWatermark: reel.captionStyle.brandWatermark || '',
-                },
+                captionStyle: { ...reel.captionStyle },
                 captions: reel.captions,
               },
               filename
@@ -1897,6 +2113,10 @@ export function StudioView({
                 thumbnailUrl: reel.thumbnailUrl,
                 voiceVolume: mixer.voiceVolume,
                 musicVolume: mixer.musicVolume,
+                musicTrackId: music.trackId,
+                duckingEnabled: music.duckingEnabled,
+                duckLevel: music.duckLevel,
+                customMusicBlob,
                 sfxCues: builtInCues,
                 sfxVolume: mixer.sfxVolume,
                 width: dims.width,
@@ -1908,15 +2128,7 @@ export function StudioView({
                 fitMode: reel.captionStyle.fitMode || 'contain_blur',
                 burnCaptions: !hiddenCaptionIds.has(reel.id),
                 format: 'mp4',
-                captionStyle: {
-                  fontSize: reel.captionStyle.fontSize,
-                  textColor: reel.captionStyle.textColor,
-                  accentColor: reel.captionStyle.accentColor,
-                  preset: reel.captionStyle.preset,
-                  alignment: reel.captionStyle.alignment,
-                  verticalOffset: reel.captionStyle.verticalOffset,
-                  brandWatermark: reel.captionStyle.brandWatermark || '',
-                },
+                captionStyle: { ...reel.captionStyle },
                 captions: reel.captions,
               },
               filename
@@ -2943,7 +3155,7 @@ export function StudioView({
             STUDIO_MEDIA.keynoteReel,
           ];
       const validAnims: CaptionAnimation[] = ['none', 'pop', 'slide_up', 'bounce', 'typewriter', 'karaoke', 'fade'];
-      const validPresets: CaptionPreset[] = ['clean_box', 'bold_outline', 'highlight_active', 'minimal_shadow'];
+      const validPresets: CaptionPreset[] = PRESET_OPTIONS.map((p) => p.id);
       const validPlacements: CaptionPlacement[] = ['top', 'center', 'bottom'];
       const validRatios = ['9:16', '16:9', '1:1', '4:5'] as const;
       const [yearStr, monthStr] = activeMonthKey.split('-');
@@ -3110,7 +3322,7 @@ export function StudioView({
       if (!res.ok) throw new Error(data.error || 'AI edit failed.');
 
       const validAnims: CaptionAnimation[] = ['none', 'pop', 'slide_up', 'bounce', 'typewriter', 'karaoke', 'fade'];
-      const validPresets: CaptionPreset[] = ['clean_box', 'bold_outline', 'highlight_active', 'minimal_shadow'];
+      const validPresets: CaptionPreset[] = PRESET_OPTIONS.map((p) => p.id);
       const validPlacements: CaptionPlacement[] = ['top', 'center', 'bottom'];
       const validAudio: AudioPreset[] = ['off', 'studio_voice', 'podcast_warm', 'crisp_broadcast', 'noisy_room'];
 
@@ -6222,6 +6434,8 @@ export function StudioView({
               onRemoveVisualMedia={onRemoveVisualMedia}
               sfxPrefs={activeSfxPrefs}
               mixerPrefs={activeMixerPrefs}
+              musicPrefs={activeMusicPrefs}
+              customMusicBlobs={customMusicBlobs}
               customSfxBlobs={customSfxBlobs}
               brollClips={activeBrollClips}
               timelineVideoClips={timelineSeq.videoClips}
@@ -6306,44 +6520,6 @@ export function StudioView({
                   {tab.label}
                 </button>
               ))}
-            </div>
-
-            <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-100 bg-slate-50/50 text-[10.5px]">
-              <span className="text-slate-500 font-medium">Panel height</span>
-              <div className="flex items-center gap-1" role="group" aria-label="Right panel height presets">
-                {(
-                  [
-                    { label: 'Short', value: 480 },
-                    { label: 'Default', value: 660 },
-                    { label: 'Tall', value: 880 },
-                    { label: 'Full', value: 'auto' },
-                  ] as const
-                ).map((preset) => {
-                  const active =
-                    preset.value === 'auto'
-                      ? rightPanelHeight === 'auto'
-                      : typeof rightPanelHeight === 'number' && Math.abs(rightPanelHeight - preset.value) < 40;
-                  return (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => changeRightPanelHeight(preset.value)}
-                      className={`px-2 py-0.5 rounded font-semibold transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
-                          : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
-                {typeof rightPanelHeight === 'number' && (
-                  <span className="ml-1 font-mono tabular-nums text-slate-400 hidden sm:inline">
-                    {rightPanelHeight}px
-                  </span>
-                )}
-              </div>
             </div>
 
             <div
@@ -6490,6 +6666,38 @@ export function StudioView({
                         {CAPTION_FONT_OPTIONS.find((f) => f.value === activeReel.captionStyle.fontFamily)?.label}
                       </span>
                     </div>
+
+                    {/* Caption Style Dropdown (moved directly below Font style) */}
+                    <div className="mt-4">
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label
+                          htmlFor="caption-preset-select"
+                          className="text-xs font-semibold text-slate-800"
+                        >
+                          Caption style
+                        </label>
+                        <span className="text-[11px] text-slate-500">
+                          {PRESET_OPTIONS.length} styles
+                        </span>
+                      </div>
+                      <select
+                        id="caption-preset-select"
+                        value={activeReel.captionStyle.preset}
+                        onChange={(e) =>
+                          handleStyleChange({ preset: e.target.value as CaptionPreset })
+                        }
+                        className="w-full px-3 py-2 text-sm font-medium bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
+                      >
+                        {PRESET_OPTIONS.map((preset) => (
+                          <option key={preset.id} value={preset.id}>
+                            {preset.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-slate-500 mt-1.5">
+                        {PRESET_OPTIONS.find((p) => p.id === activeReel.captionStyle.preset)?.description}
+                      </p>
+                    </div>
                   </div>
 
                   {/* Font Size & Placement */}
@@ -6578,25 +6786,8 @@ export function StudioView({
                     </div>
                   </div>
 
-                  {/* Treatment & Colors & Watermark */}
+                  {/* Colors & Watermark */}
                   <div className="pt-4 border-t border-slate-100 space-y-4">
-                    <div className="grid grid-cols-2 gap-2">
-                      {PRESET_OPTIONS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => handleStyleChange({ preset: preset.id })}
-                          className={`py-2 px-3 text-xs font-medium rounded-lg border text-left cursor-pointer ${
-                            activeReel.captionStyle.preset === preset.id
-                              ? 'border-blue-600 bg-blue-50/40 text-blue-700'
-                              : 'border-slate-200 text-slate-700'
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <ColorPanel
                         label="Text color"
@@ -6623,6 +6814,172 @@ export function StudioView({
                       />
                     </label>
                   </div>
+
+                  {/* Gradient Overlay */}
+                  {(() => {
+                    const gradCfg = extractGradientConfig(activeReel.captionStyle);
+                    return (
+                      <div className="pt-4 border-t border-slate-100 space-y-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-slate-800 block">
+                              Gradient overlay
+                            </span>
+                            <span className="text-[11px] text-slate-500">
+                              Custom color fade across any edge of the frame
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={gradCfg.enabled}
+                            onClick={() =>
+                              handleStyleChange({
+                                gradientEnabled: !gradCfg.enabled,
+                                gradientColor: gradCfg.color,
+                                gradientPosition: gradCfg.position,
+                                gradientStyle: gradCfg.style,
+                                gradientHeight: gradCfg.height,
+                                gradientWidth: gradCfg.width,
+                                gradientOpacity: gradCfg.opacity,
+                              })
+                            }
+                            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors ${
+                              gradCfg.enabled ? 'bg-blue-600' : 'bg-slate-200'
+                            }`}
+                          >
+                            <span
+                              className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                                gradCfg.enabled ? 'translate-x-5' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        {gradCfg.enabled && (
+                          <div className="space-y-3.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                            <ColorPanel
+                              label="Gradient color"
+                              value={gradCfg.color}
+                              presets={GRADIENT_SWATCHES}
+                              onChange={(hex) =>
+                                handleStyleChange({ gradientEnabled: true, gradientColor: hex })
+                              }
+                            />
+
+                            <div>
+                              <span className="block text-[11px] font-medium text-slate-600 mb-1.5">
+                                Position
+                              </span>
+                              <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-slate-200/70">
+                                {GRADIENT_POSITION_OPTIONS.map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() =>
+                                      handleStyleChange({
+                                        gradientEnabled: true,
+                                        gradientPosition: opt.id,
+                                      })
+                                    }
+                                    className={`py-1.5 text-[11px] font-semibold rounded-md cursor-pointer transition-colors ${
+                                      gradCfg.position === opt.id
+                                        ? 'bg-white text-slate-900 shadow-xs'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <label className="block">
+                              <span className="text-[11px] font-medium text-slate-600">
+                                Gradient style
+                              </span>
+                              <select
+                                value={gradCfg.style}
+                                onChange={(e) =>
+                                  handleStyleChange({
+                                    gradientEnabled: true,
+                                    gradientStyle: e.target.value as typeof gradCfg.style,
+                                  })
+                                }
+                                className="mt-1 w-full px-3 py-2 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-900 cursor-pointer"
+                              >
+                                {GRADIENT_STYLE_OPTIONS.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+
+                            <div className="space-y-2.5 pt-1">
+                              <label className="block">
+                                <div className="flex justify-between text-[11px] text-slate-600 mb-1">
+                                  <span>Height</span>
+                                  <span className="font-mono tabular-nums">{Math.round(gradCfg.height)}%</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={10}
+                                  max={100}
+                                  value={gradCfg.height}
+                                  onChange={(e) =>
+                                    handleStyleChange({
+                                      gradientEnabled: true,
+                                      gradientHeight: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-blue-600"
+                                />
+                              </label>
+                              <label className="block">
+                                <div className="flex justify-between text-[11px] text-slate-600 mb-1">
+                                  <span>Width</span>
+                                  <span className="font-mono tabular-nums">{Math.round(gradCfg.width)}%</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={10}
+                                  max={100}
+                                  value={gradCfg.width}
+                                  onChange={(e) =>
+                                    handleStyleChange({
+                                      gradientEnabled: true,
+                                      gradientWidth: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-blue-600"
+                                />
+                              </label>
+                              <label className="block">
+                                <div className="flex justify-between text-[11px] text-slate-600 mb-1">
+                                  <span>Opacity</span>
+                                  <span className="font-mono tabular-nums">{Math.round(gradCfg.opacity)}%</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  value={gradCfg.opacity}
+                                  onChange={(e) =>
+                                    handleStyleChange({
+                                      gradientEnabled: true,
+                                      gradientOpacity: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-blue-600"
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </>
               )}
 
@@ -7414,6 +7771,341 @@ export function StudioView({
               {/* TAB 4: Pro Audio Enhancement + SFX Library + Voice Dubbing */}
               {rightTab === 'audio' && (
                 <div className="space-y-6">
+                  {/* Royalty-Free Background Audio Track Library & Custom Upload */}
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                        <Music2 className="w-3.5 h-3.5 text-blue-600" />
+                        Background music library
+                      </span>
+                      <span className="text-[11px] font-medium text-slate-500 truncate max-w-[140px]">
+                        {activeCustomMusicRecord
+                          ? activeCustomMusicRecord.name
+                          : activeMusicMeta
+                            ? `${activeMusicMeta.title} · ${activeMusicMeta.bpm}`
+                            : 'Off'}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      Pick a royalty-free beat or upload your own audio track to loop behind the reel.
+                    </p>
+
+                    {/* Dropdown selector + live preview button */}
+                    <div className="flex items-center gap-2">
+                      <select
+                        aria-label="Background music track"
+                        value={activeMusicPrefs.trackId}
+                        onChange={(e) => {
+                          const nextId = e.target.value as MusicTrackId;
+                          stopMusicAudition();
+                          setCustomMusicError('');
+                          updateActiveMusicPrefs({ trackId: nextId });
+                          if (nextId !== 'none' && activeMixerPrefs.musicVolume <= 0.01) {
+                            updateActiveMixerPrefs({ musicVolume: 0.45 });
+                          }
+                          if (nextId === 'none') {
+                            notify('Background music turned off');
+                          } else if (isCustomMusicId(nextId)) {
+                            const raw = stripCustomMusicPrefix(nextId);
+                            const rec = customMusicList.find((r) => r.id === raw);
+                            notify(`Selected: ${rec?.name || 'Uploaded track'}`);
+                          } else {
+                            const meta = getMusicTrackMeta(nextId);
+                            if (meta) notify(`Beat selected: ${meta.title}`);
+                          }
+                        }}
+                        className="flex-1 min-w-0 h-9 px-2.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
+                      >
+                        <option value="none">None — Original audio only</option>
+                        <optgroup label="Royalty-free beats">
+                          {MUSIC_LIBRARY.map((track) => (
+                            <option key={track.id} value={track.id}>
+                              {track.title} ({track.genre} · {track.bpm} BPM)
+                            </option>
+                          ))}
+                        </optgroup>
+                        {customMusicList.length > 0 && (
+                          <optgroup label="Your uploaded music">
+                            {customMusicList.map((rec) => (
+                              <option key={rec.id} value={`custom:${rec.id}`}>
+                                {rec.name}
+                                {rec.durationSec > 0 ? ` (${formatTimecode(rec.durationSec)})` : ''}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+
+                      <button
+                        type="button"
+                        disabled={activeMusicPrefs.trackId === 'none'}
+                        aria-label={
+                          auditionTrackId === activeMusicPrefs.trackId
+                            ? 'Stop music preview'
+                            : 'Preview selected music'
+                        }
+                        title={
+                          activeMusicPrefs.trackId === 'none'
+                            ? 'Select a track to preview'
+                            : auditionTrackId === activeMusicPrefs.trackId
+                              ? 'Stop preview'
+                              : 'Preview track'
+                        }
+                        onClick={() => void handleToggleMusicAudition(activeMusicPrefs.trackId)}
+                        className={`h-9 w-9 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
+                          activeMusicPrefs.trackId === 'none'
+                            ? 'bg-slate-50 border-slate-200 text-slate-300 cursor-not-allowed'
+                            : auditionTrackId === activeMusicPrefs.trackId
+                              ? 'bg-blue-600 border-blue-600 text-white cursor-pointer'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300 cursor-pointer'
+                        }`}
+                      >
+                        {auditionTrackId === activeMusicPrefs.trackId ? (
+                          <Pause className="w-4 h-4" />
+                        ) : (
+                          <Play className="w-4 h-4 translate-x-[0.5px]" />
+                        )}
+                      </button>
+                    </div>
+
+                    {/* Active track detail strip (mood for built-in, file info & remove for custom upload) */}
+                    {activeMusicMeta && (
+                      <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: activeMusicMeta.accentColor }}
+                        />
+                        <span className="truncate">
+                          {activeMusicMeta.genre} · {activeMusicMeta.bpm} BPM · {activeMusicMeta.mood}
+                        </span>
+                      </div>
+                    )}
+
+                    {activeCustomMusicRecord && (
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-blue-50/60 border border-blue-200 text-[11px] text-slate-700">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-800 truncate">
+                            {activeCustomMusicRecord.name}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            Uploaded
+                            {activeCustomMusicRecord.durationSec > 0
+                              ? ` · ${formatTimecode(activeCustomMusicRecord.durationSec)}`
+                              : ''}
+                            {` · ${(activeCustomMusicRecord.sizeBytes / (1024 * 1024)).toFixed(1)} MB`}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteCustomMusic(activeCustomMusicRecord)}
+                          title="Remove uploaded music"
+                          aria-label={`Remove ${activeCustomMusicRecord.name}`}
+                          className="p-1.5 rounded-md text-slate-500 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Upload own music file */}
+                    <div>
+                      <input
+                        ref={customMusicInputRef}
+                        type="file"
+                        accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (file) {
+                            void handleUploadCustomMusic(file);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={isUploadingCustomMusic}
+                        onClick={() => {
+                          setCustomMusicError('');
+                          customMusicInputRef.current?.click();
+                        }}
+                        className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-slate-800 bg-white border border-dashed border-slate-300 rounded-lg hover:bg-slate-50 hover:border-blue-400 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+                      >
+                        {isUploadingCustomMusic ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5 text-blue-600" />
+                        )}
+                        <span>
+                          {isUploadingCustomMusic
+                            ? 'Adding music file...'
+                            : 'Upload your own music'}
+                        </span>
+                      </button>
+                      <p className="mt-1 text-[10px] text-slate-400">
+                        MP3, WAV, M4A, AAC, OGG, FLAC or WebM · up to{' '}
+                        {Math.round(MAX_CUSTOM_MUSIC_BYTES / (1024 * 1024))} MB
+                      </p>
+                      {customMusicError && (
+                        <p className="mt-1.5 text-[11px] font-medium text-red-600">
+                          {customMusicError}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Volume & Ducking controls */}
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-slate-700">Music volume</span>
+                          <span className="font-mono text-slate-600">
+                            {Math.round(activeMixerPrefs.musicVolume * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={150}
+                          step={5}
+                          value={Math.round(activeMixerPrefs.musicVolume * 100)}
+                          onChange={(e) =>
+                            updateActiveMixerPrefs({
+                              musicVolume: Number(e.target.value) / 100,
+                            })
+                          }
+                          aria-label="Music volume"
+                          className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                        />
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-200/80 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-semibold text-slate-700">
+                              Auto-ducking
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              Lower music while voiceover plays
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={activeMusicPrefs.duckingEnabled}
+                            onClick={() =>
+                              updateActiveMusicPrefs({
+                                duckingEnabled: !activeMusicPrefs.duckingEnabled,
+                              })
+                            }
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                              activeMusicPrefs.duckingEnabled
+                                ? 'bg-blue-600 border-blue-600'
+                                : 'bg-slate-200 border-slate-300'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                                activeMusicPrefs.duckingEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        {activeMusicPrefs.duckingEnabled && (
+                          <>
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-medium text-slate-600">Duck level</span>
+                                <span className="font-mono text-slate-600">
+                                  {Math.round(activeMusicPrefs.duckLevel * 100)}% (
+                                  {(20 * Math.log10(Math.max(0.01, activeMusicPrefs.duckLevel))).toFixed(1)}{' '}
+                                  dB)
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={5}
+                                max={90}
+                                step={1}
+                                value={Math.round(activeMusicPrefs.duckLevel * 100)}
+                                onChange={(e) =>
+                                  updateActiveMusicPrefs({
+                                    duckLevel: Number(e.target.value) / 100,
+                                  })
+                                }
+                                aria-label="Duck level"
+                                className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                              />
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-medium text-slate-600">Duck smoothness</span>
+                                <span className="font-mono text-[10px] text-slate-500">
+                                  {getDuckAttackMs(activeMusicPrefs.duckSmoothness)} ms
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-3 gap-1">
+                                {(['fast', 'balanced', 'smooth'] as DuckSmoothness[]).map((mode) => (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    onClick={() => updateActiveMusicPrefs({ duckSmoothness: mode })}
+                                    className={`py-1 rounded-md text-[10.5px] font-semibold capitalize border transition-colors cursor-pointer ${
+                                      activeMusicPrefs.duckSmoothness === mode
+                                        ? 'bg-slate-900 border-slate-900 text-white'
+                                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {mode}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* Compact visual comparison: full vs ducked level */}
+                            <div className="pt-1 space-y-1">
+                              <div className="flex items-center gap-2 text-[10px] text-slate-500">
+                                <span className="w-11 shrink-0">Full</span>
+                                <div className="flex-1 h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                                  <div
+                                    className="h-full bg-slate-500 rounded-full transition-all"
+                                    style={{
+                                      width: `${Math.min(100, (activeMixerPrefs.musicVolume / 1.5) * 100)}%`,
+                                    }}
+                                  />
+                                </div>
+                                <span className="w-8 text-right font-mono shrink-0">
+                                  {Math.round(activeMixerPrefs.musicVolume * 100)}%
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 text-[10px] text-slate-500">
+                                <span className="w-11 shrink-0">Ducked</span>
+                                <div className="flex-1 h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                                  <div
+                                    className="h-full bg-blue-600 rounded-full transition-all"
+                                    style={{
+                                      width: `${Math.min(
+                                        100,
+                                        ((activeMixerPrefs.musicVolume * activeMusicPrefs.duckLevel) / 1.5) * 100
+                                      )}%`,
+                                    }}
+                                  />
+                                </div>
+                                <span className="w-8 text-right font-mono shrink-0">
+                                  {Math.round(activeMixerPrefs.musicVolume * activeMusicPrefs.duckLevel * 100)}%
+                                </span>
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-slate-200" />
+
                   {/* Royalty-Free Sound Effects Library synced to caption highlights */}
                   <div className="space-y-3">
                     <div className="flex items-center justify-between gap-2">

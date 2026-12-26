@@ -428,7 +428,8 @@ function WorkspaceApp() {
         updated.id,
         updated.scheduledDate,
         updated.scheduledTime,
-        updated.platforms
+        updated.platforms,
+        updated
       );
       return;
     }
@@ -436,9 +437,11 @@ function WorkspaceApp() {
     const existingTimer = contentSaveTimers.current.get(updated.id);
     if (existingTimer) window.clearTimeout(existingTimer);
     const timerId = window.setTimeout(() => {
-      void persistReelContent(user.uid, updated);
       contentSaveTimers.current.delete(updated.id);
-    }, 550);
+      void persistReelContent(user.uid, updated).catch((error) => {
+        console.warn('Could not sync reel changes to cloud:', error);
+      });
+    }, 1000);
     contentSaveTimers.current.set(updated.id, timerId);
   };
 
@@ -545,7 +548,7 @@ function WorkspaceApp() {
     const updated: ReelRecord = { ...target, scheduledDate: date, scheduledTime: time };
     setReels((prev) => prev.map((r) => (r.id === reelId ? updated : r)));
     if (user) {
-      await persistReelSchedule(user.uid, reelId, date, time, updated.platforms);
+      await persistReelSchedule(user.uid, reelId, date, time, updated.platforms, updated);
     }
   };
 
@@ -573,7 +576,8 @@ function WorkspaceApp() {
             match.id,
             match.scheduledDate,
             match.scheduledTime,
-            match.platforms
+            match.platforms,
+            match
           );
         }
       }
@@ -603,7 +607,7 @@ function WorkspaceApp() {
     };
     setReels((prev) => prev.map((r) => (r.id === reelId ? updated : r)));
     if (user) {
-      await persistReelSchedule(user.uid, reelId, date, time, nextPlatforms);
+      await persistReelSchedule(user.uid, reelId, date, time, nextPlatforms, updated);
     }
   };
 
@@ -1225,7 +1229,10 @@ function WorkspaceApp() {
               </div>
             </div>
           ) : (
-            <div key={`${activeView}_${helpResetNonce}`} className="view-enter space-y-4">
+            <div
+              key={`${activeView}_${helpResetNonce}`}
+              className={activeView === 'analytics' ? 'space-y-4' : 'view-enter space-y-4'}
+            >
               <FeatureHelpBanner
                 guideId={`view_${activeView}` as FeatureGuideId}
                 compact

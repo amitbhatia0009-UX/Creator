@@ -80,7 +80,7 @@
         "platforms": { "type": "array", "description": "Target platforms (max 7)." },
         "approvalGranted": { "type": "boolean" },
         "reviewNote": { "type": "string", "maxLength": 400 },
-        "captionStyle": { "type": "object", "description": "Font style, size, placement, animation, aspectRatio, fitMode, focalX, focalY, videoScale (50-300), audioPreset, watermark." },
+        "captionStyle": { "type": "object", "description": "Font style, size, preset (10 styles including clean_box, box_highlight, highlight_active, bold_outline, outline_highlight, minimal_shadow, neon_glow, frosted_glass, accent_box, cinema_strip), placement, horizontalOffset (5-95), maxWidthPct (20-100), animation, aspectRatio, fitMode, focalX, focalY, videoScale (50-300), audioPreset, watermark, gradientEnabled, gradientColor (#RRGGBB), gradientPosition (top/bottom/left/right), gradientStyle (linear/soft/intense/radial/bar), gradientHeight (10-100), gradientWidth (10-100), gradientOpacity (0-100)." },
         "captions": { "type": "array", "description": "Timed caption segments (max 40)." },
         "views": { "type": "number" },
         "likes": { "type": "number" },

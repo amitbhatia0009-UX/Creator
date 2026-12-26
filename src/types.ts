@@ -1,3 +1,7 @@
+import type { GradientPosition, GradientStyle } from './lib/gradient';
+
+export type { GradientPosition, GradientStyle };
+
 export type SocialPlatform =
   | 'facebook'
   | 'mojo'
@@ -15,9 +19,15 @@ export type CaptionAlignment = 'left' | 'center' | 'right';
 
 export type CaptionPreset =
   | 'clean_box'
-  | 'bold_outline'
+  | 'box_highlight'
   | 'highlight_active'
-  | 'minimal_shadow';
+  | 'bold_outline'
+  | 'outline_highlight'
+  | 'minimal_shadow'
+  | 'neon_glow'
+  | 'frosted_glass'
+  | 'accent_box'
+  | 'cinema_strip';
 
 export type CaptionAnimation =
   | 'none'
@@ -75,6 +85,13 @@ export interface CaptionStyle {
   videoScale?: number; // 50 - 300 (%)
   brandWatermark?: string;
   audioPreset?: AudioPreset;
+  gradientEnabled?: boolean;
+  gradientColor?: string;
+  gradientPosition?: GradientPosition;
+  gradientStyle?: GradientStyle;
+  gradientHeight?: number; // 10 - 100 (%)
+  gradientWidth?: number; // 10 - 100 (%)
+  gradientOpacity?: number; // 0 - 100 (%)
 }
 
 export interface BrandTemplate {

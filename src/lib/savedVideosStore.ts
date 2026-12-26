@@ -23,10 +23,17 @@ export interface SavedVideoRecord {
   videoScale?: number;
   fitMode?: 'cover' | 'contain_blur';
   audioPreset?: AudioPreset;
-  captionStyle?: Pick<
-    CaptionStyle,
-    'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
-  >;
+  musicTrackId?: string;
+  musicVolume?: number;
+  duckingEnabled?: boolean;
+  duckLevel?: number;
+  voiceVolume?: number;
+  sfxVolume?: number;
+  captionStyle?: Partial<CaptionStyle> &
+    Pick<
+      CaptionStyle,
+      'fontSize' | 'textColor' | 'accentColor' | 'preset' | 'alignment' | 'verticalOffset' | 'brandWatermark'
+    >;
   captions?: CaptionSegment[];
   kept: boolean;
   sourceType: 'uploaded' | 'youtube' | 'thumbnail';

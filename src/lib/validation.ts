@@ -28,8 +28,25 @@ export function clampNumber(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(input: string): number {
+  return utf8Encoder.encode(input).byteLength;
+}
+
 export function sanitizeText(input: string, maxLength: number): string {
-  return String(input ?? '').trim().slice(0, maxLength);
+  const trimmed = String(input ?? '').trim();
+  if (maxLength <= 0 || trimmed.length === 0) return '';
+  if (utf8ByteLength(trimmed) <= maxLength) return trimmed;
+  let bytes = 0;
+  let out = '';
+  for (const ch of trimmed) {
+    const chBytes = utf8Encoder.encode(ch).byteLength;
+    if (bytes + chBytes > maxLength) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out.trimEnd();
 }
 
 export function sanitizePlatforms(platforms: unknown): SocialPlatform[] {
@@ -64,44 +81,94 @@ export function sanitizeCaptionStyle(style: Partial<CaptionStyle>): CaptionStyle
   const validRatios = ['9:16', '16:9', '1:1', '4:5'];
   const validAudio = ['off', 'studio_voice', 'podcast_warm', 'crisp_broadcast', 'noisy_room'];
 
+  const safe = style && typeof style === 'object' ? style : {};
+  const hasHorizontalOffset =
+    typeof safe.horizontalOffset === 'number' && Number.isFinite(safe.horizontalOffset);
+  const hasMaxWidthPct =
+    typeof safe.maxWidthPct === 'number' && Number.isFinite(safe.maxWidthPct);
+
+  const validPresets = [
+    'clean_box',
+    'box_highlight',
+    'highlight_active',
+    'bold_outline',
+    'outline_highlight',
+    'minimal_shadow',
+    'neon_glow',
+    'frosted_glass',
+    'accent_box',
+    'cinema_strip',
+  ] as const;
+
   return {
-    fontFamily: sanitizeText(style.fontFamily || '"Bebas Neue", sans-serif', 60) || '"Bebas Neue", sans-serif',
-    fontSize: clampNumber(Number(style.fontSize ?? 32), 14, 56),
+    fontFamily: sanitizeText(safe.fontFamily || '"Bebas Neue", sans-serif', 60) || '"Bebas Neue", sans-serif',
+    fontSize: clampNumber(Number(safe.fontSize ?? 32), 14, 56),
     placement:
-      style.placement === 'top' || style.placement === 'center' || style.placement === 'bottom'
-        ? style.placement
+      safe.placement === 'top' || safe.placement === 'center' || safe.placement === 'bottom'
+        ? safe.placement
         : 'bottom',
-    verticalOffset: clampNumber(Number(style.verticalOffset ?? 76), 5, 95),
+    verticalOffset: clampNumber(Number(safe.verticalOffset ?? 76), 5, 95),
+    ...(hasHorizontalOffset
+      ? { horizontalOffset: clampNumber(safe.horizontalOffset as number, 5, 95) }
+      : {}),
+    ...(hasMaxWidthPct
+      ? { maxWidthPct: clampNumber(safe.maxWidthPct as number, 20, 100) }
+      : {}),
     alignment:
-      style.alignment === 'left' || style.alignment === 'center' || style.alignment === 'right'
-        ? style.alignment
+      safe.alignment === 'left' || safe.alignment === 'center' || safe.alignment === 'right'
+        ? safe.alignment
         : 'center',
     preset:
-      style.preset === 'clean_box' ||
-      style.preset === 'bold_outline' ||
-      style.preset === 'highlight_active' ||
-      style.preset === 'minimal_shadow'
-        ? style.preset
+      safe.preset && (validPresets as readonly string[]).includes(safe.preset)
+        ? safe.preset
         : 'highlight_active',
-    textColor: HEX_REGEX.test(style.textColor || '') ? String(style.textColor) : '#FFFFFF',
-    accentColor: HEX_REGEX.test(style.accentColor || '') ? String(style.accentColor) : '#3B82F6',
+    textColor: HEX_REGEX.test(safe.textColor || '') ? String(safe.textColor) : '#FFFFFF',
+    accentColor: HEX_REGEX.test(safe.accentColor || '') ? String(safe.accentColor) : '#3B82F6',
     animation:
-      style.animation && validAnimations.includes(style.animation)
-        ? style.animation
+      safe.animation && validAnimations.includes(safe.animation)
+        ? safe.animation
         : 'pop',
     aspectRatio:
-      style.aspectRatio && validRatios.includes(style.aspectRatio)
-        ? style.aspectRatio
+      safe.aspectRatio && validRatios.includes(safe.aspectRatio)
+        ? safe.aspectRatio
         : '9:16',
-    fitMode: style.fitMode === 'contain_blur' ? 'contain_blur' : 'cover',
-    focalX: clampNumber(Number(style.focalX ?? 50), 0, 100),
-    focalY: clampNumber(Number(style.focalY ?? 45), 0, 100),
-    videoScale: clampNumber(Number(style.videoScale ?? 100), 50, 300),
-    brandWatermark: sanitizeText(style.brandWatermark || '', 60),
+    fitMode: safe.fitMode === 'contain_blur' ? 'contain_blur' : 'cover',
+    focalX: clampNumber(Number(safe.focalX ?? 50), 0, 100),
+    focalY: clampNumber(Number(safe.focalY ?? 45), 0, 100),
+    videoScale: clampNumber(Number(safe.videoScale ?? 100), 50, 300),
+    brandWatermark: sanitizeText(safe.brandWatermark || '', 60),
     audioPreset:
-      style.audioPreset && validAudio.includes(style.audioPreset)
-        ? style.audioPreset
+      safe.audioPreset && validAudio.includes(safe.audioPreset)
+        ? safe.audioPreset
         : 'studio_voice',
+    ...(typeof safe.gradientEnabled === 'boolean'
+      ? { gradientEnabled: safe.gradientEnabled }
+      : {}),
+    ...(typeof safe.gradientColor === 'string' && HEX_REGEX.test(safe.gradientColor)
+      ? { gradientColor: safe.gradientColor }
+      : {}),
+    ...(safe.gradientPosition === 'top' ||
+    safe.gradientPosition === 'bottom' ||
+    safe.gradientPosition === 'left' ||
+    safe.gradientPosition === 'right'
+      ? { gradientPosition: safe.gradientPosition }
+      : {}),
+    ...(safe.gradientStyle === 'linear' ||
+    safe.gradientStyle === 'soft' ||
+    safe.gradientStyle === 'intense' ||
+    safe.gradientStyle === 'radial' ||
+    safe.gradientStyle === 'bar'
+      ? { gradientStyle: safe.gradientStyle }
+      : {}),
+    ...(typeof safe.gradientHeight === 'number' && Number.isFinite(safe.gradientHeight)
+      ? { gradientHeight: clampNumber(safe.gradientHeight, 10, 100) }
+      : {}),
+    ...(typeof safe.gradientWidth === 'number' && Number.isFinite(safe.gradientWidth)
+      ? { gradientWidth: clampNumber(safe.gradientWidth, 10, 100) }
+      : {}),
+    ...(typeof safe.gradientOpacity === 'number' && Number.isFinite(safe.gradientOpacity)
+      ? { gradientOpacity: clampNumber(safe.gradientOpacity, 0, 100) }
+      : {}),
   };
 }
 

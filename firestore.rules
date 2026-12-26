@@ -102,6 +102,8 @@ service cloud.firestore {
           'fontSize',
           'placement',
           'verticalOffset',
+          'horizontalOffset',
+          'maxWidthPct',
           'alignment',
           'preset',
           'textColor',
@@ -113,7 +115,14 @@ service cloud.firestore {
           'focalY',
           'videoScale',
           'brandWatermark',
-          'audioPreset'
+          'audioPreset',
+          'gradientEnabled',
+          'gradientColor',
+          'gradientPosition',
+          'gradientStyle',
+          'gradientHeight',
+          'gradientWidth',
+          'gradientOpacity'
         ])
         && style.fontFamily is string
         && style.fontFamily.size() >= 1
@@ -126,10 +135,12 @@ service cloud.firestore {
         && style.verticalOffset is number
         && style.verticalOffset >= 5
         && style.verticalOffset <= 95
+        && (!('horizontalOffset' in style) || (style.horizontalOffset is number && style.horizontalOffset >= 5 && style.horizontalOffset <= 95))
+        && (!('maxWidthPct' in style) || (style.maxWidthPct is number && style.maxWidthPct >= 20 && style.maxWidthPct <= 100))
         && style.alignment is string
         && style.alignment in ['left', 'center', 'right']
         && style.preset is string
-        && style.preset in ['clean_box', 'bold_outline', 'highlight_active', 'minimal_shadow']
+        && style.preset in ['clean_box', 'box_highlight', 'bold_outline', 'outline_highlight', 'highlight_active', 'minimal_shadow', 'neon_glow', 'frosted_glass', 'accent_box', 'cinema_strip']
         && style.textColor is string
         && style.textColor.matches('^#[0-9a-fA-F]{6}$')
         && style.accentColor is string
@@ -141,7 +152,14 @@ service cloud.firestore {
         && (!('focalY' in style) || (style.focalY is number && style.focalY >= 0 && style.focalY <= 100))
         && (!('videoScale' in style) || (style.videoScale is number && style.videoScale >= 50 && style.videoScale <= 300))
         && (!('brandWatermark' in style) || (style.brandWatermark is string && style.brandWatermark.size() <= 60))
-        && (!('audioPreset' in style) || (style.audioPreset is string && style.audioPreset in ['off', 'studio_voice', 'podcast_warm', 'crisp_broadcast', 'noisy_room']));
+        && (!('audioPreset' in style) || (style.audioPreset is string && style.audioPreset in ['off', 'studio_voice', 'podcast_warm', 'crisp_broadcast', 'noisy_room']))
+        && (!('gradientEnabled' in style) || style.gradientEnabled is bool)
+        && (!('gradientColor' in style) || (style.gradientColor is string && style.gradientColor.matches('^#[0-9a-fA-F]{6}$')))
+        && (!('gradientPosition' in style) || (style.gradientPosition is string && style.gradientPosition in ['top', 'bottom', 'left', 'right']))
+        && (!('gradientStyle' in style) || (style.gradientStyle is string && style.gradientStyle in ['linear', 'soft', 'intense', 'radial', 'bar']))
+        && (!('gradientHeight' in style) || (style.gradientHeight is number && style.gradientHeight >= 10 && style.gradientHeight <= 100))
+        && (!('gradientWidth' in style) || (style.gradientWidth is number && style.gradientWidth >= 10 && style.gradientWidth <= 100))
+        && (!('gradientOpacity' in style) || (style.gradientOpacity is number && style.gradientOpacity >= 0 && style.gradientOpacity <= 100));
     }
 
     function isValidBrandTemplate(data, userId) {
@@ -355,7 +373,7 @@ service cloud.firestore {
         && (
           incoming().diff(existing()).affectedKeys().hasOnly([
             'title', 'hook', 'description', 'startSec', 'endSec', 'durationSec',
-            'captionStyle', 'captions', 'updatedAt'
+            'thumbnailUrl', 'captionStyle', 'captions', 'updatedAt'
           ]) ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'scheduledDate', 'scheduledTime', 'platforms', 'updatedAt'

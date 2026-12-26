@@ -16,6 +16,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   PLATFORM_META,
@@ -150,6 +151,16 @@ const PLATFORM_SETUP_INFO: Record<
   },
 };
 
+const PLATFORM_UPLOAD_URLS: Record<SocialPlatform, { label: string; url: string }> = {
+  facebook: { label: 'Meta Business Suite', url: 'https://business.facebook.com/latest/reels_composer' },
+  mojo: { label: 'Moj Creator', url: 'https://mojapp.in/' },
+  instagram: { label: 'Instagram', url: 'https://www.instagram.com/' },
+  youtube: { label: 'YouTube Studio', url: 'https://studio.youtube.com/' },
+  tiktok: { label: 'TikTok Upload', url: 'https://www.tiktok.com/upload' },
+  linkedin: { label: 'LinkedIn', url: 'https://www.linkedin.com/feed/' },
+  snapchat: { label: 'Snapchat', url: 'https://my.snapchat.com/' },
+};
+
 function GoogleMark() {
   return (
     <svg viewBox="0 0 48 48" className="w-4 h-4 shrink-0" aria-hidden="true">
@@ -204,6 +215,7 @@ export function PlatformsView({
   const [connectingProvider, setConnectingProvider] = useState<SocialOAuthProvider | null>(null);
   const [providerErrors, setProviderErrors] = useState<Partial<Record<SocialOAuthProvider, string>>>({});
   const [openSetupGuide, setOpenSetupGuide] = useState(true);
+  const [showAdminSetup, setShowAdminSetup] = useState(false);
   const [openCardSetup, setOpenCardSetup] = useState<Partial<Record<SocialPlatform, boolean>>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -216,6 +228,10 @@ export function PlatformsView({
   const [showYtFixGuide, setShowYtFixGuide] = useState(false);
   const [credentialList, setCredentialList] = useState<PlatformCredentialStatus[]>([]);
   const [configModalPlatform, setConfigModalPlatform] = useState<SocialPlatform | null>(null);
+  const [quickUploadState, setQuickUploadState] = useState<{
+    platform: SocialPlatform;
+    reel: ReelRecord | null;
+  } | null>(null);
 
   const credentialsByPlatform = useMemo(() => {
     const map = new Map<SocialPlatform, PlatformCredentialStatus>();
@@ -359,11 +375,18 @@ export function PlatformsView({
       const result = await requestSocialAuthUrl(provider);
       if (!result.url) {
         setConnectingProvider(null);
-        setOpenCardSetup((prev) => ({ ...prev, [provider]: true }));
-        setProviderErrors((prev) => ({
-          ...prev,
-          [provider]: result.error || `Setup required before connecting ${PLATFORM_META[provider].label}.`,
-        }));
+        if (showAdminSetup) {
+          setOpenCardSetup((prev) => ({ ...prev, [provider]: true }));
+          setProviderErrors((prev) => ({
+            ...prev,
+            [provider]: result.error || `Admin setup required before connecting ${PLATFORM_META[provider].label}.`,
+          }));
+        } else {
+          setQuickUploadState({
+            platform: provider,
+            reel: queueReels[0] ?? reels[0] ?? null,
+          });
+        }
         return;
       }
 
@@ -493,7 +516,7 @@ export function PlatformsView({
             Platforms
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Connect Facebook, Mojo, Instagram, YouTube, TikTok, LinkedIn, and Snapchat. Every reel requires manual approval before upload.
+            Sign in directly with each platform&apos;s official login popup—no Client ID or Secret keys required for creators.
           </p>
         </div>
 
@@ -504,7 +527,20 @@ export function PlatformsView({
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
             <BookOpen className="w-3.5 h-3.5 text-blue-600" />
-            {openSetupGuide ? 'Hide setup guide' : 'How to connect apps'}
+            {openSetupGuide ? 'Hide help' : 'How it works'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAdminSetup((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border cursor-pointer transition-colors ${
+              showAdminSetup
+                ? 'border-blue-600 bg-blue-50 text-blue-700'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            {showAdminSetup ? 'Hide admin setup' : 'Admin setup'}
           </button>
 
           {stats.approvalProtected < stats.total && (
@@ -598,16 +634,16 @@ export function PlatformsView({
         </div>
       </div>
 
-      {/* How to connect apps guide */}
-      {openSetupGuide && (
-        <section className="bg-slate-900 text-slate-100 rounded-2xl p-6 space-y-5 shadow-sm">
+      {/* Friendly Creator Guide */}
+      {openSetupGuide && !showAdminSetup && (
+        <section className="bg-slate-900 text-slate-100 rounded-2xl p-6 space-y-4 shadow-sm">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-white">
-                How to connect your social media apps for approved reel uploads
+                Easy, safe social account connection for creators
               </h2>
-              <p className="text-xs text-slate-300 mt-1">
-                Follow these 4 steps once per platform. Credentials stay strictly server-side in Settings &gt; Secrets.
+              <p className="text-xs text-slate-300 mt-1 max-w-2xl">
+                For your account safety, we never ask for your social media passwords inside this app. Instead, sign in directly on each platform&apos;s own official login window—no technical keys needed.
               </p>
             </div>
             <button
@@ -616,6 +652,50 @@ export function PlatformsView({
               className="text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
             >
               Collapse
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
+              <p className="font-bold text-blue-300">1. Official sign-in popup</p>
+              <p className="text-slate-300 leading-relaxed">
+                Click <span className="font-semibold text-white">Connect</span> on any ready platform (such as YouTube) and log in with your regular email and password directly on that platform&apos;s official screen.
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
+              <p className="font-bold text-emerald-300">2. Manual approval first</p>
+              <p className="text-slate-300 leading-relaxed">
+                Nothing uploads automatically. Review and approve each reel in <span className="font-semibold text-white">Approvals</span> before scheduling or posting.
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
+              <p className="font-bold text-amber-300">3. Quick upload anytime</p>
+              <p className="text-slate-300 leading-relaxed">
+                If a platform isn&apos;t linked for direct posting yet, click <span className="font-semibold text-white">Quick upload</span> to copy your caption and hashtags and open the official upload page in one click.
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Admin-only App Owner Setup Guide */}
+      {showAdminSetup && (
+        <section className="bg-slate-900 text-slate-100 rounded-2xl p-6 space-y-5 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-white">
+                Admin setup — configure once for all users
+              </h2>
+              <p className="text-xs text-slate-300 mt-1">
+                Only the app owner does this once so everyday creators can sign in directly with a single click. Secrets stay strictly server-side.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAdminSetup(false)}
+              className="text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+            >
+              Hide
             </button>
           </div>
 
@@ -637,13 +717,13 @@ export function PlatformsView({
               <p className="text-slate-300 leading-relaxed">
                 Add each platform&apos;s <span className="font-mono text-white">CLIENT_ID</span> and{' '}
                 <span className="font-mono text-white">CLIENT_SECRET</span> inside{' '}
-                <span className="font-semibold text-white">Settings &gt; Secrets</span>, then click Connect.
+                <span className="font-semibold text-white">Settings &gt; Secrets</span>, or use Configure keys on each card.
               </p>
             </div>
             <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5">
-              <p className="font-bold text-emerald-300">4. Approve &amp; schedule</p>
+              <p className="font-bold text-emerald-300">4. Creators sign in easily</p>
               <p className="text-slate-300 leading-relaxed">
-                No reel can upload automatically. Approve it manually in <span className="font-semibold text-white">Approvals</span>, pick date/time below, and run upload when due.
+                Once saved, regular users never see keys—they just click Connect and sign in with their own account on the official popup.
               </p>
             </div>
           </div>
@@ -706,7 +786,7 @@ export function PlatformsView({
                         </span>
                       ) : (
                         <span className={isSocialLive ? 'text-emerald-700 font-semibold' : social?.configured ? 'text-blue-700 font-medium' : 'text-slate-500'}>
-                          {isSocialLive ? 'Connected' : social?.configured ? 'Ready to connect' : 'Setup needed'}
+                          {isSocialLive ? 'Connected' : social?.configured ? 'One-click login ready' : 'Quick upload ready'}
                         </span>
                       )}
                     </p>
@@ -770,7 +850,7 @@ export function PlatformsView({
                         Disconnect
                       </button>
                     </div>
-                  ) : (
+                  ) : social?.configured || showAdminSetup ? (
                     <button
                       type="button"
                       disabled={isSocialConnecting}
@@ -779,6 +859,20 @@ export function PlatformsView({
                     >
                       {isSocialConnecting && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-500" />}
                       {isSocialConnecting ? 'Connecting...' : CONNECT_LABEL[oauthProvider]}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setQuickUploadState({
+                          platform: oauthProvider,
+                          reel: queueReels[0] ?? reels[0] ?? null,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.06)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-blue-600" />
+                      Quick upload
                     </button>
                   )
                 ) : null}
@@ -984,33 +1078,58 @@ export function PlatformsView({
                 </button>
               </div>
 
-              {/* Expandable Connection Guide & Quick Credential Modal Trigger */}
-              <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setOpenCardSetup((prev) => ({ ...prev, [conn.platform]: !prev[conn.platform] }))
-                  }
-                  aria-expanded={isExpanded}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 cursor-pointer"
-                >
-                  <span>How to connect</span>
-                  {isExpanded ? <ChevronUp className="w-3.5 h-3.5 text-slate-400" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-400" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfigModalPlatform(conn.platform)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-[11px] font-semibold text-slate-700 hover:text-blue-700 cursor-pointer transition-colors"
-                >
-                  <KeyRound className="w-3 h-3" />
-                  {credentialsByPlatform.get(conn.platform)?.hasClientId &&
-                  credentialsByPlatform.get(conn.platform)?.hasClientSecret
-                    ? 'Edit keys'
-                    : 'Configure keys'}
-                </button>
-              </div>
+              {/* Creator-friendly footer OR Admin key configuration */}
+              {showAdminSetup ? (
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenCardSetup((prev) => ({ ...prev, [conn.platform]: !prev[conn.platform] }))
+                    }
+                    aria-expanded={isExpanded}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 hover:text-slate-900 py-1 cursor-pointer"
+                  >
+                    <span>Admin details</span>
+                    {isExpanded ? <ChevronUp className="w-3.5 h-3.5 text-slate-400" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-400" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfigModalPlatform(conn.platform)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-[11px] font-semibold text-slate-700 hover:text-blue-700 cursor-pointer transition-colors"
+                  >
+                    <KeyRound className="w-3 h-3" />
+                    {credentialsByPlatform.get(conn.platform)?.hasClientId &&
+                    credentialsByPlatform.get(conn.platform)?.hasClientSecret
+                      ? 'Edit keys'
+                      : 'Configure keys'}
+                  </button>
+                </div>
+              ) : (
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-500">
+                    {isLive
+                      ? 'Ready for direct posting'
+                      : isYouTube || social?.configured
+                        ? 'Log in safely on the official popup'
+                        : 'Copy caption & open official uploader'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setQuickUploadState({
+                        platform: conn.platform,
+                        reel: queueReels[0] ?? reels[0] ?? null,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 whitespace-nowrap cursor-pointer"
+                  >
+                    Upload helper
+                    <ExternalLink className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
 
-              {isExpanded && (
+              {showAdminSetup && isExpanded && (
                   <div className="mt-2.5 rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2.5 text-xs text-slate-700">
                     <p className="leading-relaxed">{setup.note}</p>
 
@@ -1274,6 +1393,134 @@ export function PlatformsView({
           </div>
         )}
       </section>
+
+      {/* Friendly Quick Upload Helper Modal for non-technical users */}
+      {quickUploadState && (() => {
+        const targetPlatform = quickUploadState.platform;
+        const meta = PLATFORM_META[targetPlatform];
+        const uploadSite = PLATFORM_UPLOAD_URLS[targetPlatform];
+        const conn = platforms.find((p) => p.platform === targetPlatform);
+        const reel = quickUploadState.reel;
+        const captionWithTags = [
+          reel?.description?.trim() || reel?.hook?.trim() || '',
+          conn?.defaultHashtags?.trim() || '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Quick upload to ${meta.label}`}
+            onClick={() => setQuickUploadState(null)}
+            className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden"
+            >
+              <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-slate-100">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">
+                    Post to {meta.label}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-1">
+                    For your account safety, we never ask for your {meta.label} password here. Copy your text below, open {uploadSite.label}, sign in directly there, and upload your saved reel video.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickUploadState(null)}
+                  aria-label="Close upload helper"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-4">
+                {reels.length > 0 && (
+                  <label className="block">
+                    <span className="text-xs font-semibold text-slate-700">Choose reel</span>
+                    <select
+                      value={reel?.id || ''}
+                      onChange={(e) => {
+                        const found = reels.find((r) => r.id === e.target.value) ?? null;
+                        setQuickUploadState({ platform: targetPlatform, reel: found });
+                      }}
+                      className="mt-1 w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900"
+                    >
+                      {reels.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.title}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {reel && (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-700">Title</span>
+                        <button
+                          type="button"
+                          onClick={() => copyText('qu_title', reel.title)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                        >
+                          {copiedKey === 'qu_title' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedKey === 'qu_title' ? 'Copied' : 'Copy title'}
+                        </button>
+                      </div>
+                      <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs font-medium text-slate-800">
+                        {reel.title}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-700">Caption &amp; hashtags</span>
+                        <button
+                          type="button"
+                          onClick={() => copyText('qu_caption', captionWithTags)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                        >
+                          {copiedKey === 'qu_caption' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedKey === 'qu_caption' ? 'Copied' : 'Copy caption'}
+                        </button>
+                      </div>
+                      <div className="px-3 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 whitespace-pre-wrap max-h-36 overflow-y-auto studio-scroll">
+                        {captionWithTags || 'No caption added yet.'}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setQuickUploadState(null)}
+                    className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    Done
+                  </button>
+                  <a
+                    href={uploadSite.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+                  >
+                    Open {uploadSite.label}
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       <PlatformConnectModal
         open={configModalPlatform !== null}

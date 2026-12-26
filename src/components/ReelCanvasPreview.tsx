@@ -8,6 +8,7 @@ import {
   type ReelRecord,
 } from '../types';
 import { formatTimecode } from '../lib/validation';
+import { computeGradientCss, extractGradientConfig } from '../lib/gradient';
 import { ensureRunningAudioChain, getExistingAudioChain } from '../lib/audioMaster';
 import { isReelCaptionsVisible, setReelCaptionsVisible } from '../lib/captionPrefs';
 import {
@@ -23,6 +24,18 @@ import {
   readReelMixerPrefs,
   type ReelMixerPrefs,
 } from '../lib/customSfxStore';
+import {
+  getDuckAttackMs,
+  isCustomMusicId,
+  readReelMusicPrefs,
+  resolveMusicBlobForExport,
+  startCustomMusicPlayback,
+  startMusicPlayback,
+  stripCustomMusicPrefix,
+  type MusicPlaybackHandle,
+  type ReelMusicPrefs,
+} from '../lib/backgroundMusic';
+import { getCustomMusicBlob } from '../lib/customMusicStore';
 import type { BrollClip } from '../lib/brollStore';
 import type { TimelineAudioClip, TimelineVideoClip } from '../lib/timelineClipsStore';
 import { getVideoExtension, type SavedVideoRecord } from '../lib/savedVideosStore';
@@ -128,6 +141,8 @@ interface ReelCanvasPreviewProps {
   onRemoveVisualMedia?: (reelId: string) => Promise<void> | void;
   sfxPrefs?: ReelSfxPrefs;
   mixerPrefs?: ReelMixerPrefs;
+  musicPrefs?: ReelMusicPrefs;
+  customMusicBlobs?: Record<string, Blob>;
   customSfxBlobs?: Record<string, Blob>;
   brollClips?: BrollClip[];
   timelineVideoClips?: TimelineVideoClip[];
@@ -168,6 +183,8 @@ export function ReelCanvasPreview({
   onRemoveVisualMedia,
   sfxPrefs,
   mixerPrefs,
+  musicPrefs,
+  customMusicBlobs,
   customSfxBlobs,
   brollClips = EMPTY_BROLL_CLIPS,
   timelineVideoClips = EMPTY_VIDEO_CLIPS,
@@ -230,12 +247,17 @@ export function ReelCanvasPreview({
     () => mixerPrefs ?? readReelMixerPrefs(reel.id),
     [mixerPrefs, reel.id]
   );
+  const effectiveMusicPrefs = useMemo(
+    () => musicPrefs ?? readReelMusicPrefs(reel.id),
+    [musicPrefs, reel.id]
+  );
   const sfxCues = useMemo(
     () => buildAutoSfxCues(reel.captions, duration, effectiveSfxPrefs),
     [reel.captions, duration, effectiveSfxPrefs]
   );
   const firedSfxIdsRef = useRef<Set<string>>(new Set());
   const lastSfxTimeRef = useRef<number>(0);
+  const musicHandleRef = useRef<MusicPlaybackHandle | null>(null);
 
   const youtubeVideoId = useMemo(
     () => (!reel.localVideoUrl ? extractYouTubeIdFromThumbnail(reel.thumbnailUrl) : null),
@@ -331,6 +353,10 @@ export function ReelCanvasPreview({
   const cacheKey = `${reel.id}:${narrationScript}`;
   const cachedOrDubbedVoice = reel.dubbedAudioUrl || generatedVoiceUrl || narrationCache.get(cacheKey) || '';
   const effectiveVoiceUrl = captionVoiceEnabled ? cachedOrDubbedVoice : '';
+  const activeDuckFactor =
+    effectiveVoiceUrl && effectiveMusicPrefs.duckingEnabled
+      ? Math.max(0.05, Math.min(0.95, effectiveMusicPrefs.duckLevel))
+      : 1;
 
   const sendYouTubeCommand = useCallback((func: string, args: unknown[] = []) => {
     const win = ytIframeRef.current?.contentWindow;
@@ -466,11 +492,10 @@ export function ReelCanvasPreview({
     return () => window.removeEventListener('message', handleMessage);
   }, [hasYouTubeVideo, reel.startSec, duration, effectiveVoiceUrl, sendYouTubeCommand]);
 
-  // Keep native video, YouTube embed, & caption voiceover volume/mute synced with Audio mixer sliders
+  // Keep native video, YouTube embed, & caption voiceover volume/mute synced with Audio mixer & ducking sliders
   useEffect(() => {
     const safeVol = Math.max(0, Math.min(1, volume));
-    const duckFactor = effectiveVoiceUrl ? 0.28 : 1;
-    const sourceVol = Math.max(0, Math.min(1, safeVol * effectiveMixerPrefs.sourceVolume * duckFactor));
+    const sourceVol = Math.max(0, Math.min(1, safeVol * effectiveMixerPrefs.sourceVolume * activeDuckFactor));
     const voiceVol = Math.max(0, Math.min(1, safeVol * effectiveMixerPrefs.voiceVolume));
 
     if (videoRef.current) {
@@ -488,7 +513,7 @@ export function ReelCanvasPreview({
   }, [
     volume,
     isMuted,
-    effectiveVoiceUrl,
+    activeDuckFactor,
     captionVoiceEnabled,
     hasYouTubeVideo,
     ytReady,
@@ -496,6 +521,80 @@ export function ReelCanvasPreview({
     reel.localVideoUrl,
     effectiveMixerPrefs.sourceVolume,
     effectiveMixerPrefs.voiceVolume,
+  ]);
+
+  const musicVolumeRef = useRef(0);
+  const musicDuckAttackRef = useRef(180);
+  musicVolumeRef.current = isMuted
+    ? 0
+    : Math.max(0, Math.min(1.5, Math.max(0, Math.min(1, volume)) * effectiveMixerPrefs.musicVolume * activeDuckFactor));
+  musicDuckAttackRef.current = getDuckAttackMs(effectiveMusicPrefs.duckSmoothness);
+
+  // Start/stop looping background music track (built-in beat or user-uploaded audio) synced to preview playback
+  useEffect(() => {
+    const trackId = effectiveMusicPrefs.trackId;
+    if (!isPlaying || trackId === 'none') {
+      if (musicHandleRef.current) {
+        musicHandleRef.current.stop();
+        musicHandleRef.current = null;
+      }
+      return;
+    }
+    let cancelled = false;
+    const launch = async () => {
+      let handle: MusicPlaybackHandle | null = null;
+      if (isCustomMusicId(trackId)) {
+        const rawId = stripCustomMusicPrefix(trackId);
+        const blob = customMusicBlobs?.[rawId] ?? (await getCustomMusicBlob(rawId).catch(() => null));
+        if (cancelled || !blob) return;
+        handle = await startCustomMusicPlayback(blob, {
+          volume: musicVolumeRef.current,
+          loop: true,
+        });
+      } else {
+        handle = await startMusicPlayback(trackId, {
+          volume: musicVolumeRef.current,
+          loop: true,
+        });
+      }
+      if (cancelled) {
+        handle?.stop();
+        return;
+      }
+      if (musicHandleRef.current) {
+        musicHandleRef.current.stop();
+      }
+      musicHandleRef.current = handle;
+      // Re-apply latest volume in case sliders moved while buffer rendered
+      handle?.setVolume(musicVolumeRef.current, musicDuckAttackRef.current);
+    };
+
+    void launch().catch(() => {
+      // ignore audio init errors when blocked
+    });
+
+    return () => {
+      cancelled = true;
+      if (musicHandleRef.current) {
+        musicHandleRef.current.stop();
+        musicHandleRef.current = null;
+      }
+    };
+  }, [isPlaying, effectiveMusicPrefs.trackId, customMusicBlobs]);
+
+  // Smoothly ramp live background beat volume when mixer or ducking controls change
+  useEffect(() => {
+    if (!musicHandleRef.current) return;
+    const targetBeatVol = isMuted
+      ? 0
+      : Math.max(0, Math.min(1.5, Math.max(0, Math.min(1, volume)) * effectiveMixerPrefs.musicVolume * activeDuckFactor));
+    musicHandleRef.current.setVolume(targetBeatVol, getDuckAttackMs(effectiveMusicPrefs.duckSmoothness));
+  }, [
+    isMuted,
+    volume,
+    effectiveMixerPrefs.musicVolume,
+    activeDuckFactor,
+    effectiveMusicPrefs.duckSmoothness,
   ]);
 
   // Update existing Web Audio mastering preset (never create AudioContext outside a user gesture,
@@ -859,7 +958,8 @@ export function ReelCanvasPreview({
             voiceUrl = await ensureVoiceoverUrl();
           }
           if (voiceUrl && dubAudioRef.current) {
-            videoRef.current.volume = safeVol * 0.28;
+            const duck = effectiveMusicPrefs.duckingEnabled ? effectiveMusicPrefs.duckLevel : 1;
+            videoRef.current.volume = safeVol * duck;
             const ratio = Math.max(0, Math.min(1, (videoRef.current.currentTime - safeStart) / duration));
             playVoiceAudioElement(dubAudioRef.current, voiceUrl, ratio);
           } else {
@@ -909,8 +1009,9 @@ export function ReelCanvasPreview({
         }
       }
 
+      const ytDuck = voiceUrl && effectiveMusicPrefs.duckingEnabled ? effectiveMusicPrefs.duckLevel : 1;
       sendYouTubeCommand('seekTo', [targetSec, true]);
-      sendYouTubeCommand('setVolume', [Math.round(safeVol * (voiceUrl ? 0.28 : 1) * 100)]);
+      sendYouTubeCommand('setVolume', [Math.round(safeVol * effectiveMixerPrefs.sourceVolume * ytDuck * 100)]);
       sendYouTubeCommand(isMuted ? 'mute' : 'unMute');
       sendYouTubeCommand('playVideo');
 
@@ -1126,6 +1227,10 @@ export function ReelCanvasPreview({
         videoRef.current && videoRef.current.readyState >= 1
           ? getSafeStartSec(videoRef.current.duration, reel.startSec || 0, duration)
           : reel.startSec || 0;
+      const customMusicBlob = await resolveMusicBlobForExport(
+        effectiveMusicPrefs.trackId,
+        async (rawId) => customMusicBlobs?.[rawId] ?? (await getCustomMusicBlob(rawId).catch(() => null))
+      );
       const serverOut = await renderReelViaServer({
         sourceBlob,
         voiceBlob,
@@ -1133,6 +1238,10 @@ export function ReelCanvasPreview({
         sourceVolume: effectiveMixerPrefs.sourceVolume,
         voiceVolume: effectiveMixerPrefs.voiceVolume,
         musicVolume: effectiveMixerPrefs.musicVolume,
+        musicTrackId: effectiveMusicPrefs.trackId,
+        duckingEnabled: effectiveMusicPrefs.duckingEnabled,
+        duckLevel: effectiveMusicPrefs.duckLevel,
+        customMusicBlob,
         customSfxBlob,
         sfxCues: sfxCuePayload,
         sfxVolume: effectiveMixerPrefs.sfxVolume,
@@ -1149,15 +1258,7 @@ export function ReelCanvasPreview({
         audioPreset,
         burnCaptions: shouldBurnCaptions,
         format: preferredFormat,
-        captionStyle: {
-          fontSize: style.fontSize,
-          textColor: style.textColor,
-          accentColor: style.accentColor,
-          preset: style.preset,
-          alignment: style.alignment,
-          verticalOffset: style.verticalOffset,
-          brandWatermark: style.brandWatermark,
-        },
+        captionStyle: { ...style },
         captions: reel.captions,
         onProgress: (msg) => setExportStatus(msg),
       });
@@ -1186,12 +1287,20 @@ export function ReelCanvasPreview({
       }
       const activeCardCues = sfxCues.filter((c) => !c.muted && !isCustomSfxId(c.sfxId));
       const sfxCuePayload = activeCardCues.map((c) => ({ sfxId: c.sfxId, triggerSec: c.triggerSec }));
+      const customCardMusicBlob = await resolveMusicBlobForExport(
+        effectiveMusicPrefs.trackId,
+        async (rawId) => customMusicBlobs?.[rawId] ?? (await getCustomMusicBlob(rawId).catch(() => null))
+      );
       const cardOut = await renderCardViaServer({
         thumbnailUrl: reel.thumbnailUrl,
         voiceBlob,
         overlayNoDuck: !voiceBlob && sfxCuePayload.length > 0,
         voiceVolume: effectiveMixerPrefs.voiceVolume,
         musicVolume: effectiveMixerPrefs.musicVolume,
+        musicTrackId: effectiveMusicPrefs.trackId,
+        duckingEnabled: effectiveMusicPrefs.duckingEnabled,
+        duckLevel: effectiveMusicPrefs.duckLevel,
+        customMusicBlob: customCardMusicBlob,
         sfxCues: sfxCuePayload,
         sfxVolume: effectiveMixerPrefs.sfxVolume,
         width,
@@ -1203,15 +1312,7 @@ export function ReelCanvasPreview({
         fitMode,
         burnCaptions: shouldBurnCaptions,
         format: preferredFormat,
-        captionStyle: {
-          fontSize: style.fontSize,
-          textColor: style.textColor,
-          accentColor: style.accentColor,
-          preset: style.preset,
-          alignment: style.alignment,
-          verticalOffset: style.verticalOffset,
-          brandWatermark: style.brandWatermark,
-        },
+        captionStyle: { ...style },
         captions: reel.captions,
       });
       return {
@@ -1282,6 +1383,11 @@ export function ReelCanvasPreview({
           : null;
       const overlayNoDuck = !voiceBlob && (sfxCuePayload.length > 0 || Boolean(customSfxExportBlob));
 
+      const customMusicExportBlob = await resolveMusicBlobForExport(
+        effectiveMusicPrefs.trackId,
+        async (rawId) => customMusicBlobs?.[rawId] ?? (await getCustomMusicBlob(rawId).catch(() => null))
+      );
+
       // Direct staged path for YouTube/sample reels (zero browser re-upload, smooth zoompan motion + audio)
       if (!reel.localVideoUrl) {
         setExportStatus(
@@ -1294,6 +1400,10 @@ export function ReelCanvasPreview({
             overlayNoDuck,
             voiceVolume: effectiveMixerPrefs.voiceVolume,
             musicVolume: effectiveMixerPrefs.musicVolume,
+            musicTrackId: effectiveMusicPrefs.trackId,
+            duckingEnabled: effectiveMusicPrefs.duckingEnabled,
+            duckLevel: effectiveMusicPrefs.duckLevel,
+            customMusicBlob: customMusicExportBlob,
             sfxCues: sfxCuePayload,
             sfxVolume: effectiveMixerPrefs.sfxVolume,
             width: targetDims.width,
@@ -1305,15 +1415,7 @@ export function ReelCanvasPreview({
             fitMode,
             burnCaptions: shouldBurnCaptions,
             format: requestedFormat,
-            captionStyle: {
-              fontSize: style.fontSize,
-              textColor: style.textColor,
-              accentColor: style.accentColor,
-              preset: style.preset,
-              alignment: style.alignment,
-              verticalOffset: style.verticalOffset,
-              brandWatermark: style.brandWatermark,
-            },
+            captionStyle: { ...style },
             captions: reel.captions,
           },
           `${baseFilename}.${requestedFormat}`
@@ -1378,6 +1480,10 @@ export function ReelCanvasPreview({
           sourceVolume: effectiveMixerPrefs.sourceVolume,
           voiceVolume: effectiveMixerPrefs.voiceVolume,
           musicVolume: effectiveMixerPrefs.musicVolume,
+          musicTrackId: effectiveMusicPrefs.trackId,
+          duckingEnabled: effectiveMusicPrefs.duckingEnabled,
+          duckLevel: effectiveMusicPrefs.duckLevel,
+          customMusicBlob: customMusicExportBlob,
           customSfxBlob: customSfxExportBlob,
           sfxCues: sfxCuePayload,
           sfxVolume: effectiveMixerPrefs.sfxVolume,
@@ -1394,15 +1500,7 @@ export function ReelCanvasPreview({
           audioPreset,
           burnCaptions: shouldBurnCaptions,
           format: requestedFormat,
-          captionStyle: {
-            fontSize: style.fontSize,
-            textColor: style.textColor,
-            accentColor: style.accentColor,
-            preset: style.preset,
-            alignment: style.alignment,
-            verticalOffset: style.verticalOffset,
-            brandWatermark: style.brandWatermark,
-          },
+          captionStyle: { ...style },
           captions: reel.captions,
           onProgress: (msg) => setExportStatus(msg),
         },
@@ -1467,15 +1565,13 @@ export function ReelCanvasPreview({
         videoScale,
         fitMode,
         audioPreset,
-        captionStyle: {
-          fontSize: style.fontSize,
-          textColor: style.textColor,
-          accentColor: style.accentColor,
-          preset: style.preset,
-          alignment: style.alignment,
-          verticalOffset: style.verticalOffset,
-          brandWatermark: style.brandWatermark,
-        },
+        musicTrackId: effectiveMusicPrefs.trackId,
+        musicVolume: effectiveMixerPrefs.musicVolume,
+        duckingEnabled: effectiveMusicPrefs.duckingEnabled,
+        duckLevel: effectiveMusicPrefs.duckLevel,
+        voiceVolume: effectiveMixerPrefs.voiceVolume,
+        sfxVolume: effectiveMixerPrefs.sfxVolume,
+        captionStyle: { ...style },
         captions: reel.captions,
         kept: false,
         sourceType: hasUploadedVideo ? 'uploaded' : hasYouTubeVideo ? 'youtube' : 'thumbnail',
@@ -1558,11 +1654,26 @@ export function ReelCanvasPreview({
             if (thisIdx >= visibleWordLimit) return null;
             const clean = word.replace(/[^a-zA-Z0-9'-]/g, '').toLowerCase();
             const isKaraokeActive = animation === 'karaoke' && thisIdx === karaokeIdx;
+            const wordHighlightPresets = new Set([
+              'highlight_active',
+              'box_highlight',
+              'outline_highlight',
+              'frosted_glass',
+              'cinema_strip',
+            ]);
             const isEmphasized =
-              (style.preset === 'highlight_active' && emphasis && clean === emphasis) ||
+              (wordHighlightPresets.has(style.preset) && emphasis && clean === emphasis) ||
               isKaraokeActive;
+            const isNeonEmphasis = style.preset === 'neon_glow' && emphasis && clean === emphasis;
             const isKaraokeFuture = animation === 'karaoke' && isPlaying && thisIdx > karaokeIdx;
             const isWave = animation === 'wave';
+
+            const accentHex = (style.accentColor || '#2563EB').replace('#', '');
+            const ar = parseInt(accentHex.slice(0, 2), 16) || 0;
+            const ag = parseInt(accentHex.slice(2, 4), 16) || 0;
+            const ab = parseInt(accentHex.slice(4, 6), 16) || 0;
+            const accentLum = (0.299 * ar + 0.587 * ag + 0.114 * ab) / 255;
+            const onAccentColor = accentLum > 0.62 ? '#0F172A' : '#FFFFFF';
 
             return (
               <span
@@ -1572,7 +1683,14 @@ export function ReelCanvasPreview({
                 } ${isWave ? 'caption-word-wave inline-block' : ''}`}
                 style={{
                   backgroundColor: isEmphasized ? style.accentColor : undefined,
-                  color: isEmphasized ? '#FFFFFF' : undefined,
+                  color: isEmphasized
+                    ? onAccentColor
+                    : isNeonEmphasis
+                      ? style.accentColor
+                      : undefined,
+                  textShadow: isNeonEmphasis
+                    ? `0 0 8px ${style.accentColor}, 0 0 18px ${style.accentColor}`
+                    : undefined,
                   opacity: isKaraokeFuture ? 0.55 : 1,
                   animationDelay: isWave ? `${thisIdx * 70}ms` : undefined,
                 }}
@@ -1588,19 +1706,43 @@ export function ReelCanvasPreview({
     });
   };
 
+  const isAccentBoxPreset = style.preset === 'accent_box';
+  const safeAccentTextColor =
+    isAccentBoxPreset &&
+    style.textColor.trim().toLowerCase() === style.accentColor.trim().toLowerCase()
+      ? '#FFFFFF'
+      : style.textColor;
+
+  const captionBoxBg =
+    style.preset === 'clean_box' || style.preset === 'box_highlight'
+      ? 'rgba(2, 6, 17, 0.78)'
+      : style.preset === 'frosted_glass'
+        ? 'rgba(15, 23, 42, 0.45)'
+        : style.preset === 'cinema_strip'
+          ? 'rgba(0, 0, 0, 0.88)'
+          : isAccentBoxPreset
+            ? style.accentColor
+            : undefined;
+
   const captionContainerStyle: React.CSSProperties = {
     textAlign: style.alignment,
     fontFamily: style.fontFamily,
     fontSize: `${computedFontPx}px`,
-    color: style.textColor,
-    lineHeight: 1.2,
+    color: safeAccentTextColor,
+    lineHeight: 1.22,
     whiteSpace: 'pre-line',
+    backgroundColor: captionBoxBg,
+    borderBottomColor: style.preset === 'cinema_strip' ? style.accentColor : undefined,
     textShadow:
-      style.preset === 'bold_outline'
+      style.preset === 'bold_outline' || style.preset === 'outline_highlight'
         ? '-2px -2px 0 #020617, 2px -2px 0 #020617, -2px 2px 0 #020617, 2px 2px 0 #020617, 0 4px 14px rgba(0,0,0,0.65)'
         : style.preset === 'minimal_shadow'
           ? '0 2px 12px rgba(0,0,0,0.82)'
-          : '0 2px 8px rgba(0,0,0,0.5)',
+          : style.preset === 'neon_glow'
+            ? `0 0 6px rgba(255,255,255,0.45), 0 0 14px ${style.accentColor}, 0 0 26px ${style.accentColor}`
+            : style.preset === 'accent_box'
+              ? '0 1px 4px rgba(0,0,0,0.28)'
+              : '0 2px 8px rgba(0,0,0,0.5)',
   };
 
   const frameMaxWidth = compact
@@ -1845,8 +1987,7 @@ export function ReelCanvasPreview({
               setVideoError('');
               const safeStart = getSafeStartSec(e.currentTarget.duration, reel.startSec || 0, duration);
               if (safeStart > 0) e.currentTarget.currentTime = safeStart;
-              const duckFactor = effectiveVoiceUrl ? 0.28 : 1;
-              e.currentTarget.volume = Math.max(0, Math.min(1, volume * effectiveMixerPrefs.sourceVolume * duckFactor));
+              e.currentTarget.volume = Math.max(0, Math.min(1, volume * effectiveMixerPrefs.sourceVolume * activeDuckFactor));
               e.currentTarget.muted = isMuted;
             }}
             onError={handleAttachedVideoError}
@@ -1869,8 +2010,7 @@ export function ReelCanvasPreview({
                 setVideoError('');
                 const safeStart = getSafeStartSec(e.currentTarget.duration, reel.startSec || 0, duration);
                 if (safeStart > 0) e.currentTarget.currentTime = safeStart;
-                const duckFactor = effectiveVoiceUrl ? 0.28 : 1;
-                e.currentTarget.volume = Math.max(0, Math.min(1, volume * effectiveMixerPrefs.sourceVolume * duckFactor));
+                e.currentTarget.volume = Math.max(0, Math.min(1, volume * effectiveMixerPrefs.sourceVolume * activeDuckFactor));
                 e.currentTarget.muted = isMuted;
               }}
               onError={handleAttachedVideoError}
@@ -1973,7 +2113,7 @@ export function ReelCanvasPreview({
                   JSON.stringify({ event: 'listening', id: reel.id }),
                   'https://www.youtube.com'
                 );
-                sendYouTubeCommand('setVolume', [Math.round(Math.max(0, Math.min(1, volume)) * (effectiveVoiceUrl ? 0.28 : 1) * 100)]);
+                sendYouTubeCommand('setVolume', [Math.round(Math.max(0, Math.min(1, volume)) * effectiveMixerPrefs.sourceVolume * activeDuckFactor * 100)]);
                 sendYouTubeCommand(isMuted ? 'mute' : 'unMute');
               }}
               style={{
@@ -2128,8 +2268,16 @@ export function ReelCanvasPreview({
           );
         })()}
 
-        {/* Measured Contrast Scrim */}
-        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-black/35 pointer-events-none" />
+        {/* Measured Contrast Scrim or Custom Gradient Overlay */}
+        {style.gradientEnabled ? (
+          <div
+            aria-hidden="true"
+            className="absolute pointer-events-none"
+            style={computeGradientCss(extractGradientConfig(style))}
+          />
+        ) : (
+          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-black/35 pointer-events-none" />
+        )}
 
         {/* Platform Safe Zone Guides */}
         {showSafeZones && (
@@ -2223,7 +2371,15 @@ export function ReelCanvasPreview({
             <div
               key={`${activeCaptionIndex}-${animation}`}
               className={`px-2 break-words ${animClass} ${
-                style.preset === 'clean_box' ? 'py-2 rounded-lg bg-slate-950/78 backdrop-blur-xs' : ''
+                style.preset === 'clean_box' || style.preset === 'box_highlight'
+                  ? 'py-2 px-3 rounded-lg backdrop-blur-xs shadow-sm'
+                  : style.preset === 'frosted_glass'
+                    ? 'py-2 px-3.5 rounded-xl backdrop-blur-md border border-white/25 shadow-md'
+                    : style.preset === 'accent_box'
+                      ? 'py-2 px-3 rounded-lg shadow-md'
+                      : style.preset === 'cinema_strip'
+                        ? 'py-2 px-3 rounded-md border-b-2 shadow-lg'
+                        : ''
               } ${
                 canDragCaption
                   ? isCaptionSelected || isDraggingCaption
