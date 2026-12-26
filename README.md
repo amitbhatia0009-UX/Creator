@@ -1,6 +1,11 @@
 You can check and visit app from below link.
 https://reelcreator.ai.studio/
 
+Create and save Reel from YOUTUBE video: 
+1. Type "YouTube URL" to import video. it will display YOUTUBE video in reel creator "Import & Downloaded video" section.
+2. Download the same video from YOUTUBE offline to your PC and attached with the video in reel creator.
+3. To download video from YOUTUBE use "https://app.ytsave.to/en4/" or any website you like. 
+
 To download your final reel click on "Export 9:16" Button.
 
 <img width="343" height="256" alt="image" src="https://github.com/user-attachments/assets/5f6f047e-26f9-454f-9910-363b7b954d0a" />
@@ -9,8 +14,6 @@ To download your final reel click on "Export 9:16" Button.
 + Features still in progress:
 
 1. link social media platforms with application.
-2. When use "youtube url" to create a reel, export is not working. video and sound is not coming properly.
-   (offline video's (downloaded video's) work fine)
 --------------------------
 
 # 🎬 AI Reel Creator
@@ -215,7 +218,6 @@ Feel free to fork the repository, create a feature branch, and submit a pull req
 
 Features still in progress:
 1. link social media platforms with application.
-2. When use "youtube url" to create a reel, export is not working. video and sound is not coming properly.
 ---
 
 **Built for creators, marketers, influencers, and businesses who want to create more content with less effort.** 🚀
